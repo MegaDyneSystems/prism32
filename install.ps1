@@ -17,7 +17,7 @@ $Target = Join-Path $InstallDir "prism32.py"
 $CmdShim = Join-Path $InstallDir "prism32.cmd"
 
 Write-Host ""
-Write-Host "  Prism32 Windows Installer v7.4.0"
+Write-Host "  Prism32 Windows Installer v7.8.0"
 Write-Host ""
 
 if (!(Test-Path $Source)) {
@@ -93,38 +93,72 @@ def probe(ip, port):
         with urllib.request.urlopen(req, timeout=2) as r:
             data = json.loads(r.read().decode("utf-8", errors="replace"))
             models = [m.get("id", "") for m in data.get("data", [])]
+            if not models:
+                return None
             return {"ip": ip, "port": port, "models": models[:8]}
     except Exception:
         return None
 
-# Get local subnet via socket
+# Get local subnet — prefer real adapter IP over hostname (Hyper-V/WSL)
 subnet = None
+own_ip = None
 try:
-    h = socket.gethostname()
-    ip = socket.gethostbyname(h)
-    octets = ip.split(".")
-    if len(octets) == 4 and not ip.startswith("127."):
-        subnet = ".".join(octets[:3])
+    import subprocess
+    out = subprocess.check_output(["ipconfig"], stderr=subprocess.DEVNULL, timeout=5).decode(errors="replace")
+    for line in out.splitlines():
+        line = line.strip()
+        if "IPv4" in line and ":" in line:
+            ip = line.split(":")[-1].strip()
+            if "." in ip and not ip.startswith("127.") and not ip.startswith("169.254."):
+                own_ip = ip
+                octets = ip.split(".")
+                subnet = ".".join(octets[:3])
+                break
 except Exception:
     pass
+
+if not subnet:
+    try:
+        h = socket.gethostname()
+        ip = socket.gethostbyname(h)
+        octets = ip.split(".")
+        if len(octets) == 4 and not ip.startswith("127."):
+            own_ip = ip
+            subnet = ".".join(octets[:3])
+    except Exception:
+        pass
 
 if not subnet:
     print("[]")
     sys.exit(0)
 
-PORTS = [8080, 8000, 8081, 5000, 11434]
+PORTS = [8080, 8000, 8081, 5000, 11434, 8082, 8090, 8001, 3000]
 ips = ["{0}.{1}".format(subnet, i) for i in list(range(1, 31)) + list(range(100, 121))]
+if own_ip:
+    ips = [ip for ip in ips if ip != own_ip]
 found = []
 
-with concurrent.futures.ThreadPoolExecutor(max_workers=50) as ex:
-    futures = {ex.submit(probe, ip, p): (ip, p) for ip in ips for p in PORTS}
-    for f in concurrent.futures.as_completed(futures, timeout=10):
-        try:
-            r = f.result(timeout=2)
-            if r:
-                found.append(r)
-        except Exception:
-            pass
+try:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=50) as ex:
+        futures = {ex.submit(probe, ip, p): (ip, p) for ip in ips for p in PORTS}
+        for f in concurrent.futures.as_completed(futures, timeout=12):
+            try:
+                r = f.result(timeout=2)
+                if r:
+                    found.append(r)
+            except Exception:
+                pass
+except concurrent.futures.TimeoutError:
+    for f, (ip, p) in futures.items():
+        if f.done() and not f.cancelled():
+            try:
+                r = f.result(timeout=0.1)
+                if r:
+                    found.append(r)
+            except Exception:
+                pass
+except Exception:
+    pass
 
 seen = set()
 unique = []

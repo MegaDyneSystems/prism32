@@ -149,6 +149,27 @@ def encode_dir_entry(name, ext, attrs, size, first_cluster, ts):
     return bytes(ent)
 
 
+def _unique_83_name(used, base, ext):
+    """Truncate base/ext to 8.3 and deduplicate within `used`.
+
+    FAT 8.3 is case-insensitive and lossy: context_note.py and
+    context_notes.py both truncate to CONTEXT_.PY. Collisions get a
+    numeric tail (BASE~1, BASE~2, ...) like VFAT's short-name scheme.
+    """
+    b = base.upper()[:8]
+    e = ext.upper()[:3]
+    if (b, e) not in used:
+        used.add((b, e))
+        return b, e
+    for n in range(1, 10000):
+        tail = f"~{n}"
+        b2 = base.upper()[:8 - len(tail)] + tail
+        if (b2, e) not in used:
+            used.add((b2, e))
+            return b2, e
+    raise ValueError(f"cannot form unique 8.3 name for {base}.{ext}")
+
+
 def build_boot_sector():
     global MEDIA_BYTE
     bs = bytearray(512)
@@ -265,10 +286,10 @@ def build(fmt_name="35-hd"):
 
     # Allocate clusters: build chain and data layout
     chain = [0] * total_clusters  # 0 = free
-    next_free = 0
 
     file_entries = []
     data_blocks = bytearray()  # all file data concatenated
+    used_83 = set()  # 8.3 names claimed so far (case-insensitive)
 
     for disp_name, data in name_data:
         # Split name into base + ext
@@ -279,6 +300,10 @@ def build(fmt_name="35-hd"):
         else:
             base = disp_name
             ext = ''
+        # Truncate to 8.3 and deduplicate: context_note.py and
+        # context_notes.py both collapse to CONTEXT_.PY — the second
+        # becomes CONTEXT~1.PY instead of clobbering the first entry.
+        base, ext = _unique_83_name(used_83, base, ext)
 
         clusters_needed = (len(data) + BYTES_PER_SECTOR - 1) // BYTES_PER_SECTOR
 
@@ -339,14 +364,25 @@ def build(fmt_name="35-hd"):
     root_off = (RESERVED_SECTORS + NUM_FATS * SECTORS_PER_FAT) * BYTES_PER_SECTOR
     dir_entries = bytearray(ROOT_ENTRIES * 32)
 
+    # Guard: file entries + the volume-label entry must fit in the root
+    # region (ROOT_ENTRIES slots, 224 on 35-hd). Overflowing past it grows
+    # dir_entries into the data area and silently corrupts file contents.
+    total_entries = len(file_entries) + 1  # + volume label
+    if total_entries > ROOT_ENTRIES:
+        raise ValueError(
+            f"root directory overflow: {len(file_entries)} files + volume label "
+            f"= {total_entries} entries exceeds ROOT_ENTRIES={ROOT_ENTRIES} "
+            f"(max {ROOT_ENTRIES - 1} files); drop files or raise root_entries"
+        )
+
     idx = 0
     for data, base, ext, cluster, size in file_entries:
         de = encode_dir_entry(base, ext, 0, size, cluster, now)
         dir_entries[idx*32:(idx+1)*32] = de
         idx += 1
 
-    # Volume label
-    vol = encode_dir_entry("PRISM32_V", "", 0x08, 0, 0, now)
+    # Volume label (FAT12 label field is 11 chars: name 8 + ext 3, no dot)
+    vol = encode_dir_entry("PRISM32", "", 0x08, 0, 0, now)
     dir_entries[idx*32:(idx+1)*32] = vol
     idx += 1
 

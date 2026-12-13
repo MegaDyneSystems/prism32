@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ═══════════════════════════════════════════════════════════════
-#  Prism32 — MegaDyne Systems Installer v7.2
+#  Prism32 — MegaDyne Systems Installer v7.8
 #  Idempotent, validated, user-friendly
 # ═══════════════════════════════════════════════════════════════
 set -euo pipefail
@@ -182,7 +182,7 @@ EP_MODELS_FALLBACK=(
 # ═══════════════════════════════════════════════════════════════
 echo ""
 emit "  ${CY}${BLD}══════════════════════════════════════════════════════════${RST}"
-emit "  ${CY}${BLD}                    Prism32 Installer v7.2${RST}"
+emit "  ${CY}${BLD}                    Prism32 Installer v7.8${RST}"
 emit "  ${CY}${BLD}                MegaDyne Systems (MDS) Edition${RST}"
 emit "  ${CY}${BLD}══════════════════════════════════════════════════════════${RST}"
 echo ""
@@ -480,7 +480,9 @@ def _probe(ip, port, timeout=1.5):
         with urllib.request.urlopen(req, timeout=timeout) as r:
             data = json.loads(r.read().decode("utf-8", errors="replace"))
             models = [m.get("id", "") for m in data.get("data", [])]
-            # llama.cpp returns a bare model list; OpenAI-compatible returns data[]
+            # Require non-empty model list to avoid false positives (router admin APIs etc.)
+            if not models:
+                return None
             # Also try /health for llama.cpp-specific banner
             banner = ""
             try:
@@ -496,7 +498,8 @@ def _probe(ip, port, timeout=1.5):
     except Exception:
         return None
 
-# Determine local subnet from routing table
+# Determine local subnet from routing table + own IP
+own_ip = None
 subnet_base = None
 try:
     import subprocess
@@ -505,6 +508,7 @@ try:
         parts = line.split()
         if "src" in parts:
             src = parts[parts.index("src") + 1]
+            own_ip = src
             octets = src.split(".")
             subnet_base = ".".join(octets[:3])
             break
@@ -516,8 +520,9 @@ if not subnet_base:
     try:
         h = socket.gethostname()
         ip = socket.gethostbyname(h)
-        octets = ip.split(".")
-        if len(octets) == 4 and not ip.startswith("127."):
+        if len(ip.split(".")) == 4 and not ip.startswith("127."):
+            own_ip = ip
+            octets = ip.split(".")
             subnet_base = ".".join(octets[:3])
     except Exception:
         pass
@@ -526,26 +531,44 @@ if not subnet_base:
     print("[]")
     sys.exit(0)
 
-# Common llama.cpp / local LLM server ports
-PORTS = [8080, 8000, 8081, 5000, 11434, 8082, 8090]
+# Common llama.cpp / local LLM server ports (including 8090)
+PORTS = [8080, 8000, 8081, 5000, 11434, 8082, 8090, 8001, 3000, 80]
 
 # Scan .1 through .30 (routers, servers, workstations) + .100-.120 (DHCP range)
 ips = ["{0}.{1}".format(subnet_base, i) for i in list(range(1, 31)) + list(range(100, 121))]
+# Exclude own IP
+if own_ip:
+    ips = [ip for ip in ips if ip != own_ip]
+
 found = []
 
-with concurrent.futures.ThreadPoolExecutor(max_workers=50) as ex:
-    futures = {}
-    for ip in ips:
-        for port in PORTS:
-            f = ex.submit(_probe, ip, port)
-            futures[f] = (ip, port)
-    for f in concurrent.futures.as_completed(futures, timeout=12):
-        try:
-            result = f.result(timeout=2)
-            if result:
-                found.append(result)
-        except Exception:
-            pass
+# Catch TimeoutError from as_completed — partial results are still valid
+try:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=50) as ex:
+        futures = {}
+        for ip in ips:
+            for port in PORTS:
+                f = ex.submit(_probe, ip, port)
+                futures[f] = (ip, port)
+        for f in concurrent.futures.as_completed(futures, timeout=15):
+            try:
+                result = f.result(timeout=2)
+                if result:
+                    found.append(result)
+            except Exception:
+                pass
+except concurrent.futures.TimeoutError:
+    # Partial results — collect what completed
+    for f, (ip, port) in futures.items():
+        if f.done() and not f.cancelled():
+            try:
+                result = f.result(timeout=0.1)
+                if result:
+                    found.append(result)
+            except Exception:
+                pass
+except Exception:
+    pass
 
 # Deduplicate by ip:port
 seen = set()
@@ -682,31 +705,8 @@ if [ "$AUTO" = "1" ]; then
   echo -e "  ${DIM}Scanning network for remote llama.cpp instances...${RST}"
   SCAN_RESULT="$(_scan_remote_llama 2>/dev/null || echo '[]')"
   SCAN_COUNT="$("$PY3" -c "import json,sys; print(len(json.loads(sys.argv[1])))" "$SCAN_RESULT" 2>/dev/null || echo 0)"
-  if [ "$SCAN_COUNT" != "0" ] && [ "$SCAN_COUNT" != "0" ]; then
+  if [ "$SCAN_COUNT" != "0" ] && [ -n "$SCAN_COUNT" ]; then
     ok "Found $SCAN_COUNT remote llama.cpp instance(s)"
-    # Auto-configure each discovered instance as a provider
-    "$PY3" << PYEOF
-import json, sys
-scan = json.loads(sys.argv[1])
-all_p = {}
-for i, inst in enumerate(scan):
-    key = "llama_remote_{0}".format(i + 1)
-    url = "http://{0}:{1}".format(inst["ip"], inst["port"])
-    models = inst.get("models", [])
-    model = models[0] if models else "default"
-    all_p[key] = {"api_base": url, "model": model, "api_key": ""}
-    print("  + {0}: {1} (model: {2})".format(key, url, model), file=sys.stderr)
-# Set first as default if no provider configured yet
-if scan:
-    first = scan[0]
-    url = "http://{0}:{1}".format(first["ip"], first["port"])
-    models = first.get("models", [])
-    model = models[0] if models else "default"
-    print(json.dumps({"providers": all_p, "default_provider": "llama_remote_1",
-                       "default_base": url, "default_model": model}))
-else:
-    print(json.dumps({"providers": {}, "default_provider": "", "default_base": "", "default_model": ""}))
-PYEOF
     # Parse the scan results and set up providers
     SCAN_JSON="$("$PY3" -c "
 import json, sys
@@ -783,9 +783,9 @@ for i, inst in enumerate(scan):
       if [ "$add_scan" = "y" ] || [ "$add_scan" = "Y" ] || [ "$add_scan" = "yes" ]; then
         # Add each discovered instance as a provider
         for i in $(seq 1 "$SCAN_COUNT"); do
-          INST_IP="$("$PY3" -c "import json,sys; d=json.loads(sys.argv[1]); print(d[$2-1]['ip'])" "$SCAN_RESULT" "$i")"
-          INST_PORT="$("$PY3" -c "import json,sys; d=json.loads(sys.argv[1]); print(d[$2-1]['port'])" "$SCAN_RESULT" "$i")"
-          INST_MODEL="$("$PY3" -c "import json,sys; d=json.loads(sys.argv[1]); m=d[$2-1].get('models',[]); print(m[0] if m else 'default')" "$SCAN_RESULT" "$i")"
+          INST_IP="$("$PY3" -c "import json,sys; d=json.loads(sys.argv[1]); print(d[int(sys.argv[2])-1]['ip'])" "$SCAN_RESULT" "$i")"
+          INST_PORT="$("$PY3" -c "import json,sys; d=json.loads(sys.argv[1]); print(d[int(sys.argv[2])-1]['port'])" "$SCAN_RESULT" "$i")"
+          INST_MODEL="$("$PY3" -c "import json,sys; d=json.loads(sys.argv[1]); m=d[int(sys.argv[2])-1].get('models',[]); print(m[0] if m else 'default')" "$SCAN_RESULT" "$i")"
           _pname="llama_remote_$i"
           _pjson="$("$PY3" -c "
 import json, sys
@@ -1054,7 +1054,7 @@ if [ "$LOW_RAM" = "1" ]; then
   echo ""
 fi
 
-echo -e "${DIM}  MegaDyne Systems (MDS) — Prism32 v7.2${RST}"
+echo -e "${DIM}  MegaDyne Systems (MDS) — Prism32 v7.8${RST}"
 echo ""
 
 # vim: set ts=2 sw=2 et:

@@ -97,11 +97,14 @@ def probe(ip, port):
         with urllib.request.urlopen(req, timeout=2) as r:
             data = json.loads(r.read().decode('utf-8', errors='replace'))
             models = [m.get('id', '') for m in data.get('data', [])]
+            if not models:
+                return None
             return {'ip': ip, 'port': port, 'models': models[:8]}
     except Exception:
         return None
 
-# Get local subnet
+# Get local subnet + own IP
+own_ip = None
 subnet = None
 try:
     import subprocess
@@ -109,6 +112,7 @@ try:
     for line in out.splitlines():
         if 'src' in line:
             src = line.split('src')[1].strip().split()[0]
+            own_ip = src
             octets = src.split('.')
             subnet = '.'.join(octets[:3])
             break
@@ -121,6 +125,7 @@ if not subnet:
         ip = socket.gethostbyname(h)
         octets = ip.split('.')
         if len(octets) == 4 and not ip.startswith('127.'):
+            own_ip = ip
             subnet = '.'.join(octets[:3])
     except Exception:
         pass
@@ -129,19 +134,33 @@ if not subnet:
     print('[]')
     sys.exit(0)
 
-PORTS = [8080, 8000, 8081, 5000, 11434]
+PORTS = [8080, 8000, 8081, 5000, 11434, 8082, 8090, 8001, 3000]
 ips = ['{0}.{1}'.format(subnet, i) for i in list(range(1, 31)) + list(range(100, 121))]
+if own_ip:
+    ips = [ip for ip in ips if ip != own_ip]
 found = []
 
-with concurrent.futures.ThreadPoolExecutor(max_workers=50) as ex:
-    futures = {ex.submit(probe, ip, p): (ip, p) for ip in ips for p in PORTS}
-    for f in concurrent.futures.as_completed(futures, timeout=10):
-        try:
-            r = f.result(timeout=2)
-            if r:
-                found.append(r)
-        except Exception:
-            pass
+try:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=50) as ex:
+        futures = {ex.submit(probe, ip, p): (ip, p) for ip in ips for p in PORTS}
+        for f in concurrent.futures.as_completed(futures, timeout=12):
+            try:
+                r = f.result(timeout=2)
+                if r:
+                    found.append(r)
+            except Exception:
+                pass
+except concurrent.futures.TimeoutError:
+    for f, (ip, p) in futures.items():
+        if f.done() and not f.cancelled():
+            try:
+                r = f.result(timeout=0.1)
+                if r:
+                    found.append(r)
+            except Exception:
+                pass
+except Exception:
+    pass
 
 seen = set()
 unique = []
@@ -239,5 +258,5 @@ echo ""
 echo -e "  \033[2mTo use a cloud provider (OpenRouter/Groq/etc.):${RST:-}"
 echo -e "  \033[2m  prism32  then inside: /provider key openrouter sk-or-...${RST:-}"
 echo ""
-echo -e "  \033[2mMegaDyne Systems (MDS) — Prism32 v7.4.0\033[0m"
+echo -e "  \033[2mMegaDyne Systems (MDS) — Prism32 v7.8.0\033[0m"
 echo ""

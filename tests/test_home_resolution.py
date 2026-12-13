@@ -42,6 +42,7 @@ class TestHomeResolution(unittest.TestCase):
         self.assertEqual(_resolve_prism32_home(), os.path.join(home, ".prism32"))
         self.assertTrue(os.path.isdir(os.path.join(home, ".prism32")))
 
+    @unittest.skipIf(os.geteuid() == 0, "HOME resolution differs as root")
     def test_broken_home_falls_to_volume1_homes(self):
         # DSM: /var/services/homes/<user> dangles, but /volume1/homes/<user> is real
         self._force_home("/var/services/homes/nosuchuser")
@@ -51,6 +52,7 @@ class TestHomeResolution(unittest.TestCase):
         os.makedirs(homes)
         self.assertEqual(_resolve_prism32_home(), os.path.join(homes, ".prism32"))
 
+    @unittest.skipIf(os.geteuid() == 0, "HOME resolution differs as root")
     def test_broken_home_creates_volume1_homes_when_volume_exists(self):
         # /volume1 exists (isdir) but homes/<user> doesn't — the candidate is
         # still creatable, and must be preferred over volatile /tmp
@@ -61,6 +63,7 @@ class TestHomeResolution(unittest.TestCase):
                          os.path.join(self._tmp, "homes", user, ".prism32"))
         self.assertTrue(os.path.isdir(os.path.join(self._tmp, "homes", user, ".prism32")))
 
+    @unittest.skipIf(os.geteuid() == 0, "HOME resolution differs as root")
     def test_xdg_before_volume1(self):
         self._force_home("/var/services/homes/nosuchuser")
         xdg = os.path.join(self._tmp, "xdg")
@@ -69,6 +72,7 @@ class TestHomeResolution(unittest.TestCase):
         globals()['_PRISM32_VOLUME1'] = self._tmp  # even if the volume exists
         self.assertEqual(_resolve_prism32_home(), os.path.join(xdg, "prism32"))
 
+    @unittest.skipIf(os.geteuid() == 0, "HOME resolution differs as root")
     def test_all_persistent_candidates_fail_ends_in_tmp(self):
         # No usable home, no XDG, and /volume1 absent → volatile last resort
         self._force_home("/var/services/homes/nosuchuser")

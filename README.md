@@ -1,4 +1,4 @@
-# Prism32 v7.4.0
+# Prism32 v7.8.0
 The Easiest agent to use, You never have to learn how to use prism32
 Prism32 is a self-extending, self-repairing, self-evolving hivemind program with a AI super-agent from MegaDyne Systems. One Python file, stdlib-only. A real Jarvis. It auto-detects its platform, absorbs external AI harnesses, generates plugins on the fly for missing capabilities, delegates to subagents running different models, synchronizes state through quantum context, persists everything it learns, and becomes more powerful every time you use it. There is no fixed feature ceiling — every task expands what the agent can do. it can turn any PC or low end hardware SBC or laptop etc into a robotic assistant that can control external peripherals and can also run on robots and IOT devices with shell and python on bare metal. Prism32 is the first polymorphic AI assistant and coding harness
 Prism32 uses MegadyneSystem's Tesseract hivemind technology to maximize intelligence and efficiency removing bloated A2A communication and addressing the issues with multi agent systems
@@ -506,7 +506,7 @@ All flags are optional. `--model`, `--api`, and `--api-key` are **session-only o
 | `--evolve-setup` | Create evolve docs/baseline/tool scan and exit |
 | `--version, -V` | Show version and exit |
 
-Additional operator commands not listed elsewhere: `/agentname <name>`, `/autosave <sec>`, `/aitimeout <sec>`, `/rootpass <pwd>`, `/verify-ssl [on|off]`, `/maxhistory <n>`, `/maxtokens <n>`, `/compact`, `/wait`, `/bg`, `/interject`, `/board`. Extra environment variables: `PRISM32_VERIFY_SSL=0` (disable TLS verification), `PRISM32_DEVICE=<name>` (manual device label), plus `PRISM32_ARCH` and `NO_COLOR`.
+Additional operator commands not listed elsewhere: `/agentname <name>`, `/autosave <sec>`, `/aitimeout <sec>`, `/rootpass <pwd>`, `/verify-ssl [on|off]` (alias `/ssl`), `/maxhistory <n>` (alias `/history-limit`), `/maxtokens <n>`, `/compact`, `/wait`, `/bg`, `/interject`, `/board`. Aliases: `/img` for `/image`, `/providers` for `/provider`, and hyphen spellings (`/max-tokens`, `/max-steps`). Extra environment variables: `PRISM32_VERIFY_SSL=0` (disable TLS verification), `PRISM32_DEVICE=<name>` (manual device label), plus `PRISM32_ARCH` and `NO_COLOR`.
 
 ## How The Agent Loop Works
 
@@ -541,6 +541,8 @@ python -m pytest
 
 Prism32 runs those commands, captures the results, and asks the model to continue from the evidence.
 
+**Loop guard.** Degenerate loops are broken automatically: the exact same `execute` command producing the exact same output, round after round, must not burn the whole step budget. The **first occurrence warns**, the **second occurrence stops** the turn. Repeats whose output *changes* count as progress and never trip the guard, and far-away backstops (nudge at 100 identical runs, hard stop at 200) catch long-runaway polling instead of legitimate iterative work. The stop message names `/wait` and the bounded-wait forms so a killed turn leaves running subagents collectable, never orphaned.
+
 ## Escape, Interjection, And Control
 
 During streaming responses, you can type at any time. The footer changes to `interject▶`. Press Enter to send your interjection as the next message after the AI finishes its current response.
@@ -550,7 +552,7 @@ Useful controls:
 - Escape: **the only key that cancels** agent work. This covers streaming, non-streaming API waits, foreground commands, in-flight mission shards/subagents, and a blocking `/wait`. Escape is detected through a unified `select()` that polls stdin and stdout simultaneously, so there is no blind spot during tool execution. Typed interjections do NOT cancel — they are queued for after the current response completes.
 - Ctrl+P: pause/resume the whole swarm between steps, non-destructively (running commands finish, processes untouched, no progress lost). While paused, typed messages reach the captain agent on its next model call. `/pause` and `/unpause` are the scriptable equivalents.
 - Up/Down while interjecting: cycle previous interjections.
-- Left/Right, Home, End: edit the interjection buffer.
+- Left/Right: browse sessions while nothing is typed yet — the main agent and every active subagent (see *Session Browsing* below). Once the interjection buffer has text, Left/Right move the text cursor. Home/End always edit the interjection buffer.
 - Delete (forward): delete the character after the cursor.
 - Ctrl-A: move cursor to beginning (Home).
 - Ctrl-E: move cursor to end.
@@ -562,6 +564,29 @@ Useful controls:
 - Ctrl-L: clear/redraw.
 
 Arrow keys are handled as escape sequences, so normal arrow-key editing does not trigger bare-Escape cancellation. Double-Escape also cancels.
+
+## Session Browsing (Left/Right Arrows)
+
+When swarms are running, **Left/Right arrow keys cycle the viewed session** through the main agent session and every active subagent session — each one's current context/output is visible while it works:
+
+- The status bar shows which session is being viewed: `[Viewing: sa_3]`, followed by that session's recent output/context (step counter plus the last assistant text or last command).
+- Viewing the main agent shows the normal status bar — no tag, no snippet.
+- Browsing is purely a view: it never interrupts or reroutes running work. It changes what the status bar displays and which session a bare `/interject <msg>` steers.
+- At the interjection footer (while the AI streams or a command runs), Left/Right browse sessions as long as nothing has been typed yet; once the buffer has text they edit the cursor instead.
+- When the viewed subagent finishes or is reaped, the view snaps back to the main agent automatically.
+
+**Interject to the viewed agent.** `/interject <msg>` with **no subagent id** delivers the message to the session currently being viewed: a viewed subagent is steered on its next step (no restart, no lost progress), and the viewed main agent receives it as its next operator turn. The explicit form `/interject <id> <msg>` is unchanged and always wins when the first word is a subagent id — so a typo'd id (`sa_99`) reports *no such subagent* instead of being swallowed into a steering message.
+
+```text
+/interject sa_3 the config file is at /etc/opt/app.conf   # explicit target
+/interject keep going, the logs are in /var/log           # steers the viewed session
+```
+
+## Thought Traces
+
+Models that return thinking/reasoning traces display them **in a dim/secondary color before the main response**. All common shapes are recognized: Claude-style `type: thinking` content blocks (native Anthropic API), streaming `thinking` deltas, `reasoning_content`, `message.reasoning`, and top-level `thinking`/`thought` fields on the response. This works for both streaming and non-streaming responses and both OpenAI-compatible and native Anthropic formats.
+
+No configuration is needed — if the model sends a trace you see it; if not, nothing extra is printed. Use `/thinking off|low|medium|high` to control how much reasoning effort the model is asked to spend in the first place. Models that burn their whole response budget on reasoning are retried automatically with a larger budget instead of returning an empty turn.
 
 ## What The Installers Do
 
@@ -618,7 +643,11 @@ Provider management examples:
 /provider add myserver http://192.168.1.50:8080/v1
 /provider add openrouter https://openrouter.ai/api/v1
 /provider key openrouter sk-or-v1-...
+/provider key openrouter add sk-or-v1-backup-...   # multi-key fallback chain
 /provider api llamacpp-remote http://192.168.1.60:8080/v1
+/provider edit myserver          # prefilled edit wizard (base/key/model)
+/provider autoscan               # subnet sweep for OpenAI-compatible servers
+/lan scan                        # same sweep, shorter name
 /provider test openrouter
 /provider rm myserver
 /provider list
@@ -626,6 +655,9 @@ Provider management examples:
 
 - `add <name> <base> [model]` registers a provider; with no arguments it runs an interactive wizard (base → key → live reachability/auth test → model pick).
 - `key <name> <key>` stores a per-provider key under `providers.<name>.api_key` (a bare `/provider key <key>` still sets the main key).
+- `key <name> add <key>` appends a **fallback key** to that provider's key chain (multi-key fallback). Usage limits are per key: when the primary key hits a rate limit (429) or billing limit (402), the request retries immediately on the next key in the chain — add as many as you have. Each fallback is tried in order before the request fails.
+- `edit <name>` opens the prefilled edit wizard for an existing provider (base URL, key, default model) — the same wizard the interactive menu's `[e]dit` row runs.
+- `autoscan` (also `scan`, or the standalone `/lan scan`) sweeps the local subnet for OpenAI-compatible servers (llama.cpp, ollama, vLLM, ...) and lists the models each one exposes so you can add a find directly.
 - `api <name> <url>` fixes that provider's base URL.
 - `test [name]` runs a 3-step diagnostic: reachability → auth → model-in-catalog, with the exact fix command for each failure.
 - Switching models and providers happens in `/model` — it lists every provider's models and assigns the right base+key per pick.
@@ -635,8 +667,11 @@ Model selection — browse every configured provider's catalog in one list, then
 ```text
 /model                     Full multi-provider browser
 /model qwen                Same browser with search pre-filled
+/model qwen --sub          Set the pick as the subagent model too (main + sub)
 /set model <name>          Exact quick-set for the main model
 ```
+
+In the browser, a numbered pick asks *Assign: 1) main agent  2) subagent  3) both* — option `3` mirrors one model into both slots (subagent model = main model), and the main-model flow additionally asks *Set as subagent model too? [y/N]*.
 
 Track session cost:
 
@@ -708,7 +743,10 @@ Core:
 /loadcfg              Reload configuration
 /model                Browse all providers' models; assign main/subagent
 /provider add|rm|api|key|test|list
-                      Manage the provider registry
+                      Manage the provider registry (also: use <name>,
+                      edit <name>, key <name> add <fallback-key>, autoscan)
+/lan scan             Sweep the local subnet for OpenAI-compatible servers
+                      (llama.cpp/ollama/vLLM/...; same as /provider autoscan)
 ```
 
 AI and task execution:
@@ -726,6 +764,8 @@ AI and task execution:
 /temperature <0-2>    Set model temperature
 /thinking off|low|medium|high
                       Set reasoning effort (saves to config)
+/prompt_caching [on|off]
+                      Toggle provider prompt caching (/caching, /cache)
 /timeout <seconds>    Set shell command timeout
 /aitimeout <seconds>  Set AI request wait timeout (default 3600s; flex models need more)
 /aitimeout sub <sec>  Set subagent per-request timeout (default 300s; flex-tier subagent models inherit the main 3600s automatically)
@@ -760,6 +800,7 @@ System tools:
 /sysinfo              Show OS, CPU, RAM, disk, IP, package manager
 /arch                 Show architecture label
 /arch set <label>     Persist a custom architecture label
+/arch rm <pattern>    Remove a custom arch mapping (/arch clear = all)
 /procs                Show top processes
 /net                  Show network interfaces and routes
 /ports                Show listening ports
@@ -785,9 +826,12 @@ Memory and context:
 /memory show          Show startup memory Markdown
 /memory edit          Edit startup memory in $EDITOR or notepad
 /memory append <txt>  Add a startup memory note
+/memory path          Show memory file paths
+/memory refresh|reset Regenerate or reset startup memory
 /memctx <chars>       Set memory context character limit; 0 disables
 /soul show            Show persistent custom rules
 /soul append <text>   Add persistent custom rules
+/soul set|clear|edit  Replace, clear, or edit persistent rules
 /remember <text>      Store long-term memory
 /recall <query>       Search long-term memory
 /forget <id>          Delete a long-term memory
@@ -802,6 +846,9 @@ Subagents, background jobs, and shared context:
 /wait [id] [--timeout s]
                       Block until subagents/bg jobs finish (default: indefinite)
 /interject <id> <msg> Steer a running subagent mid-task (no restart)
+/interject <msg>      Steer the session currently viewed with Left/Right
+Left/Right arrows     Browse main agent + active subagent sessions (while
+                      swarms run; status bar shows [Viewing: sa_N] + output)
 /bg <cmd>             Run a long shell command in the background
 /bg                   List background jobs
 /subagents            List running/completed subagents
@@ -809,11 +856,12 @@ Subagents, background jobs, and shared context:
 /pause | /unpause    Freeze/resume the whole swarm between steps (Ctrl+P too)
 /board <text>         Post to the active mission's shared board (bare /board reads it)
 /subagent-model       Pick or show default subagent model
-/sam <model>          Alias for subagent-model
+/sam <model>          Alias for subagent-model (clear = use the main model)
 /quantum              Show shared session context
 /quantum key:value    Set a shared context value
 /quantum key:         Read a shared context value
 /quantum key          Read a shared context value (no colon)
+/quantum latest_turn: Read the main agent's newest turn output
 ```
 
 Automation, skills, promptshards, and evolution:
@@ -822,6 +870,8 @@ Automation, skills, promptshards, and evolution:
 /auto <text>          Create a scheduled or one-shot automation
 /auto list            List automations
 /auto run <id>        Run an automation immediately
+/auto show|delete|pause|resume <id>
+                      Inspect or manage an automation
 /skill-create         Create a reusable skill file
 /skill-list           List skills
 /skill-load <name>    Inject a skill into context
@@ -830,6 +880,7 @@ Automation, skills, promptshards, and evolution:
 /shard deploy         Spawn a subagent from promptshard.md
 /shard set k:v        Update a promptshard field
 /shard secrets        Manage promptshard secrets vault
+/shard complete|reset Mark the promptshard done / back to active
 /harness scan         Detect external AI harness CLIs
 /evolve on            Enable evolve context
 /evolve docs          Show generated evolve docs
@@ -904,7 +955,7 @@ The model can use any shell command plus these Prism32-native commands:
 | `/spawn <task>` | Start an async subagent |
 | `/subagents` | List subagents |
 | `/wait [id] [--timeout s]` | Block until subagents/background jobs finish |
-| `/interject <id> <msg>` | Steer a running subagent mid-task |
+| `/interject <id> <msg>` | Steer a running subagent mid-task (bare `/interject <msg>` steers the viewed session) |
 | `/bg <cmd>` | Start background shell jobs (bare `/bg` lists) |
 | `/collect <id>` | Show a completed subagent's or job's result |
 | `/json <file> [--key <path>]` | Read JSON files with pretty-printing |
@@ -1047,6 +1098,12 @@ prism32 --mission "audit this server and write a report to /tmp/audit.md"
 
 Subagents are independent task runners with their own mini history. They use the same model as the main agent by default, or the subagent slot (`Config.SUBAGENT_MODEL` + `Config.SUBAGENT_PROVIDER`) if set — so subagents can deliberately run on a different, cheaper provider than the main agent. Change at runtime with `/set subagent_model <model>` and `/set subagent_provider <name>`, or pick both slots from `/model`. Each subagent run gets a TCP pre-flight check on its provider base and fails fast with an actionable fix command if the endpoint is down. Subagents are capped at `SUBAGENT_MAX_STEPS` steps (default 200; change with `/maxsteps sub <n>`).
 
+**Subagent model = main model.** By default (subagent slot empty) subagents run on the *exact same model* as the main agent — no separate setup. To pin the same model explicitly into both slots, use `/model <name> --sub`, or pick `3) both` in the `/model` browser (option `2) subagent` sets the subagent slot alone; the main-model flow also asks *Set as subagent model too? [y/N]*). `/sam clear` (or `/set subagent_model clear`) empties the slot again so subagents follow the main model.
+
+**Multi-provider routing for subagents.** When a subagent's primary provider is rate-limiting or timing out after retries, the run **automatically falls back to the next provider** instead of burning its step budget on a dead endpoint: every other configured provider that has a key and an endpoint is a candidate (or pass an explicit list via `fallback_providers`). `/subagents` shows every provider a run actually used (`prov: ...`), so fallbacks are visible, not silent.
+
+**Browse and steer live sessions.** While swarms run, Left/Right arrows cycle the viewed session between the main agent and every active subagent — status bar shows `[Viewing: sa_N]` plus that session's recent output (see *Session Browsing* above). `/interject <msg>` without an id steers the session you are currently viewing; `/interject <id> <msg>` always steers an explicit target.
+
 Run synchronously:
 
 ```text
@@ -1098,6 +1155,12 @@ Quantum context is a purely in-memory thread-safe key-value store shared by the 
 /quantum target:https://example.com
 /quantum target:
 /quantum
+```
+
+**Quantum `latest_turn`.** The key `latest_turn` is maintained automatically: it always holds the newest completed turn of the main agent, so subagents (and the operator) can pick up the captain's latest output without re-asking or digging through history:
+
+```text
+/quantum latest_turn:        Read the newest main-agent turn output
 ```
 
 Current limits:
@@ -1528,7 +1591,7 @@ mount /dev/sdX /mnt/floppy
 cd /mnt/floppy && sh AUTORUN.SH
 ```
 
-The installer copies `prism32.py` to `~/.prism32/` locally, so the media can be ejected after install. Your configuration, plugins, and memory are all preserved. Total image size: ~470 KB, fits easily on 1.44 MB floppy with ~68% free.
+The installer copies `prism32.py` to `~/.prism32/` locally, so the media can be ejected after install. Your configuration, plugins, and memory are all preserved. Total image size: ~940 KB (prism32.py alone is ~698 KB), fits on a 1.44 MB floppy with ~35% free.
 
 ## Safety Notes
 
