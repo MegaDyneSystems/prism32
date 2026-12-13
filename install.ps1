@@ -132,7 +132,7 @@ if not subnet:
     print("[]")
     sys.exit(0)
 
-PORTS = [8080, 8000, 8081, 5000, 11434, 8082, 8090, 8001, 3000]
+PORTS = [8080, 8000, 8081, 5000, 11434, 8082, 8087, 8090, 8091, 8001, 3000]
 ips = ["{0}.{1}".format(subnet, i) for i in list(range(1, 31)) + list(range(100, 121))]
 if own_ip:
     ips = [ip for ip in ips if ip != own_ip]

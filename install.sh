@@ -532,10 +532,10 @@ if not subnet_base:
     sys.exit(0)
 
 # Common llama.cpp / local LLM server ports (including 8090)
-PORTS = [8080, 8000, 8081, 5000, 11434, 8082, 8090, 8001, 3000, 80]
+PORTS = [8080, 8000, 8081, 5000, 11434, 8082, 8087, 8090, 8091, 8001, 3000]
 
 # Scan .1 through .30 (routers, servers, workstations) + .100-.120 (DHCP range)
-ips = ["{0}.{1}".format(subnet_base, i) for i in list(range(1, 31)) + list(range(100, 121))]
+ips = ["{0}.{1}".format(subnet_base, i) for i in range(1, 255)]
 # Exclude own IP
 if own_ip:
     ips = [ip for ip in ips if ip != own_ip]

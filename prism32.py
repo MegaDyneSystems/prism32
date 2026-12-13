@@ -4567,6 +4567,7 @@ class Config:
 
     SUBAGENT_MODEL = ""  # model for subagents (empty = use main model)
     SUBAGENT_PROVIDER = ""  # provider for subagents (empty = main provider)
+    SUBAGENT_FALLBACKS = []  # fallback provider names for subagent auto-routing
     # Step budget for /spawn and /delegate subagents. The old hard default
     # of 1000 let doomed subagents grind for hours (forensics 2026-11:
     # 3 of 6 collected results were "Max steps reached"). Operator:
@@ -4683,6 +4684,7 @@ class Config:
                 "model": cls.MODEL,
                 "subagent_model": cls.SUBAGENT_MODEL,
                 "subagent_provider": cls.SUBAGENT_PROVIDER,
+                "subagent_fallbacks": list(cls.SUBAGENT_FALLBACKS or []),
                 "root_pass": cls.ROOT_PASS,
                 "api_key": _key_store,
                 "temperature": cls.TEMPERATURE,
@@ -4749,6 +4751,19 @@ class Config:
         per-provider key). Persists to config.json and updates the registry."""
         if not name:
             return False
+        # Clean URL: strip web-UI fragments (/#/), query strings (?q=), and
+        # trailing slashes — the user pastes browser URLs like
+        # http://192.168.0.244:8090/#/ which break API calls (HTTP 415).
+        if api_base:
+            api_base = str(api_base).strip()
+            # Remove fragment (#/...) and query string
+            _hash = api_base.find('#')
+            if _hash != -1:
+                api_base = api_base[:_hash]
+            _q = api_base.find('?')
+            if _q != -1:
+                api_base = api_base[:_q]
+            api_base = api_base.rstrip('/')
         try:
             data = {}
             if os.path.exists(cls.CONFIG_FILE):
@@ -4978,6 +4993,8 @@ class Config:
                 cls.PROMPT_CACHING = bool(data["prompt_caching"])
             if "subagent_model" in data: cls.SUBAGENT_MODEL = data["subagent_model"]
             if "subagent_provider" in data: cls.SUBAGENT_PROVIDER = data["subagent_provider"]
+            if "subagent_fallbacks" in data:
+                cls.SUBAGENT_FALLBACKS = list(data["subagent_fallbacks"] or [])
             if "subagent_max_steps" in data:
                 cls.SUBAGENT_MAX_STEPS = max(1, _tolerant_int(data["subagent_max_steps"], cls.SUBAGENT_MAX_STEPS))
             if "max_concurrent_subagents" in data:
@@ -5689,6 +5706,13 @@ LAN_SERVER_PORTS = [
     (1234, "lmstudio", "LM Studio"),
     (8000, "vllm", "vLLM"),
     (1337, "jan", "Jan"),
+    (8087, "llamacpp8087", "llama.cpp/compat (:8087)"),
+    (8090, "koboldcpp", "KoboldCpp/compat (:8090)"),
+    (8091, "llamacpp8091", "llama.cpp/compat (:8091)"),
+    (8082, "llamacpp8082", "llama.cpp/compat (:8082)"),
+    (8001, "llamacpp8001", "llama.cpp/compat (:8001)"),
+    (5000, "localai", "LocalAI/compat (:5000)"),
+    (3000, "llamacpp3000", "llama.cpp/compat (:3000)"),
 ]
 
 def _local_ip():
@@ -5773,7 +5797,14 @@ AUTOSCAN_PORTS = [
     (8081, "llamacpp8081", "llama.cpp server (:8081)"),
     (5000, "localai", "LocalAI/compat (:5000)"),
     (11434, "ollama", "Ollama"),
+    (8087, "llamacpp8087", "llama.cpp/compat (:8087)"),
     (8090, "koboldcpp", "KoboldCpp/compat (:8090)"),
+    (8091, "llamacpp8091", "llama.cpp/compat (:8091)"),
+    (8082, "llamacpp8082", "llama.cpp/compat (:8082)"),
+    (8001, "llamacpp8001", "llama.cpp/compat (:8001)"),
+    (3000, "llamacpp3000", "llama.cpp/compat (:3000)"),
+    (1234, "lmstudio", "LM Studio"),
+    (1337, "jan", "Jan"),
 ]
 
 
@@ -5784,6 +5815,18 @@ def cmd_provider_autoscan(input_fn=input, scan_fn=None, models_fn=None):
 
     /provider autoscan   |   /lan scan"""
     t = T()
+
+    def _api_base_short(url):
+        """Short display form: host:port (strip scheme and /v1)."""
+        u = (url or "").strip()
+        for p in ("http://", "https://"):
+            if u.startswith(p):
+                u = u[len(p):]
+                break
+        u = u.rstrip('/')
+        if u.endswith('/v1'):
+            u = u[:-3]
+        return u
 
     def _default_scan():
         probes = [(sug, label, f"http://127.0.0.1:{port}/v1")
@@ -5839,6 +5882,75 @@ def cmd_provider_autoscan(input_fn=input, scan_fn=None, models_fn=None):
         more = len(r["models"]) - len(shown)
         mtxt = ", ".join(shown) + (f"  … +{more} more" if more > 0 else "")
         print(f"      {t['dim']}models: {mtxt or '(none listed)'}{RST}")
+
+    # ── Multi-endpoint setup: ask what to do when 2+ servers found ──
+    if len(rows) >= 2:
+        print(f"\n  {t['bright']}Multiple endpoints found — how do you want to use them?{RST}")
+        print(f"   {t['primary']}1.{RST} Main agent + subagents (first = main, rest = subagent pool)")
+        print(f"   {t['primary']}2.{RST} Fallback chain (try in order on rate-limit/failure)")
+        print(f"   {t['primary']}3.{RST} Swarm (all as equal workers)")
+        print(f"   {t['primary']}4.{RST} Pick individually")
+        try:
+            _mode = input_fn(rl_prompt("  Mode (1-4, Enter=pick individually): ")).strip()
+        except (EOFError, KeyboardInterrupt):
+            _mode = ""
+        if _mode == "1":
+            # First = main, rest = subagent pool
+            _main = rows[0]
+            _main_name = _dedupe_provider_name(_main["suggest"])
+            _main_model = _main["models"][0] if _main["models"] else ""
+            Config.set_provider_entry(_main_name, api_base=_main["api_base"], model=_main_model or None)
+            _switch_main_provider(_main_name)
+            print(f"  {t['bright']}+ Main agent: {_main_name} → {_main['api_base']}{RST}")
+            # Rest as subagent fallback pool
+            for r in rows[1:]:
+                _sn = _dedupe_provider_name(r["suggest"])
+                _sm = r["models"][0] if r["models"] else ""
+                Config.set_provider_entry(_sn, api_base=r["api_base"], model=_sm or None)
+                print(f"  {t['bright']}+ Subagent pool: {_sn} → {_api_base_short(r['api_base'])}{RST}")
+            _pool = [_dedupe_provider_name(r["suggest"]) for r in rows[1:]]
+            try:
+                Config.SUBAGENT_FALLBACKS = _pool
+                Config.save_config()
+            except Exception:
+                pass
+            print(f"  {t['dim']}Subagents auto-route across: {', '.join(_pool)}{RST}")
+            return [_main_name] + _pool
+        elif _mode == "2":
+            # Fallback chain: first = primary, rest = fallbacks
+            _names = []
+            for r in rows:
+                _n = _dedupe_provider_name(r["suggest"])
+                _m = r["models"][0] if r["models"] else ""
+                Config.set_provider_entry(_n, api_base=r["api_base"], model=_m or None)
+                _names.append(_n)
+            _switch_main_provider(_names[0])
+            try:
+                Config.SUBAGENT_FALLBACKS = _names[1:]
+                Config.save_config()
+            except Exception:
+                pass
+            print(f"  {t['bright']}+ Fallback chain: {' → '.join(_names)}{RST}")
+            print(f"  {t['dim']}On rate-limit/failure, auto-rotates to next in chain{RST}")
+            return _names
+        elif _mode == "3":
+            # Swarm: all as equal workers
+            _names = []
+            for r in rows:
+                _n = _dedupe_provider_name(r["suggest"])
+                _m = r["models"][0] if r["models"] else ""
+                Config.set_provider_entry(_n, api_base=r["api_base"], model=_m or None)
+                _names.append(_n)
+                print(f"  {t['bright']}+ Swarm worker: {_n} → {_api_base_short(r['api_base'])}{RST}")
+            _switch_main_provider(_names[0])
+            try:
+                Config.SUBAGENT_FALLBACKS = _names[1:]
+                Config.save_config()
+            except Exception:
+                pass
+            print(f"  {t['dim']}Swarm active: {len(_names)} workers, subagents auto-route{RST}")
+            return _names
+        # Mode 4 or Enter: fall through to individual pick below
 
     added = []
     while True:
@@ -12598,8 +12710,39 @@ def main():
     # one cryptic breadcrumb. Say it plainly and name ONE command.
     if ((Config.PROVIDER or "") == "local" and not (Config.MODEL or "").strip()
             and not (Config.API_KEY or "").strip()):
-        print(f" {t['warn']}⚠ No AI provider configured yet — run {t['bright']}/setup{RST}"
-              f" {t['warn']}to pick a provider, paste a key, and go live in one command.{RST}")
+        print(f" {t['warn']}⚠ No AI provider configured yet — auto-scanning for local/LAN servers...{RST}")
+        try:
+            _found = detect_lan_servers() or []
+            _found += detect_local_servers(timeout=0.35) or []
+        except Exception:
+            _found = []
+        if _found:
+            print(f" {t['ok']}+ Found {len(_found)} server(s):{RST}")
+            for _fi, _fd in enumerate(_found[:6], 1):
+                print(f"   {_fi}. {_fd.get('label', _fd.get('api_base', '?'))}")
+            try:
+                _pick = input(rl_prompt(f"  Set up now? (1-{min(6, len(_found))}, a=all, Enter=skip): ")).strip().lower()
+            except Exception:
+                _pick = ""
+            if _pick == "a":
+                for _fd in _found:
+                    _fn = _dedupe_provider_name(_fd.get("suggest") or "server")
+                    Config.set_provider_entry(_fn, api_base=_fd["api_base"])
+                    print(f"   + {_fn} → {_fd['api_base']}")
+                # Switch to first
+                _first = _dedupe_provider_name(_found[0].get("suggest") or "server")
+                _switch_main_provider(_first)
+            elif _pick.isdigit() and 1 <= int(_pick) <= min(6, len(_found)):
+                _fd = _found[int(_pick) - 1]
+                _fn = _dedupe_provider_name(_fd.get("suggest") or "server")
+                Config.set_provider_entry(_fn, api_base=_fd["api_base"])
+                _switch_main_provider(_fn)
+                print(f"   + {_fn} → {_fd['api_base']} — now pick a model with /model")
+            else:
+                print(f" {t['dim']}Skipped — run /provider to set up manually.{RST}")
+        else:
+            print(f" {t['warn']}No servers found on LAN. Run {t['bright']}/setup{RST}"
+                  f" {t['warn']}to configure a cloud provider.{RST}")
     display_system_info()
     print()
 
@@ -15400,10 +15543,18 @@ def cmd_model_list(history=None, cmd_log=None, provider=None, search=None,
                     if not _sub_too:
                         try:
                             _ans = input(rl_prompt(
-                                "  Set as subagent model too? [y/N]: ")).strip().lower()
+                                "  Set as subagent model too? [y/N/f=also add as fallback]: ")).strip().lower()
                         except (EOFError, KeyboardInterrupt):
                             _ans = ""
                         _sub_too = _ans in ("y", "yes")
+                        if _ans == "f":
+                            _sub_too = True
+                            # Add this provider to the subagent fallback chain
+                            _pn = entry.get("provider") or Config.PROVIDER
+                            if _pn and _pn not in (Config.SUBAGENT_FALLBACKS or []):
+                                Config.SUBAGENT_FALLBACKS = list(Config.SUBAGENT_FALLBACKS or []) + [_pn]
+                                Config.save_config()
+                                print(f"  {t['bright']}+ {_pn} added as fallback (subagents auto-route here on failure){RST}")
                     if _sub_too:
                         _apply_model_selection(entry["provider"], entry["id"], "subagent")
                 break
@@ -15812,7 +15963,9 @@ def cmd_provider_test(name):
 
 def cmd_provider_edit(name, input_fn=input):
     """Prefilled edit wizard: every prompt shows the current value in
-    [brackets]; Enter keeps it, typing replaces it, '-' clears (key only)."""
+    [brackets]; Enter keeps it, typing replaces it, '-' clears (key only).
+    After base/key are set, fetches the model catalog and lets the user
+    pick a model from the list (or type one)."""
     t = T()
     reg = PROVIDER_REGISTRY.get(name) or {}
     base = (reg.get("api_base") or "").strip()
@@ -15827,6 +15980,15 @@ def cmd_provider_edit(name, input_fn=input):
         nb = input_fn(rl_prompt(f"  1/3 API base URL [{base or 'unset'}]: ")).strip()
         if nb and nb != base:
             base = nb
+        # Strip URL fragments (/#/) that break API calls
+        if base:
+            _h = base.find('#')
+            if _h != -1:
+                base = base[:_h]
+            _q = base.find('?')
+            if _q != -1:
+                base = base[:_q]
+            base = base.rstrip('/')
 
         nk = input_fn(rl_prompt(
             f"  2/3 API key [{mask_key(key) if key else 'unset'}]: ")).strip()
@@ -15836,9 +15998,8 @@ def cmd_provider_edit(name, input_fn=input):
         elif nk:
             key = nk
 
-        nm = input_fn(rl_prompt(f"  3/3 Default model [{model or 'unset'}]: ")).strip()
-        if nm and nm != model:
-            model = nm
+        # Fetch live model catalog and let user pick (instead of blind text input)
+        model = _pick_model_from_catalog(base, key or None, default=model, input_fn=input_fn)
 
         Config.set_provider_entry(name,
                                   api_base=base or None,
@@ -16121,6 +16282,7 @@ def _provider_detail(name, input_fn=input):
             return
         if c == "e":
             cmd_provider_edit(name, input_fn=input_fn)
+            return  # edit flow already shows summary + test — don't reprint detail
         elif c == "t":
             cmd_provider_test(name)
         elif c == "r":

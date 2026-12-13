@@ -68,7 +68,8 @@ def test_autoscan_covers_required_ports():
 def test_autoscan_lists_servers_with_models():
     env = _Env()
     try:
-        added = cmd_provider_autoscan(input_fn=ScriptedInput(["q"]),
+        # "4" = pick individually mode (multi-endpoint prompt), "q" = quit
+        added = cmd_provider_autoscan(input_fn=ScriptedInput(["4", "q"]),
                                       scan_fn=_scan_stub, models_fn=_models_stub)
         assert added == []
     finally:
@@ -78,7 +79,7 @@ def test_autoscan_lists_servers_with_models():
 def test_autoscan_adds_found_server_as_provider():
     env = _Env()
     try:
-        si = ScriptedInput(["1", "q"])
+        si = ScriptedInput(["4", "1", "q"])
         added = cmd_provider_autoscan(input_fn=si, scan_fn=_scan_stub,
                                       models_fn=_models_stub)
         assert added == ["llamacpp-42"]
@@ -92,7 +93,7 @@ def test_autoscan_adds_found_server_as_provider():
 def test_autoscan_add_all():
     env = _Env()
     try:
-        si = ScriptedInput(["a"])
+        si = ScriptedInput(["4", "a"])
         added = cmd_provider_autoscan(input_fn=si, scan_fn=_scan_stub,
                                       models_fn=_models_stub)
         assert sorted(added) == ["llamacpp-42", "ollama-7"]
