@@ -180,8 +180,21 @@ print(json.dumps(unique))
             Write-Host "  [$($url)]  model: $model"
         }
 
+        # Multi-endpoint subagent swarm: the non-main endpoints become
+        # subagent providers (config.json subagent_fallbacks) so when N
+        # agents are called they route across the N endpoints.
+        $AddSwarm = "Y"
+        if ($ScanCount -gt 1) {
+            Write-Host ""
+            Info "Multiple endpoints found - they can serve as a subagent swarm."
+            Info "Non-main endpoints become subagent providers (subagent_fallbacks)."
+        }
+        $ans = Read-Host "  Add other found endpoints as subagent providers? [Y/n]"
+        if ($ans) { $AddSwarm = $ans }
+
         # Build config with scanned providers
         $Providers = @{}
+        $SubFallbacks = @()
         $FirstUrl = ""
         $FirstModel = "default"
         $i = 1
@@ -189,9 +202,20 @@ print(json.dumps(unique))
             $key = "llama_remote_$i"
             $url = "http://$($_.ip):$($_.port)"
             $model = if ($_.models.Count -gt 0) { $_.models[0] } else { "default" }
-            $Providers[$key] = @{ api_base = $url; model = $model; api_key = "" }
-            if ($i -eq 1) { $FirstUrl = $url; $FirstModel = $model }
+            if ($i -eq 1) {
+                $FirstUrl = $url
+                $FirstModel = $model
+                $Providers[$key] = @{ api_base = $url; model = $model; api_key = "" }
+            } elseif ($AddSwarm -notmatch '^[nN]') {
+                $Providers[$key] = @{ api_base = $url; model = $model; api_key = "" }
+                $SubFallbacks += $key
+            }
             $i++
+        }
+        if ($AddSwarm -match '^[nN]') {
+            Warn "Skipped - only the first endpoint was added as the main provider"
+        } elseif ($SubFallbacks.Count -gt 0) {
+            Ok "Subagent swarm: $($SubFallbacks -join ', ')"
         }
 
         $Config = @{
@@ -210,6 +234,9 @@ print(json.dumps(unique))
             verify_ssl = $true
             agent_name = "MDS"
             providers = $Providers
+        }
+        if ($SubFallbacks.Count -gt 0) {
+            $Config.subagent_fallbacks = $SubFallbacks
         }
         $Config | ConvertTo-Json -Depth 5 | Set-Content -Path $ConfigFile
         Ok "Config created (provider: llama_remote_1 @ $FirstUrl)"

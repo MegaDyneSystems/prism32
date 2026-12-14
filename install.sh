@@ -434,6 +434,12 @@ fi
 # ═══════════════════════════════════════════════════════════════
 header "Step 5/9: API Configuration"
 
+# Non-main endpoints found on the LAN join the subagent swarm: their names
+# collect here and Step 7 writes them into config.json's subagent_fallbacks
+# array, so N subagent calls route across N endpoints.
+SUBAGENT_FALLBACKS=""
+SUBAGENT_FALLBACKS_JSON="[]"
+
 # In auto-update mode, preserve existing config — don't clobber provider info
 if [ "$AUTO" = "1" ] && [ -f "$CONFIG_FILE" ]; then
   # Validate first: a corrupt config must not be silently "preserved"
@@ -696,6 +702,36 @@ print(json.dumps(all_p))
   fi
 }
 
+# Record a LAN endpoint as a subagent-swarm provider (name lands in
+# config.json's subagent_fallbacks). The main provider serves the main
+# agent and is never listed as its own fallback.
+_add_subagent_fallback() {
+  [ "$1" = "${PROV:-}" ] && return 0
+  case " $SUBAGENT_FALLBACKS " in
+    *" $1 "*) return 0 ;;
+  esac
+  SUBAGENT_FALLBACKS="${SUBAGENT_FALLBACKS:+$SUBAGENT_FALLBACKS }$1"
+}
+
+# Step 5 provider listing: show ALL providers configured this run —
+# including the LAN-scanned ones — with endpoint, model and role.
+_show_providers() {
+  [ "$ALL_PROVIDERS" = "{}" ] && return 0
+  echo ""
+  echo -e "  ${BLD}Providers configured:${RST}"
+  "$PY3" -c "
+import json, sys
+all_p = json.loads(sys.argv[1])
+main = sys.argv[2]
+fb = sys.argv[3].split()
+for name, e in all_p.items():
+    role = 'main' if name == main else ('subagent' if name in fb else 'provider')
+    print('    {0} {1:<16} {2}  (model: {3})  [{4}]'.format(
+        '*' if name == main else ' ', name, e.get('api_base', ''),
+        e.get('model', '') or 'unset', role))
+" "$ALL_PROVIDERS" "${PROV:-}" "$SUBAGENT_FALLBACKS"
+}
+
 # First provider
 if [ "$AUTO" = "1" ]; then
   # Auto mode: scan for remote llama.cpp instances on the local network.
@@ -733,7 +769,23 @@ print(json.dumps(all_p))
       ok "Auto-configured remote llama.cpp as default provider"
       sub "Provider: llama_remote_1 @ $API_BASE"
       sub "Model: $MODEL"
-      sub "Additional instances available via /provider list"
+      # Non-main endpoints become the subagent swarm: when N agents are
+      # called they route across the N endpoints (main + fallbacks).
+      _i=2
+      while [ "$_i" -le "$SCAN_COUNT" ]; do
+        _add_subagent_fallback "llama_remote_$_i"
+        _i=$((_i + 1))
+      done
+      if [ -n "$SUBAGENT_FALLBACKS" ]; then
+        sub "Subagent swarm: ${SCAN_COUNT} endpoints (main + $((SCAN_COUNT - 1)) subagent fallbacks) — auto-route across:"
+        for _fb in $SUBAGENT_FALLBACKS; do
+          _fb_base="$("$PY3" -c "import json,sys; d=json.loads(sys.argv[1]); print(d.get(sys.argv[2],{}).get('api_base',''))" "$ALL_PROVIDERS" "$_fb")"
+          _fb_model="$("$PY3" -c "import json,sys; d=json.loads(sys.argv[1]); print(d.get(sys.argv[2],{}).get('model',''))" "$ALL_PROVIDERS" "$_fb")"
+          sub "  $_fb  $_fb_base  (model: $_fb_model)"
+        done
+      else
+        sub "Additional instances available via /provider list"
+      fi
     else
       PROV="local"
       API_BASE="http://127.0.0.1:8080"
@@ -778,41 +830,73 @@ for i, inst in enumerate(scan):
     print('  [{0}] {1}  (model: {2})'.format(i + 1, url, model))
 " "$SCAN_RESULT"
     if [ -t 0 ]; then
-      read -r -p "  Add these as providers? (Y/n): " add_scan || add_scan=""
+      if [ "$SCAN_COUNT" -gt 1 ]; then
+        echo ""
+        echo -e "  ${CY}Multiple endpoints found — they can serve as a subagent swarm.${RST}"
+        sub "Non-main endpoints become subagent providers; when N agents are called"
+        sub "they route across the N endpoints (main + the others below)."
+      fi
+      read -r -p "  Add other found endpoints as subagent providers? [Y/n]: " add_scan || add_scan=""
       add_scan="${add_scan:-Y}"
-      if [ "$add_scan" = "y" ] || [ "$add_scan" = "Y" ] || [ "$add_scan" = "yes" ]; then
-        # Add each discovered instance as a provider
+      case "$add_scan" in
+        y|Y|yes|Yes|YES)
+        # Add each non-main discovered endpoint as a provider + swarm member
         for i in $(seq 1 "$SCAN_COUNT"); do
           INST_IP="$("$PY3" -c "import json,sys; d=json.loads(sys.argv[1]); print(d[int(sys.argv[2])-1]['ip'])" "$SCAN_RESULT" "$i")"
           INST_PORT="$("$PY3" -c "import json,sys; d=json.loads(sys.argv[1]); print(d[int(sys.argv[2])-1]['port'])" "$SCAN_RESULT" "$i")"
           INST_MODEL="$("$PY3" -c "import json,sys; d=json.loads(sys.argv[1]); m=d[int(sys.argv[2])-1].get('models',[]); print(m[0] if m else 'default')" "$SCAN_RESULT" "$i")"
           _pname="llama_remote_$i"
+          _purl="http://${INST_IP}:${INST_PORT}"
+          # Normalize away trailing slashes and /v1 so the main endpoint is
+          # recognized no matter how its URL was entered.
+          _norm_p="${_purl%/}"; _norm_p="${_norm_p%/v1}"
+          _norm_main="${API_BASE:-}"; _norm_main="${_norm_main%/}"; _norm_main="${_norm_main%/v1}"
+          if [ -n "$_norm_main" ] && [ "$_norm_p" = "$_norm_main" ]; then
+            ok "Found endpoint is the main provider — $_purl (not duplicated)"
+            continue
+          fi
           _pjson="$("$PY3" -c "
 import json, sys
 d = {'api_base': sys.argv[1], 'model': sys.argv[2], 'api_key': ''}
 print(json.dumps(d))
-" "http://${INST_IP}:${INST_PORT}" "$INST_MODEL")"
+" "$_purl" "$INST_MODEL")"
           ALL_PROVIDERS="$("$PY3" -c "
 import json, sys
 all_p = json.loads(sys.argv[1])
 all_p[sys.argv[2]] = json.loads(sys.argv[3])
 print(json.dumps(all_p))
 " "$ALL_PROVIDERS" "$_pname" "$_pjson")"
-          ok "Added provider: $_pname @ http://${INST_IP}:${INST_PORT} (model: $INST_MODEL)"
           # Set first as default if none set
           if [ -z "${PROV:-}" ]; then
             PROV="$_pname"
-            API_BASE="http://${INST_IP}:${INST_PORT}"
+            API_BASE="$_purl"
             MODEL="$INST_MODEL"
             api_key=""
+            ok "Added provider: $_pname @ $_purl (model: $INST_MODEL)  [main]"
+          else
+            _add_subagent_fallback "$_pname"
+            ok "Added subagent provider: $_pname @ $_purl (model: $INST_MODEL)"
           fi
         done
-      fi
+        ;;
+        *)
+        sub "Skipped — add endpoints later with: prism32 /provider add"
+        ;;
+      esac
     fi
   else
     sub "No remote llama.cpp instances found on local network"
   fi
 fi
+
+  # Provider listing (Step 5): ALL providers — including the LAN-scanned
+  # swarm members — with models and main/subagent roles. Persist the swarm
+  # roster so Step 7 writes it into config.json's subagent_fallbacks.
+  SUBAGENT_FALLBACKS_JSON="$("$PY3" -c "
+import json, sys
+print(json.dumps(sys.argv[1].split()))
+" "$SUBAGENT_FALLBACKS")"
+  _show_providers
 
 fi  # end of else (non-auto or no config)
 
@@ -866,7 +950,8 @@ else
   "debug": false,
   "no_boot": false,
   "max_memory_ctx": 1024,
-  "subagent_model": ""
+  "subagent_model": "",
+  "subagent_fallbacks": $SUBAGENT_FALLBACKS_JSON
 }
 JSONEOF
   fi
@@ -875,7 +960,7 @@ JSONEOF
   # top-level api_key so prism32 has a working key on first boot.
   "$PY3" -c "
 import json, sys
-path, prov, model, base, allp = sys.argv[1:6]
+path, prov, model, base, allp, subfb = sys.argv[1:7]
 c = {}
 try:
     c = json.load(open(path)) or {}
@@ -885,13 +970,18 @@ c['provider'] = prov
 c['model'] = model
 c['api_base'] = base
 c.setdefault('providers', {}).update(json.loads(allp))
+# subagent_fallbacks = the non-main endpoint names (LAN swarm). Only set
+# when this run found some — a re-run without a scan keeps existing ones.
+_fb = json.loads(subfb or '[]')
+if _fb:
+    c['subagent_fallbacks'] = _fb
 k = (c.get('providers') or {}).get(prov, {}).get('api_key', '')
 if k:
     # switching providers — the ACTIVE provider's key must reach
     # top-level api_key or the old provider's key 401s after reinstall
     c['api_key'] = k
 json.dump(c, open(path, 'w'), indent=2)
-" "$CONFIG_FILE" "$PROV" "$MODEL" "$API_BASE" "$ALL_PROVIDERS" \
+" "$CONFIG_FILE" "$PROV" "$MODEL" "$API_BASE" "$ALL_PROVIDERS" "$SUBAGENT_FALLBACKS_JSON" \
     && ok "Config written (active key is top-level api_key)" \
     || { fail "Config write failed"; exit 1; }
   chmod 600 "$CONFIG_FILE" 2>/dev/null || true
@@ -1029,6 +1119,9 @@ done
 echo -e "  ${BLD}Provider:${RST}  ${prov_name:-$PROV}"
 echo -e "  ${BLD}Endpoint:${RST}  $API_BASE"
 echo -e "  ${BLD}Model:${RST}     ${MODEL:-<unset — run /provider in prism32>}"
+if [ -n "$SUBAGENT_FALLBACKS" ]; then
+  echo -e "  ${BLD}Subagents:${RST} $SUBAGENT_FALLBACKS  ${DIM}(subagent_fallbacks — auto-routed swarm)${RST}"
+fi
 echo ""
 if [ -n "$INSTALLED_WRAPPER" ]; then
   echo -e "  ${CY}Run:  $INSTALLED_WRAPPER${RST}"

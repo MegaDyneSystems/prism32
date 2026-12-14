@@ -687,7 +687,26 @@ def _try_attach(candidates):
 
 
 def _firefox_binary():
-    return "/usr/bin/firefox" if os.path.exists("/usr/bin/firefox") else "firefox"
+    """Find the Firefox binary — covers Linux, macOS .app bundles, and PATH."""
+    import sys
+    # Linux / BSD
+    for p in ("/usr/bin/firefox", "/usr/lib/firefox/firefox",
+              "/snap/bin/firefox", "/usr/local/bin/firefox"):
+        if os.path.exists(p):
+            return p
+    # macOS .app bundle
+    if sys.platform == "darwin":
+        for p in ("/Applications/Firefox.app/Contents/MacOS/firefox",
+                  os.path.expanduser("~/Applications/Firefox.app/Contents/MacOS/firefox")):
+            if os.path.exists(p):
+                return p
+    # Windows
+    if sys.platform == "win32":
+        for p in (r"C:\Program Files\Mozilla Firefox\firefox.exe",
+                  r"C:\Program Files (x86)\Mozilla Firefox\firefox.exe"):
+            if os.path.exists(p):
+                return p
+    return "firefox"  # hope it's on PATH
 
 
 def _spawn_firefox(argv):
@@ -1180,19 +1199,219 @@ def _is_default_profile(profile_path):
     return p.startswith(r + os.sep)
 
 
+# ── Which-browser plumbing (enable prompt + unified /browser) ───────
+# The enable flow asks ONE question before any enable work: which
+# browser to control?  The unified /browser command reuses the same
+# probes to auto-detect a live browser and dispatch to the right plugin.
+
+_BROWSER_CHOICES = {
+    "1": "firefox", "firefox": "firefox", "ff": "firefox", "fox": "firefox",
+    "2": "chrome", "chrome": "chrome", "ch": "chrome", "chromium": "chrome",
+    "3": "both", "both": "both", "all": "both",
+    "4": "none", "none": "none", "skip": "none",
+}
+
+
+def _parse_browser_choice(text):
+    """'firefox|ff|chrome|chromium|both|all|none|skip' (or 1-4) -> the
+    canonical choice; None when unrecognized."""
+    return _BROWSER_CHOICES.get((text or "").strip().lower())
+
+
+def _prompt_which_browser():
+    """The enable-flow question. Interactive stdin reads an answer
+    (re-asking on garbage); non-interactive contexts show the prompt
+    and default to Firefox so automation keeps working."""
+    print("Which browser to control?")
+    print("  1. Firefox")
+    print("  2. Chrome")
+    print("  3. Both")
+    print("  4. None (skip)")
+    if not sys.stdin.isatty():
+        print("  (stdin is not interactive — defaulting to 1. Firefox; "
+              "pass browser=chrome|both|none to choose otherwise)")
+        return "firefox"
+    while True:
+        try:
+            answer = input("browser [1-4]: ")
+        except (EOFError, OSError):
+            print("  (no answer — defaulting to 1. Firefox)")
+            return "firefox"
+        choice = _parse_browser_choice(answer)
+        if choice is not None:
+            return choice
+        print("  please answer 1, 2, 3 or 4 "
+              "(Firefox / Chrome / Both / None)")
+
+
+def _marionette_probe():
+    """True when a Marionette server answers on the control port (used
+    by /browser auto-detect). Fast-fail TCP peek, no session created."""
+    try:
+        with socket.create_connection((DEFAULT_HOST, _default_port()),
+                                      timeout=1.0) as sock:
+            sock.settimeout(1.0)
+            try:
+                hello = sock.recv(64)
+            except OSError:
+                hello = b""
+            # Marionette greets with {"applicationType":"gecko",...}
+            return b"marionette" in hello.lower() or bool(hello)
+    except (OSError, ValueError):
+        return False
+
+
+def _chrome_probe():
+    """True when Chrome's CDP endpoint answers (used by /browser
+    auto-detect). Delegates to the chrome plugin when it is loaded so
+    the port policy stays in one place; falls back to a bare HTTP peek."""
+    mod = _chrome_module()
+    probe = getattr(mod, "_chrome_probe", None) if mod is not None else None
+    if callable(probe):
+        try:
+            return bool(probe())
+        except Exception:
+            return False
+    port = int(os.environ.get("PRISM32_CHROME_PORT", "9222") or 9222)
+    try:
+        with socket.create_connection((DEFAULT_HOST, port),
+                                      timeout=1.0) as sock:
+            sock.sendall(b"GET /json/version HTTP/1.0\r\nHost: "
+                         + DEFAULT_HOST.encode() + b"\r\n\r\n")
+            return b"webSocketDebuggerUrl" in sock.recv(512)
+    except (OSError, ValueError):
+        return False
+
+
+def _chrome_module():
+    """The chrome_browser plugin module: the already-loaded plugin when
+    Prism32 registered it, else a best-effort import of the sibling
+    file (plugins/chrome_browser.py next to this file). None when
+    unavailable — callers print an honest message, never crash."""
+    if api is not None:
+        mod = getattr(api, "plugins", {}).get("chrome_browser")
+        if mod is not None:
+            return mod
+    try:
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "chrome_browser.py")
+        spec = importlib.util.spec_from_file_location("chrome_browser",
+                                                      path)
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    except Exception:
+        pass
+    return None
+
+
+def _browser_ask():
+    """Ask which browser should handle a /browser command when
+    auto-detect cannot decide (both live, or neither). Returns
+    'firefox'/'chrome'; defaults to Firefox when stdin is not a tty."""
+    print("Which browser should handle this?")
+    print("  1. Firefox")
+    print("  2. Chrome")
+    if not sys.stdin.isatty():
+        print("  (stdin is not interactive — defaulting to 1. Firefox)")
+        return "firefox"
+    while True:
+        try:
+            answer = input("browser [1-2]: ")
+        except (EOFError, OSError):
+            print("  (no answer — defaulting to 1. Firefox)")
+            return "firefox"
+        choice = _parse_browser_choice(answer)
+        if choice in ("firefox", "chrome"):
+            return choice
+        print("  please answer 1 or 2 (Firefox / Chrome)")
+
+
+def _browser_usage():
+    print(_BROWSER_USAGE)
+
+
+_BROWSER_USAGE = """browser commands (/browser) — unified Firefox/Chrome control:
+  /browser <subcommand> [args]        auto-detect the running browser
+                                      (Marionette port vs CDP port) and
+                                      dispatch to /fox or /chrome
+  /browser firefox <sub> [args]       force Firefox
+  /browser chrome <sub> [args]        force Chrome
+  Subcommands are the SAME as /fox and /chrome:
+    open <url>, back|forward|reload|stop, url, title, text [css],
+    read [max_chars], find <css> [text|count|href|value],
+    click <css> [n], type <css> <text>, key <...>, scroll <...>,
+    js <script>, shot [name], tabs, tab <n>, closetab <n>,
+    wait <css> [sec], search <engine> <query>, status, stop
+  One-time setup per browser: /fox enable / /chrome enable (both ask
+  'Which browser to control?' first — answer 3 = Both enables both)."""
+
+
+def cmd_browser(args_str, history, cmd_log):
+    """Unified /browser dispatcher: asks which browser to use (or
+    auto-detects which is running) and forwards to the right plugin.
+    PRINTS its result and returns None (dispatch_capture contract)."""
+    try:
+        rest = (args_str or "").strip()
+        if not rest or rest.lower() in ("help", "?"):
+            _browser_usage()
+            return
+        tokens = rest.split(None, 1)
+        target = _parse_browser_choice(tokens[0])
+        if target in ("firefox", "chrome"):
+            sub = tokens[1].strip() if len(tokens) > 1 else ""
+            if not sub:
+                _browser_usage()
+                return
+        else:
+            target = None
+            sub = rest
+        if target is None:
+            ff_live = _marionette_probe()
+            ch_live = _chrome_probe()
+            if ff_live and not ch_live:
+                target = "firefox"
+            elif ch_live and not ff_live:
+                target = "chrome"
+            else:
+                # both live or neither live: the user decides
+                target = _browser_ask()
+        if target == "firefox":
+            cmd_fox(sub, history, cmd_log)
+        else:
+            mod = _chrome_module()
+            if mod is None:
+                print("browser: chrome plugin not found "
+                      "(plugins/chrome_browser.py) — run '/browser "
+                      "firefox ...' or install the plugin")
+                return
+            mod.cmd_chrome(sub, history, cmd_log)
+    except KeyboardInterrupt:
+        raise
+    except SystemExit:
+        raise
+    except Exception as exc:
+        print(f"browser: {exc}")
+
+
 def _fox_enable(rest):
     """/fox enable — the ONE-TIME permanent enable. The ONLY flow that
     ever closes Firefox, and it does it exactly once, gracefully. For
     the default profile it drives the operator's EVERYDAY Firefox (all
     logins, all tabs); a --profile PATH (or '-P name') scopes the
     restart to that profile's instances, so throwaway profiles never
-    touch the everyday browser."""
+    touch the everyday browser. FIRST it asks which browser to control
+    (Firefox / Chrome / Both / None) and enables the matching plugin(s)
+    — pass browser=firefox|chrome|both|none to skip the question."""
     global _LAUNCH_PID
     tokens = rest.split()
     profile = None
     port = None
     gui = None
     now = False
+    browser_sel = None
     i = 0
     while i < len(tokens):
         tok = tokens[i]
@@ -1203,27 +1422,73 @@ def _fox_enable(rest):
                 print(f"firefox: bad port '{tok[5:]}'")
                 return
             port = int(tok[5:])
+        elif tok.startswith("browser="):
+            browser_sel = _parse_browser_choice(tok[len("browser="):])
+            if browser_sel is None:
+                print(f"firefox: bad browser '{tok[len('browser='):]}' — "
+                      "use browser=firefox|chrome|both|none")
+                return
         elif tok in ("headless", "gui", "visible"):
             gui = tok in ("gui", "visible")
         else:
             if profile is not None:
                 print(f"firefox: unexpected extra argument '{tok}' "
                       "(usage: /fox enable [now] "
-                      "[default|<profile-path>] [port=N])")
+                      "[default|<profile-path>] [port=N] "
+                      "[browser=firefox|chrome|both|none])")
                 return
             profile = tok
         i += 1
+
+    # (0) WHICH BROWSER TO CONTROL? — the one question asked before any
+    # enable work happens. Explicit browser= wins; 'now' (automation)
+    # defaults to Firefox without prompting; interactive stdin asks.
+    choice = browser_sel
+    if choice is None:
+        if now:
+            print("firefox: unattended ('now') — defaulting to 1. Firefox "
+                  "(pass browser=firefox|chrome|both|none to choose)")
+            choice = "firefox"
+        else:
+            choice = _prompt_which_browser()
+    if choice == "none":
+        print("firefox: skipped — no browser control enabled (answer: "
+              "4. None (skip))")
+        return
 
     is_default = profile in (None, "default")
     is_path = (profile is not None and not is_default
                and os.path.isdir(profile))
 
-    if port is not None and not is_path:
+    if choice in ("firefox", "both") and port is not None and not is_path:
         print("firefox: a custom port (port=N) can only be used with an "
               "explicit profile PATH (we won't write prefs into your real "
               "profile). Run /fox enable <profile-path> port=N, or omit "
               "port= to use 2828.")
         return
+
+    # Chrome side of the answer: delegate to the chrome_browser plugin
+    # (its own /chrome enable flow does the Chrome restart/patching).
+    if choice in ("chrome", "both"):
+        mod = _chrome_module()
+        if mod is None:
+            print("firefox: chrome_browser plugin not found (expected "
+                  "plugins/chrome_browser.py beside this file) — cannot "
+                  "enable Chrome")
+        else:
+            ch_args = "enable"
+            if now:
+                ch_args += " now"
+            if port is not None:
+                ch_args += f" port={port}"
+            if gui is False:
+                ch_args += " headless"
+            elif gui is True:
+                ch_args += " gui"
+            mod.cmd_chrome(ch_args, [], [])
+        if choice == "chrome":
+            return
+    # choice "firefox"/"both": fall through to the Firefox enable below.
 
     # (a) A Marionette port is already live: already enabled — attach,
     # persist, and patch the launcher ONLY when the attached session runs
@@ -1985,8 +2250,13 @@ def _fox_help(rest):
 
 
 _USAGE = """firefox browser commands (/fox or /firefox):
-  enable [now] [default|<profile-path>] [port=N]
-                              ONE-TIME permanent enable. If Firefox is
+  enable [now] [default|<profile-path>] [port=N] [browser=...]
+                              ONE-TIME permanent enable. Asks 'Which
+                              browser to control? 1. Firefox / 2. Chrome
+                              / 3. Both / 4. None (skip)' and enables the
+                              matching plugin(s) (browser=firefox|chrome|
+                              both|none skips the question; 'now' alone
+                              defaults to Firefox). For Firefox: if it is
                               already controllable: 'already enabled' +
                               attach. If Firefox is running without
                               control: asks (Enter) for ONE graceful
@@ -1994,11 +2264,10 @@ _USAGE = """firefox browser commands (/fox or /firefox):
                               tabs back — then relaunches it with
                               --marionette and patches your launcher
                               (.desktop) so every future start has
-                              control. 'now' skips the Enter wait
-                              (automation). Non-interactive contexts
-                              never close Firefox. No other /fox command
-                              ever closes Firefox. Undo: delete the
-                              patched launcher file (path is printed).
+                              control. Non-interactive contexts never
+                              close Firefox. No other /fox command ever
+                              closes Firefox. Undo: delete the patched
+                              launcher file (path is printed).
   start [default|<profile-path>] [port=N] [gui|headless]
                               attach to a running Marionette port, else
                               launch Firefox with --marionette. 'default'
@@ -2103,12 +2372,16 @@ ADVERTISEMENT = (
     "over Marionette (their profile's logins/cookies apply — no "
     "re-authentication needed; works for posts, paperwork, research, any "
     "search engine). Run /fox status first: it reports the honest "
-    "connection state. ONE-TIME setup: /fox enable attaches if possible, "
-    "else restarts Firefox ONCE (gracefully — session restore brings "
-    "every tab back) and patches the launcher so future normal launches "
-    "are controllable; after that /fox start just attaches, and NO "
-    "command ever closes tabs or Firefox outside that one enable "
+    "connection state. ONE-TIME setup: /fox enable first asks 'Which "
+    "browser to control? (1. Firefox 2. Chrome 3. Both 4. None)' and "
+    "enables the matching plugin(s); for Firefox it attaches if "
+    "possible, else restarts Firefox ONCE (gracefully — session restore "
+    "brings every tab back) and patches the launcher so future normal "
+    "launches are controllable; after that /fox start just attaches, and "
+    "NO command ever closes tabs or Firefox outside that one enable "
     "restart. /fox start [default|<profile-path>] attaches or launches. "
+    "The unified /browser command auto-detects the running browser and "
+    "dispatches here or to /chrome. "
     "Commands: /fox open <url>, /fox back|forward|reload|stop, "
     "/fox url, /fox title, /fox text [css], /fox read [max_chars], "
     "/fox find <css> [text|count|href|value], /fox click <css> [n] "
@@ -2135,6 +2408,12 @@ def register(plugin_api):
         description="Drive the operator's real Firefox via Marionette "
                     "(logins/cookies apply): open, click, type, read, "
                     "search, screenshots",
+        category="Web Automation",
+    )
+    api.registry.register(
+        "browser", cmd_browser,
+        description="Unified browser control: auto-detect (or ask) "
+                    "Firefox vs Chrome and dispatch to /fox or /chrome",
         category="Web Automation",
     )
     # Always advertise (the commands self-explain their state and /fox

@@ -189,14 +189,43 @@ import json, sys
 for i, inst in enumerate(json.loads(sys.argv[1])):
     url = 'http://{0}:{1}'.format(inst['ip'], inst['port'])
     m = inst.get('models', [])
-    print('  [{0}] {1}  (model: {2})'.format(i + 1, url, m[0] if m else 'default'))
+    role = 'main' if i == 0 else 'subagent'
+    print('  [{0}] {1}  (model: {2})  [{3}]'.format(i + 1, url, m[0] if m else 'default', role))
 " "$SCAN"
     # Use first found instance as default
     BASE="$("$PY3" -c "import json,sys; d=json.loads(sys.argv[1]); print('http://{0}:{1}'.format(d[0]['ip'], d[0]['port']) if d else '')" "$SCAN")"
     MODEL="$("$PY3" -c "import json,sys; d=json.loads(sys.argv[1]); m=d[0].get('models',[]) if d else []; print(m[0] if m else 'default')" "$SCAN")"
     PROVIDER="llama_remote_1"
-    # Build all_providers JSON
-    ALL_P="$("$PY3" -c "
+    # Multi-endpoint subagent swarm: the non-main endpoints become subagent
+    # providers (config.json subagent_fallbacks) so when N agents are called
+    # they route across the N endpoints.
+    ADD_SWARM="Y"
+    if [ -t 0 ]; then
+      if [ "$SCAN_N" -gt 1 ]; then
+        echo ""
+        echo "  Multiple endpoints found — they can serve as a subagent swarm."
+        echo "  Non-main endpoints become subagent providers (subagent_fallbacks)."
+      fi
+      printf "  Add other found endpoints as subagent providers? [Y/n]: "
+      read -r ADD_SWARM || ADD_SWARM="Y"
+      ADD_SWARM="${ADD_SWARM:-Y}"
+    fi
+    case "$ADD_SWARM" in
+      n|N|no|No|NO)
+        # Main endpoint only — the others stay unconfigured
+        ALL_P="$("$PY3" -c "
+import json, sys
+inst = json.loads(sys.argv[1])[0]
+print(json.dumps({'llama_remote_1': {
+    'api_base': 'http://{0}:{1}'.format(inst['ip'], inst['port']),
+    'model': (inst.get('models') or ['default'])[0], 'api_key': ''}}))
+" "$SCAN")"
+        SUB_FALLBACKS="[]"
+        echo "  Skipped — only the first endpoint was added as the main provider"
+        ;;
+      *)
+        # Build all_providers JSON (first = main, rest = subagent swarm)
+        ALL_P="$("$PY3" -c "
 import json, sys
 scan = json.loads(sys.argv[1])
 all_p = {}
@@ -208,15 +237,22 @@ for i, inst in enumerate(scan):
     all_p[key] = {'api_base': url, 'model': model, 'api_key': ''}
 print(json.dumps(all_p))
 " "$SCAN")"
+        SUB_FALLBACKS="$("$PY3" -c "
+import json, sys
+print(json.dumps(['llama_remote_{0}'.format(i) for i in range(2, int(sys.argv[1]) + 1)]))
+" "$SCAN_N")"
+        ;;
+    esac
   else
     echo "  No remote llama.cpp instances found"
     PROVIDER="local"
     BASE="http://127.0.0.1:8080"
     MODEL=""
     ALL_P="{}"
+    SUB_FALLBACKS="[]"
   fi
 
-  # Create config with scanned/default provider
+  # Create config with scanned/default provider + subagent swarm roster
   "$PY3" -c "
 import json, sys
 config = {
@@ -238,9 +274,15 @@ config = {
 all_p = json.loads(sys.argv[4]) if sys.argv[4] else {}
 if all_p:
     config['providers'] = all_p
+fb = json.loads(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] else []
+if fb:
+    config['subagent_fallbacks'] = fb
 print(json.dumps(config, indent=2))
-" "$PROVIDER" "$MODEL" "$BASE" "$ALL_P" > "$RUNTIME_DIR/config.json"
+" "$PROVIDER" "$MODEL" "$BASE" "$ALL_P" "$SUB_FALLBACKS" > "$RUNTIME_DIR/config.json"
   ok "Config created (provider: $PROVIDER)"
+  if [ "$SUB_FALLBACKS" != "[]" ]; then
+    ok "Subagent swarm: $SUB_FALLBACKS"
+  fi
 fi
 
 # Setup runtime

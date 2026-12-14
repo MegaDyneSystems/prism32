@@ -315,3 +315,197 @@ def test_read_footer_input_reads_single_line():
         _footer_reserved = old_footer
         _ANSI_ENABLED = old_ansi
         sys.stdin = old_stdin
+
+
+# ── keyboard regressions (user report 2026-12) ──────────────────────
+
+class _FakeSA:
+    """Minimal subagent stand-in for session browsing / resume tests."""
+    def __init__(self, sid, done=False, result=None):
+        self.id = sid
+        self.task = "t"
+        self.done = done
+        self.result = result
+        self.error = None
+        self._step = 1
+        self.max_steps = 5
+        self._history = []
+        self._last_cmd_snippet = "cmd"
+
+
+def _poll_with_bytes(data):
+    """Drive one _interjection_poll() pass with `data` as the stdin read."""
+    old_select = globals().get('select')
+    old_read = os.read
+    old_stdin = sys.stdin
+
+    class FakeSelect:
+        @staticmethod
+        def select(readable, writable, exceptional, timeout):
+            return ([0], [], [])
+
+    class FakeStdin:
+        def fileno(self):
+            return 0
+
+    try:
+        globals()['select'] = FakeSelect
+        os.read = lambda fd, size: data
+        sys.stdin = FakeStdin()
+        return _interjection_poll()
+    finally:
+        globals()['select'] = old_select
+        os.read = old_read
+        sys.stdin = old_stdin
+
+
+def test_ctrl_p_alone_toggles_pause():
+    """Ctrl+P (\\x10) must freeze the swarm."""
+    global _INTERJECTION_ACTIVE, _INTERJECTION_BUF
+    try:
+        clear_agent_pause()
+        _INTERJECTION_ACTIVE = True
+        _INTERJECTION_BUF = ""
+        _poll_with_bytes(b"\x10")
+        assert agent_pause_requested(), "bare Ctrl+P did not pause the swarm"
+    finally:
+        clear_agent_pause()
+
+
+def test_ctrl_p_inside_larger_chunk_toggles_pause():
+    """\\x10 arriving inside a bigger read must still be handled per-char."""
+    global _INTERJECTION_ACTIVE, _INTERJECTION_BUF
+    try:
+        clear_agent_pause()
+        _INTERJECTION_ACTIVE = True
+        _INTERJECTION_BUF = ""
+        _poll_with_bytes(b"hello\x10world")
+        assert agent_pause_requested(), "Ctrl+P inside a chunk did not pause"
+        assert _INTERJECTION_BUF == "helloworld"
+    finally:
+        clear_agent_pause()
+
+
+def test_ctrl_r_lifts_pause_and_clears_sticky_cancel():
+    """Ctrl+R (\\x12) is the universal 'continue' key."""
+    global _INTERJECTION_ACTIVE, _INTERJECTION_BUF
+    try:
+        clear_agent_pause()
+        request_agent_pause()
+        request_agent_cancel("Agent stopped by Escape")
+        _INTERJECTION_ACTIVE = True
+        _INTERJECTION_BUF = ""
+        _poll_with_bytes(b"\x12")
+        assert not agent_pause_requested(), "Ctrl+R did not lift the pause"
+        assert not agent_cancel_requested(), "Ctrl+R did not clear the sticky cancel"
+    finally:
+        clear_agent_pause()
+        clear_agent_cancel()
+
+
+def test_ctrl_r_resumes_escape_stopped_subagent():
+    """Ctrl+R relaunches subagents stopped by Escape, keeping the work log;
+    typed text rides along as the resume note."""
+    global _INTERJECTION_ACTIVE, _INTERJECTION_BUF
+    launched = []
+    orig_run_async = SubAgent.run_async
+
+    def _fake_run_async(self, quiet=False):
+        launched.append(self.id)
+        return self.id
+
+    SubAgent.run_async = _fake_run_async
+    try:
+        clear_agent_pause()
+        clear_agent_cancel()
+        _INTERJECTION_ACTIVE = True
+        _INTERJECTION_BUF = ""
+        sa = SubAgent("a stopped task")
+        sa._history = [{"role": "system", "content": "s"},
+                       {"role": "user", "content": "Task: x"},
+                       {"role": "assistant", "content": "half done"}]
+        sa.done = True
+        sa.result = "[SUBAGENT CANCELLED] Agent stopped by Escape"
+        sa.error = "Agent stopped by Escape"
+        globals()['_SUBAGENTS'][sa.id] = sa
+        try:
+            _poll_with_bytes(b"keep going\x12")
+            assert launched == [sa.id], f"Ctrl+R did not resume the stopped subagent ({launched})"
+            assert sa._resume is True
+            assert "keep going" in sa._resume_note
+            assert len(sa._history) == 3, "resume must keep the existing work log"
+        finally:
+            globals()['_SUBAGENTS'].pop(sa.id, None)
+    finally:
+        SubAgent.run_async = orig_run_async
+        clear_agent_cancel()
+
+
+def test_left_right_arrows_cycle_sessions_not_buffer():
+    """\\x1b[D / \\x1b[C with an empty buffer browse sessions — the raw
+    sequence bytes must never land in the interjection buffer."""
+    global _INTERJECTION_ACTIVE, _INTERJECTION_BUF, _VIEWED_SESSION
+    subs = globals()['_SUBAGENTS']
+    saved = dict(subs)
+    saved_viewed = _VIEWED_SESSION
+    try:
+        subs.clear()
+        subs['sa_1'] = _FakeSA('sa_1')
+        subs['sa_2'] = _FakeSA('sa_2')
+        _INTERJECTION_ACTIVE = True
+        _INTERJECTION_BUF = ""
+        _VIEWED_SESSION = "main"
+        _poll_with_bytes(b"\x1b[D")
+        assert _VIEWED_SESSION == 'sa_2', f"Left arrow did not cycle ({_VIEWED_SESSION})"
+        assert _INTERJECTION_BUF == '', "arrow bytes leaked into the buffer"
+        _poll_with_bytes(b"\x1b[C")
+        assert _VIEWED_SESSION == 'main', "Right arrow did not cycle back"
+        assert not agent_cancel_requested(), "arrow misread as bare Escape"
+    finally:
+        subs.clear()
+        subs.update(saved)
+        _VIEWED_SESSION = saved_viewed
+        clear_agent_cancel()
+
+
+def test_arrow_empty_buffer_nothing_to_browse_is_noop():
+    """With no subagents an arrow must not flip the footer into interject
+    mode (that swapped the status bar for an empty prompt)."""
+    global _INTERJECTION_ACTIVE, _INTERJECTION_BUF, _INTERJECTION_HAS_TYPED
+    subs = globals()['_SUBAGENTS']
+    saved = dict(subs)
+    try:
+        subs.clear()
+        _INTERJECTION_ACTIVE = True
+        _INTERJECTION_BUF = ""
+        _INTERJECTION_HAS_TYPED = False
+        _poll_with_bytes(b"\x1b[D")
+        assert not _INTERJECTION_HAS_TYPED, \
+            "arrow with empty buffer flipped the footer into interject mode"
+    finally:
+        subs.clear()
+        subs.update(saved)
+
+
+def _fake_sse(*lines):
+    return iter([(ln + "\n").encode() for ln in lines])
+
+
+def test_stream_response_never_tears_down_outer_reader():
+    """Regression root cause: ask_ai retries (network / key-fallback /
+    budget re-ask) call stream_response several times per turn. The old
+    unpaired `finally: _interjection_stop()` killed the outer-owned reader
+    after the FIRST stream — later streams ran with the terminal back in
+    cooked mode, echoing arrows as literal ^[[D and swallowing Ctrl+P/R."""
+    global _INTERJECTION_ACTIVE
+    try:
+        _INTERJECTION_ACTIVE = True   # outer owner (main turn) holds the reader
+        for _ in range(2):
+            stream_response(_fake_sse(
+                'data: {"choices":[{"delta":{"content":"hi"}}]}',
+                'data: [DONE]'))
+            assert _INTERJECTION_ACTIVE, \
+                "stream_response tore down the outer-owned interjection reader"
+    finally:
+        _INTERJECTION_ACTIVE = False
+        clear_agent_cancel()

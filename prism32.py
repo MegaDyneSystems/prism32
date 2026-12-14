@@ -5756,7 +5756,11 @@ def detect_lan_servers(subnet_prefix=None, ports=None, timeout=0.35, workers=128
             return []   # this machine — local probes already cover it
         hits = []
         for port, kind, label in port_kinds:
+            # Retry once on failure — busy inference boxes (llama.cpp under
+            # load) can miss the first TCP accept (~50% hit rate at 0.35s).
             ok, _why = check_endpoint_reachable(f"http://{host}:{port}", timeout=timeout)
+            if not ok:
+                ok, _why = check_endpoint_reachable(f"http://{host}:{port}", timeout=max(timeout * 2, 1.0))
             if ok:
                 hits.append({"suggest": f"{kind}-{host.rsplit('.', 1)[-1]}",
                              "label": f"{label} @ {host}:{port} (LAN)",
@@ -6411,6 +6415,29 @@ def toggle_agent_pause():
                "no new steps start, processes untouched", "warn")
     return True
 
+def resume_stopped_subagents(note=None):
+    """Ctrl+R support: relaunch every subagent an Escape stopped mid-task.
+
+    Escape's sticky cancel kills running subagents at their next checkpoint
+    ('[SUBAGENT CANCELLED]'); their conversation history survives the stop,
+    so a resume CONTINUES the work log instead of restarting the task.
+    `note` (typically what the operator typed before pressing Ctrl+R) is
+    passed along as steering context. Returns the resumed subagent ids."""
+    # A stale sticky cancel would kill the relaunches at their first check.
+    clear_agent_cancel()
+    resumed = []
+    with _subagent_lock:
+        candidates = [sa for sa in list(_SUBAGENTS.values())
+                      if getattr(sa, "done", False)
+                      and str(getattr(sa, "result", "") or "").startswith("[SUBAGENT CANCELLED]")]
+    for sa in candidates:
+        try:
+            if sa.resume(note):
+                resumed.append(sa.id)
+        except Exception:
+            continue
+    return resumed
+
 def _pause_gate(is_main=False):
     """Block while the operator has paused the swarm. Cancel (Escape)
     always beats the pause. On the main loop the interjection reader
@@ -6644,14 +6671,20 @@ def _interjection_poll():
                             # Feature 1: with nothing typed yet, Left/Right
                             # browse sessions (main agent + active subagents);
                             # once the interjection has text they edit it.
-                            if not _INTERJECTION_BUF and cycle_viewed_session(1):
-                                _draw_interjection_footer()
+                            # Empty buffer + nothing to browse = plain no-op:
+                            # flipping _INTERJECTION_HAS_TYPED here would swap
+                            # the session status bar for an empty interject
+                            # prompt just because an arrow was pressed.
+                            if not _INTERJECTION_BUF:
+                                if cycle_viewed_session(1):
+                                    _draw_interjection_footer()
                             else:
                                 _INTERJECTION_CURSOR = min(len(_INTERJECTION_BUF), _INTERJECTION_CURSOR + 1)
                                 _INTERJECTION_HAS_TYPED = True
                         elif seq in ('[D', 'OD'):  # Left
-                            if not _INTERJECTION_BUF and cycle_viewed_session(-1):
-                                _draw_interjection_footer()
+                            if not _INTERJECTION_BUF:
+                                if cycle_viewed_session(-1):
+                                    _draw_interjection_footer()
                             else:
                                 _INTERJECTION_CURSOR = max(0, _INTERJECTION_CURSOR - 1)
                                 _INTERJECTION_HAS_TYPED = True
@@ -6695,9 +6728,21 @@ def _interjection_poll():
                 elif ord(ch) == 18:  # Ctrl-R — resume the swarm
                     # Explicit resume pair for Ctrl-P: \x12 must always work
                     # as "continue" even when the pause was set elsewhere.
+                    # When an Escape stopped the session first, Ctrl+R also
+                    # resumes the stopped subagents — they continue from
+                    # their saved work log, and whatever the operator typed
+                    # rides along as steering context (user report 2026-12).
+                    _resume_note = _INTERJECTION_BUF.strip() or None
+                    _resumed = resume_stopped_subagents(_resume_note)
                     if agent_pause_requested():
                         clear_agent_pause()
                         viz.status("SWARM RESUMED (Ctrl+R) — subagents and AI loop continue", "success")
+                    elif _resumed:
+                        viz.status("SWARM RESUMED (Ctrl+R) — stopped subagent(s) "
+                                   + ", ".join(_resumed) + " continue where they left off", "success")
+                    else:
+                        clear_agent_cancel()
+                        viz.status("SWARM RESUMED (Ctrl+R) — nothing was stopped", "info")
                 elif ord(ch) == 1:  # Ctrl-A = Home
                     _INTERJECTION_CURSOR = 0
                     _INTERJECTION_HAS_TYPED = True
@@ -9523,6 +9568,8 @@ class SubAgent:
         self._slot_pending = False    # waiting for a concurrency slot
         self._steer_lock = threading.Lock()
         self._cancel_event = None     # per-run cancel (sync /delegate Escape)
+        self._resume = False          # Ctrl+R relaunch: keep the work log
+        self._resume_note = ""        # operator text typed before Ctrl+R
 
     def steer(self, message):
         """Deliver a mid-task steering message from the captain or
@@ -9532,6 +9579,24 @@ class SubAgent:
         with self._steer_lock:
             self._history.append({"role": "user",
                 "content": f"[STEER — from the captain agent] {message}"})
+
+    def resume(self, note=None):
+        """Ctrl+R: relaunch a run the operator stopped with Escape.
+
+        Only subagents stopped mid-task ('[SUBAGENT CANCELLED]') qualify.
+        The conversation history survives the stop — _run_loop keeps it and
+        appends a [RESUME] note — so the subagent continues from where it
+        left off instead of redoing the whole task."""
+        if not str(self.result or "").startswith("[SUBAGENT CANCELLED]"):
+            return False
+        self.result = None
+        self.error = None
+        self.done = False
+        self._cancel_event = None   # a fresh run must not inherit the Escape
+        self._resume = True
+        self._resume_note = (note or "").strip()
+        self.run_async(quiet=True)
+        return True
 
     def _emit_pulse(self):
         """Progress heartbeat into the agent-event log (graded
@@ -9560,7 +9625,19 @@ class SubAgent:
         # /wait blocked indefinitely, and the reaper never collected it.
         try:
             t = T()
-            self._history = self._build_history()
+            if self._resume and self._history:
+                # Ctrl+R resume of an Escape-stopped run: the work log
+                # survives the stop — continue from where it left off
+                # instead of rebuilding (and losing) the history.
+                self._resume = False
+                _rnote = (self._resume_note or "").strip()
+                self._history.append({"role": "user", "content":
+                    "[RESUME] The operator stopped the swarm with Escape and has "
+                    "now resumed it (Ctrl+R). Continue the task from where you "
+                    "left off — do not redo completed work."
+                    + (f"\nOperator note: {_rnote}" if _rnote else "")})
+            else:
+                self._history = self._build_history()
             # Snapshot of the quantum state embedded in the system prompt —
             # later batches deliver only the delta (see the [QUANTUM UPDATE]
             # injection below), keeping the prompt prefix stable.
@@ -10921,6 +10998,20 @@ def stream_response(resp, cancel_event=None):
     tool_calls_acc = {}  # index -> {'name': str, 'args': [str fragments]}
     finish_reason = None
     reasoning_seen = False
+    # Keyboard ownership (user report 2026-12): the interjection reader
+    # belongs to whoever STARTED it (main turn / run_cancelable_blocking /
+    # run_cmd / _pause_gate). The old unconditional `finally:
+    # _interjection_stop()` below tore down that OUTER reader after the
+    # first stream of a turn — every later stream inside the same ask_ai
+    # (network retry, 429 multi-key fallback, budget re-ask, announce
+    # nudge) then ran with the terminal restored to cooked mode, so
+    # Ctrl+P / Ctrl+R were echoed as `^P`/`^R`, arrows as literal `^[[D`
+    # bytes, and none of them ever reached the handler. Only own (and
+    # clean up) a reader this call started itself.
+    _owned_reader = False
+    if _can_cancel_foreground_input() and not _INTERJECTION_ACTIVE:
+        _interjection_start()
+        _owned_reader = True
 
     def _filter_visible_content(text, final=False):
         data = fence_state["pending"] + text
@@ -11163,10 +11254,13 @@ def stream_response(resp, cancel_event=None):
             pass
         raise
     finally:
-        try:
-            _interjection_stop()
-        except Exception:
-            pass
+        # Only release a reader we acquired above — never tear down the
+        # outer owner's reader/termios (see the ownership note at the top).
+        if _owned_reader:
+            try:
+                _interjection_stop()
+            except Exception:
+                pass
 _RE_TOOL_CALL_NATIVE = re.compile(r'<\|tool_call_begin\|>.*?<\|tool_call_argument_begin\|>\s*(\{.*?\})\s*<\|tool_call_end\|>', re.DOTALL)
 
 def looks_like_announcement(text):
@@ -16282,7 +16376,10 @@ def _provider_detail(name, input_fn=input):
             return
         if c == "e":
             cmd_provider_edit(name, input_fn=input_fn)
-            return  # edit flow already shows summary + test — don't reprint detail
+            # Edit flow already shows summary + test — don't reprint the
+            # detail view here, and tell the caller (the provider menu) so
+            # it doesn't reprint the provider screen either.
+            return True
         elif c == "t":
             cmd_provider_test(name)
         elif c == "r":
@@ -16363,7 +16460,12 @@ def cmd_provider_menu(input_fn=input, detect_fn=detect_local_servers):
                 Config.set_provider_entry(_name, api_base=row["base"])
                 _switch_main_provider(_name)
             continue
-        _provider_detail(row["name"], input_fn=input_fn)
+        # A finished edit flow already showed its summary + test output —
+        # break instead of looping back to a second render of the provider
+        # screen (double-print bug). Other actions ([b]ack/[t]est/[s]witch)
+        # return falsy and keep the menu loop intact.
+        if _provider_detail(row["name"], input_fn=input_fn):
+            break
 
 
 def cmd_image(args_str):

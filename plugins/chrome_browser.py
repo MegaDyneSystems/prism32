@@ -1,0 +1,1960 @@
+"""
+Prism32 Chrome/Chromium Browser Plugin — /chrome and /chromium
+==============================================================
+
+Real web browsing from inside the agent, driving the OPERATOR'S actual
+Chrome (or Chromium) session: same profile, same logins, same cookies —
+no re-auth. Built directly on the Chrome DevTools Protocol (CDP) over a
+WebSocket, speaking the wire protocol with pure stdlib sockets — NO
+websocket-client package, NO asyncio, NO event loops. This mirrors the
+firefox_browser plugin's architecture (command handlers PRINT results
+and return None; a plugin error prints 'chrome: <error>' and NEVER
+kills the host REPL).
+
+CDP WIRE PROTOCOL
+-----------------
+Discovery (plain HTTP on the debugging port, default 9222):
+    GET /json/version   -> browser-level info incl. webSocketDebuggerUrl
+    GET /json/list      -> array of targets (tabs): {id, type, title, url,
+                           webSocketDebuggerUrl}. type == "page" are tabs;
+                           service_workers/extensions are NOT tabs.
+    GET /json/activate/<id>   -> focus a tab
+    GET /json/close/<id>      -> close a tab
+
+Per-tab WebSocket (webSocketDebuggerUrl, e.g.
+ws://127.0.0.1:9222/devtools/page/<id>) carries JSON messages:
+    client -> server:  {"id": <int>, "method": "<Domain.method>",
+                        "params": {...}}
+    server -> client:  {"id": <int>, "result": {...}}      (success)
+                       {"id": <int>, "error": {"message": ...}} (failure)
+                       {"method": "<Event>", "params": {...}}   (event,
+                       NO id — must be skipped while waiting for the
+                       matching id; CDP floods events like
+                       Page.loadEventFired / Network.requestWillBeSent).
+
+WebSocket framing (RFC 6455): client frames MUST be masked; text frames
+opcode 0x1, continuation 0x0 (FIN bit marks the last fragment), ping
+0x9 must be answered with a pong 0xA echoing the payload, close 0x8
+ends the connection. Payload length: 7-bit (<126), then 16-bit (126),
+then 64-bit (127). The handshake is an HTTP GET with
+Upgrade: websocket + Sec-WebSocket-Key, answered with 101 and
+Sec-WebSocket-Accept = base64(SHA1(key + RFC-6455-GUID)).
+
+COMMANDS USED (verified against Chrome's current protocol):
+    Page.navigate           {"url"} -> {"frameId"}
+    Page.reload / Page.stopLoading
+    Page.captureScreenshot  {"format": "png"} -> {"data": base64 PNG}
+    Runtime.evaluate        {"expression", "returnByValue": true}
+                            -> {"result": {"type", "value"},
+                                "exceptionDetails"?}
+    DOM.enable / DOM.getDocument {"depth": 0} -> {"root": {"nodeId":...}}
+    DOM.querySelector       {"nodeId", "selector"} -> {"nodeId"} (0 = none)
+    DOM.getBoxModel         {"nodeId"} -> {"content": [x1,y1..x4,y4]}
+    Input.dispatchMouseEvent{"type": mouseMoved|mousePressed|mouseReleased,
+                             "x", "y", "button", "clickCount"}
+    Input.insertText        {"text"} — types into the FOCUSED element
+    Input.dispatchKeyEvent  {"type": rawKeyDown|keyUp|char, "key", "code",
+                             "windowsVirtualKeyCode", "text"}
+    Target.activateTarget / Target.closeTarget (also via HTTP above)
+
+ENABLE / COOKIES (mirrors the fox plugin's contract):
+    `/chrome start` NEVER closes Chrome. It attaches to the user's
+    RUNNING Chrome when its debugging port is live — that is how the
+    operator's existing cookies/sessions apply (Chrome must have been
+    launched with --remote-debugging-port=9222). If Chrome runs WITHOUT
+    the debugging port, start prints one honest line: run /chrome
+    enable.
+    `/chrome enable` is the ONE-TIME permanent enable: if the port is
+    live it just attaches ("already enabled"); else it asks (Enter) for
+    ONE graceful restart (SIGTERM = clean shutdown; session restore
+    brings the tabs back), relaunches Chrome with
+    --remote-debugging-port=9222, and patches a user-level .desktop
+    copy of the launcher so every FUTURE normal launch keeps the
+    debugging port (marker-guarded, idempotent). No other command ever
+    signals Chrome. NOTE: Chrome >= 136 refuses --remote-debugging-port
+    on the DEFAULT user-data-dir (security hardening) — when the
+    relaunch does not open the port, enable says so honestly and prints
+    the manual alternative (--user-data-dir=<copy-of-profile>).
+"""
+
+import base64
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+from urllib.parse import quote_plus, urlparse
+
+# Prism32 plugin API (set by register()).
+api = None
+
+# ── Locations (all plugin files live under ~/.prism32/chrome/) ──────
+CHROME_DIR = os.path.join(os.path.expanduser("~"), ".prism32", "chrome")
+STATE_FILE = os.path.join(CHROME_DIR, "state.json")
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 9222
+
+# How long /chrome enable waits for a SIGTERMed Chrome to exit cleanly.
+TERM_WAIT_SEC = 20.0
+
+# The honest one-time notice /chrome enable prints before the ONE restart.
+ENABLE_NOTICE = (
+    "Enabling browser control requires ONE Chrome restart (session "
+    "restore brings all your tabs back — nothing is lost). Save any "
+    "unsaved work in Chrome, then press Enter (Ctrl-C to cancel).")
+
+# Marker comment in the patched user-level .desktop (idempotence guard).
+DESKTOP_MARKER = "# prism32-chrome"
+
+_CONNECT_TIMEOUT = 8
+_CMD_TIMEOUT = 360
+
+# Frame caps (Bug-hardening): an over-long header/body raises instead of
+# eating memory.
+_MAX_HEADER_BYTES = 8 * 1024
+_MAX_BODY_BYTES = 10 * 1024 * 1024
+
+TEXT_CAP = 3000
+
+# Single-key events for /chrome key: name -> (key, code, vkcode, text).
+KEY_EVENTS = {
+    "enter": ("Enter", "Enter", 13, "\r"),
+    "return": ("Enter", "Enter", 13, "\r"),
+    "tab": ("Tab", "Tab", 9, ""),
+    "esc": ("Escape", "Escape", 27, ""),
+    "escape": ("Escape", "Escape", 27, ""),
+    "backspace": ("Backspace", "Backspace", 8, ""),
+    "space": (" ", "Space", 32, " "),
+    "delete": ("Delete", "Delete", 46, ""),
+    "home": ("Home", "Home", 36, ""),
+    "end": ("End", "End", 35, ""),
+    "pageup": ("PageUp", "PageUp", 33, ""),
+    "pagedown": ("PageDown", "PageDown", 34, ""),
+    "up": ("ArrowUp", "ArrowUp", 38, ""),
+    "arrowup": ("ArrowUp", "ArrowUp", 38, ""),
+    "down": ("ArrowDown", "ArrowDown", 40, ""),
+    "arrowdown": ("ArrowDown", "ArrowDown", 40, ""),
+    "left": ("ArrowLeft", "ArrowLeft", 37, ""),
+    "arrowleft": ("ArrowLeft", "ArrowLeft", 37, ""),
+    "right": ("ArrowRight", "ArrowRight", 39, ""),
+    "arrowright": ("ArrowRight", "ArrowRight", 39, ""),
+}
+
+SEARCH_ENGINES = {
+    "ddg": "https://duckduckgo.com/?q={q}",
+    "lite": "https://lite.duckduckgo.com/lite/?q={q}",
+    "google": "https://www.google.com/search?q={q}",
+    "startpage": "https://www.startpage.com/sp/search?query={q}",
+    "marginalia": "https://old-search.marginalia.nu/search?query={q}",
+    "mojeek": "https://www.mojeek.com/search?q={q}",
+    "wiby": "https://wiby.com/?q={q}",
+}
+
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+class ChromeError(Exception):
+    """Clean, printable failure (protocol or connection level)."""
+
+
+# ── WebSocket framing (pure stdlib, RFC 6455) ───────────────────────
+
+def _encode_frame(opcode, payload, mask=True, fin=True):
+    """One WebSocket frame. Clients MUST mask (RFC 6455 §5.3). fin=False
+    emits a non-final fragment (continuation frames follow)."""
+    if not isinstance(payload, (bytes, bytearray)):
+        raise TypeError("payload must be bytes")
+    b0 = (0x80 if fin else 0x00) | (opcode & 0x0F)
+    ln = len(payload)
+    if ln < 126:
+        header = bytes([b0, (0x80 if mask else 0x00) | ln])
+    elif ln < 65536:
+        header = bytes([b0, (0x80 if mask else 0x00) | 126]) \
+            + struct.pack(">H", ln)
+    else:
+        header = bytes([b0, (0x80 if mask else 0x00) | 127]) \
+            + struct.pack(">Q", ln)
+    if not mask:
+        return header + bytes(payload)
+    key = os.urandom(4)
+    masked = bytes(b ^ key[i % 4] for i, b in enumerate(payload))
+    return header + key + masked
+
+
+def _decode_frame(data):
+    """Parse ONE frame from a bytes buffer.
+    Returns (fin, opcode, payload, consumed). Raises ChromeError on a
+    truncated/hostile frame, ValueError when the body exceeds
+    _MAX_BODY_BYTES."""
+    if len(data) < 2:
+        raise ChromeError("truncated websocket frame header")
+    b0, b1 = data[0], data[1]
+    fin = bool(b0 & 0x80)
+    opcode = b0 & 0x0F
+    masked = bool(b1 & 0x80)
+    ln = b1 & 0x7F
+    off = 2
+    if ln == 126:
+        if len(data) < off + 2:
+            raise ChromeError("truncated websocket frame length")
+        ln = struct.unpack(">H", data[off:off + 2])[0]
+        off += 2
+    elif ln == 127:
+        if len(data) < off + 8:
+            raise ChromeError("truncated websocket frame length")
+        ln = struct.unpack(">Q", data[off:off + 8])[0]
+        off += 8
+    if ln > _MAX_BODY_BYTES:
+        raise ValueError(
+            f"websocket frame body of {ln} bytes exceeds the "
+            f"{_MAX_BODY_BYTES} byte limit")
+    key = b""
+    if masked:
+        if len(data) < off + 4:
+            raise ChromeError("truncated websocket mask key")
+        key = data[off:off + 4]
+        off += 4
+    if len(data) < off + ln:
+        raise ChromeError("truncated websocket frame payload")
+    payload = bytes(data[off:off + ln])
+    if masked:
+        payload = bytes(b ^ key[i % 4] for i, b in enumerate(payload))
+    return fin, opcode, payload, off + ln
+
+
+class _WS:
+    """One RFC 6455 client connection to a CDP endpoint. NOT thread-safe
+    on its own — every use goes through the module lock in _call()."""
+
+    def __init__(self, url):
+        parsed = urlparse(url)
+        if parsed.scheme != "ws":
+            raise ChromeError(f"not a ws:// URL: {url}")
+        self.host = parsed.hostname or DEFAULT_HOST
+        self.port = parsed.port or 80
+        self.path = parsed.path or "/"
+        self.sock = socket.create_connection((self.host, self.port),
+                                             timeout=_CONNECT_TIMEOUT)
+        self.sock.settimeout(_CMD_TIMEOUT)
+        self._buf = b""
+        self.closed = False
+        self._handshake()
+
+    # -- handshake ----------------------------------------------------
+
+    def _handshake(self):
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET {self.path} HTTP/1.1\r\n"
+            f"Host: {self.host}:{self.port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n")
+        self.sock.sendall(req.encode("ascii"))
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            if len(buf) > _MAX_HEADER_BYTES:
+                raise ChromeError("websocket handshake response too large")
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ChromeError(
+                    "Chrome closed the socket during the websocket "
+                    "handshake (is this really the CDP port?)")
+            buf += chunk
+        head, _, rest = buf.partition(b"\r\n\r\n")
+        self._buf = rest
+        lines = head.decode("latin-1").split("\r\n")
+        if " 101 " not in lines[0] and not lines[0].endswith(" 101"):
+            raise ChromeError(
+                f"websocket upgrade refused: {lines[0].strip()}")
+        expect = base64.b64encode(
+            hashlib.sha1((key + _WS_GUID).encode("ascii")).digest())
+        accept = ""
+        for ln in lines[1:]:
+            if ln.lower().startswith("sec-websocket-accept:"):
+                accept = ln.split(":", 1)[1].strip()
+        if accept != expect.decode("ascii"):
+            raise ChromeError("bad Sec-WebSocket-Accept from Chrome")
+
+    # -- frame I/O ----------------------------------------------------
+
+    def _recv_exact(self, n):
+        while len(self._buf) < n:
+            try:
+                chunk = self.sock.recv(max(4096, n - len(self._buf)))
+            except socket.timeout:
+                raise ChromeError(
+                    "timed out waiting for Chrome (page still loading?)")
+            if not chunk:
+                raise ChromeError("chrome websocket closed")
+            self._buf += chunk
+        out, self._buf = self._buf[:n], self._buf[n:]
+        return out
+
+    def _recv_frame(self):
+        head = self._recv_exact(2)
+        b1 = head[1]
+        ln = b1 & 0x7F
+        extra = 2 if ln == 126 else (8 if ln == 127 else 0)
+        if b1 & 0x80:
+            extra += 4
+        raw = head + self._recv_exact(extra)
+        body_len = _decode_len(raw)
+        raw += self._recv_exact(body_len)
+        fin, opcode, payload, _ = _decode_frame(raw)
+        return fin, opcode, payload
+
+    def send_text(self, text):
+        self.sock.sendall(_encode_frame(0x1, text.encode("utf-8"),
+                                        mask=True))
+
+    def recv_text(self):
+        """One complete text message (fragmentation + ping/pong handled).
+        Raises ChromeError on close/EOF."""
+        parts = []
+        while True:
+            if self.closed:
+                raise ChromeError("chrome websocket closed")
+            fin, opcode, payload = self._recv_frame()
+            if opcode == 0x9:                      # ping -> pong
+                self.sock.sendall(_encode_frame(0xA, payload, mask=True))
+                continue
+            if opcode == 0xA:                      # pong: ignore
+                continue
+            if opcode == 0x8:                      # close
+                self.closed = True
+                raise ChromeError("chrome websocket closed")
+            if opcode in (0x1, 0x2, 0x0):
+                parts.append(payload)
+                if fin:
+                    try:
+                        return b"".join(parts).decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise ChromeError(f"bad UTF-8 from Chrome: {exc}")
+            # unknown opcode: ignore per RFC 6455 §8.3 fallback
+
+    def close(self):
+        self.closed = True
+        try:
+            self.sock.sendall(_encode_frame(0x8, b"", mask=True))
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def _decode_len(raw):
+    """Body length of an encoded frame (header only needed)."""
+    b1 = raw[1]
+    ln = b1 & 0x7F
+    if ln == 126:
+        return struct.unpack(">H", raw[2:4])[0]
+    if ln == 127:
+        return struct.unpack(">Q", raw[2:10])[0]
+    return ln
+
+
+# ── CDP request/response over one WebSocket ─────────────────────────
+
+class _CDP:
+    """One WebSocket to ONE tab target. Methods are matched to replies
+    by the integer id — events (no id) are skipped, never confused with
+    responses."""
+
+    def __init__(self, ws_url):
+        self.ws = _WS(ws_url)
+        self._next_id = 0
+
+    def cmd(self, method, params=None):
+        self._next_id += 1
+        my_id = self._next_id
+        self.ws.send_text(json.dumps(
+            {"id": my_id, "method": method, "params": params or {}}))
+        while True:
+            msg = json.loads(self.ws.recv_text())
+            if not isinstance(msg, dict):
+                continue
+            if "id" not in msg:
+                continue                      # event: skip
+            if msg.get("id") != my_id:
+                continue                      # stale reply: skip
+            if msg.get("error"):
+                err = msg["error"]
+                raise ChromeError(
+                    f"{err.get('message', err)!s}")
+            return msg.get("result")
+
+    def close(self):
+        self.ws.close()
+
+
+# ── Module state: one connection, one lock ──────────────────────────
+
+_LOCK = threading.RLock()
+_CONN = None            # live _CDP for the CURRENT tab, or None
+_TARGET_ID = None       # id of the current tab target
+_LAUNCH_PID = None
+
+
+# ── State file + probes ─────────────────────────────────────────────
+
+def _read_state():
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        if isinstance(st, dict):
+            return st
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _dump_state(st):
+    try:
+        os.makedirs(CHROME_DIR, exist_ok=True)
+        with open(STATE_FILE, "w", encoding="utf-8") as fh:
+            json.dump(st, fh)
+    except OSError:
+        pass
+
+
+def _write_state(port, pid, user_data=""):
+    st = _read_state()
+    st.update({"port": port, "pid": pid, "user_data": user_data,
+               "started": time.strftime("%Y-%m-%d %H:%M:%S")})
+    _dump_state(st)
+
+
+def _update_state(**fields):
+    st = _read_state()
+    st.update(fields)
+    _dump_state(st)
+
+
+def _pid_alive(pid):
+    if not pid:
+        return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _default_port():
+    """Explicit env override > last state file > 9222 (valid ports only)."""
+    env = os.environ.get("PRISM32_CHROME_PORT", "").strip()
+    if env.isdigit():
+        port = int(env)
+        if 1 <= port <= 65535:
+            return port
+    st = _read_state()
+    port = st.get("port")
+    if isinstance(port, int) and 1 <= port <= 65535:
+        return port
+    return DEFAULT_PORT
+
+
+def _chrome_probe():
+    """True when a CDP endpoint answers on the debugging port (used by
+    the unified /browser auto-detect). Fast fail."""
+    url = f"http://{DEFAULT_HOST}:{_default_port()}/json/version"
+    try:
+        with urllib.request.urlopen(url, timeout=1.5) as resp:
+            resp.read(256)
+        return True
+    except Exception:
+        return False
+
+
+# ── CDP HTTP endpoint helpers ───────────────────────────────────────
+
+def _http_get_json(path, timeout=8):
+    url = f"http://{DEFAULT_HOST}:{_default_port()}{path}"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except (OSError, ValueError) as exc:
+        raise ChromeError(
+            f"cannot reach Chrome's debugging port at "
+            f"{DEFAULT_HOST}:{_default_port()} ({exc}) — run /chrome start")
+
+
+def _list_page_targets():
+    """Tabs only: /json/list entries with type == 'page' (service
+    workers and extensions are NOT tabs)."""
+    data = _http_get_json("/json/list")
+    if not isinstance(data, list):
+        return []
+    return [t for t in data
+            if isinstance(t, dict) and t.get("type") == "page"]
+
+
+# ── Connection plumbing ─────────────────────────────────────────────
+
+def _connect(target_id=None):
+    """(Re)establish the CDP connection to a tab. Prefers `target_id`,
+    else the first page target. Raises ChromeError when not listening."""
+    global _CONN, _TARGET_ID
+    targets = _list_page_targets()
+    if not targets:
+        raise ChromeError(
+            "Chrome is listening but has no page tabs — open a tab, or "
+            "run /chrome open <url>")
+    pick = None
+    if target_id:
+        for t in targets:
+            if t.get("id") == target_id:
+                pick = t
+                break
+        if pick is None:
+            raise ChromeError(f"no tab with id {target_id}")
+    else:
+        pick = targets[0]
+    try:
+        _CONN = _CDP(pick["webSocketDebuggerUrl"])
+    except (OSError, KeyError, socket.timeout) as exc:
+        _CONN = None
+        raise ChromeError(f"cannot open CDP websocket: {exc}")
+    _TARGET_ID = pick.get("id")
+    return _CONN
+
+
+def _close_conn():
+    global _CONN, _TARGET_ID
+    if _CONN is not None:
+        try:
+            _CONN.close()
+        except Exception:
+            pass
+    _CONN = None
+    _TARGET_ID = None
+
+
+def _connected():
+    return _CONN is not None
+
+
+def _require_conn():
+    if not _connected():
+        raise ChromeError("not connected — run /chrome start")
+
+
+# ── Auto-retry policy (mirrors the fox plugin) ──────────────────────
+# Safe to re-send after a dropped connection: read-only commands.
+# Everything else is a MUTATION and is NEVER auto-retried (a dropped
+# socket may still have executed the click/type/navigate browser-side).
+_IDEMPOTENT = {
+    "Runtime.evaluate", "DOM.enable", "DOM.getDocument", "DOM.querySelector",
+    "DOM.getBoxModel", "Page.captureScreenshot", "Target.getTargetInfo",
+    "Page.getNavigationHistory",
+}
+
+
+def _call(method, params=None):
+    """Send one CDP command under the module lock with one auto-reconnect
+    for idempotent methods only. Returns the 'result' object."""
+    global _CONN
+    with _LOCK:
+        for attempt in (1, 2):
+            if _CONN is None:
+                _connect()
+            try:
+                return _CONN.cmd(method, params)
+            except (OSError, ChromeError) as exc:
+                _close_conn()
+                if method not in _IDEMPOTENT:
+                    raise ChromeError(
+                        f"connection to Chrome lost during '{method}' — it "
+                        "may have executed, verify before retrying")
+                if attempt == 1:
+                    continue
+                if isinstance(exc, ChromeError) and "lost during" not in str(exc):
+                    raise
+                raise ChromeError(f"connection to Chrome lost: {exc}")
+    raise ChromeError("unreachable")
+
+
+def _js(expression):
+    """Synchronous JS via Runtime.evaluate; returns the plain value."""
+    res = _call("Runtime.evaluate",
+                {"expression": expression, "returnByValue": True,
+                 "awaitPromise": False})
+    if isinstance(res, dict) and res.get("exceptionDetails"):
+        det = res["exceptionDetails"]
+        text = det.get("text", "JS error")
+        exc = det.get("exception", {})
+        raise ChromeError(f"JS error: {exc.get('description') or text}")
+    if isinstance(res, dict) and isinstance(res.get("result"), dict):
+        return res["result"].get("value")
+    return None
+
+
+# ── Small helpers used by command bodies ────────────────────────────
+
+def _norm_url(url):
+    u = url.strip()
+    if u.startswith("data:"):
+        return u
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.\-]*://", u) or u.startswith("about:"):
+        return u
+    if re.match(r"^(localhost|127\.0\.0\.1)([:/]|$)", u) or \
+       re.match(r"^[^/:\s]+:\d+([/?#]|$)", u):
+        return "http://" + u
+    return "https://" + u
+
+
+def _trim(text, limit=160):
+    text = (text or "").strip().replace("\n", " / ")
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _page_title():
+    return _js("return document.title;") or ""
+
+
+def _page_url():
+    return _js("return location.href;") or ""
+
+
+# ── Selector argument parsing (same rules as the fox plugin) ────────
+
+def _split_quoted(rest):
+    s = (rest or "").strip()
+    if s[:1] in ("\"", "'"):
+        q = s[0]
+        end = s.find(q, 1)
+        if end == -1:
+            return s[1:], ""
+        return s[1:end], s[end + 1:].strip()
+    return None, s
+
+
+def _split_on_dashdash(s):
+    in_q = None
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if in_q is not None:
+            if ch == in_q:
+                in_q = None
+            i += 1
+            continue
+        if ch in "\"'":
+            in_q = ch
+            i += 1
+            continue
+        if ch == "-" and s.startswith("--", i):
+            before_ok = (i == 0) or s[i - 1].isspace()
+            after = i + 2
+            after_ok = (after >= n) or s[after].isspace()
+            if before_ok and after_ok:
+                return s[:i], s[after:]
+            i = after
+            continue
+        i += 1
+    return s, None
+
+
+# ── Element location (DOM.querySelector + JS fallback) ─────────────
+
+def _dom_root_node():
+    _call("DOM.enable", {})
+    doc = _call("DOM.getDocument", {"depth": 0})
+    return (doc or {}).get("root", {}).get("nodeId", 0)
+
+
+def _dom_node_id(selector):
+    """nodeId for the FIRST match of a CSS selector (0 when none)."""
+    root = _dom_root_node()
+    if not root:
+        return 0
+    res = _call("DOM.querySelector",
+                {"nodeId": root, "selector": selector})
+    return (res or {}).get("nodeId", 0) or 0
+
+
+def _wait_exists(selector, wait_sec=8.0):
+    deadline = time.time() + max(0.0, wait_sec)
+    while True:
+        found = _js(
+            "return document.querySelector("
+            + json.dumps(selector) + ") !== null;")
+        if found:
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.25)
+
+
+def _element_center(selector, n=1):
+    """Viewport center of the nth match (1-based) via DOM box model;
+    falls back to getBoundingClientRect JS. Returns (x, y) or None."""
+    node = 0
+    if n == 1:
+        try:
+            node = _dom_node_id(selector)
+        except ChromeError:
+            node = 0
+    if node:
+        try:
+            box = _call("DOM.getBoxModel", {"nodeId": node})
+            quad = (box or {}).get("content") or []
+            if len(quad) == 8:
+                xs = quad[0::2]
+                ys = quad[1::2]
+                return (sum(xs) / 4.0, sum(ys) / 4.0)
+        except ChromeError:
+            pass
+    coords = _js(
+        "var els = document.querySelectorAll("
+        + json.dumps(selector) + ");"
+        f"var e = els[{max(0, n - 1)}];"
+        "if (!e) return null;"
+        "e.scrollIntoView({block: 'center', inline: 'center'});"
+        "var r = e.getBoundingClientRect();"
+        "return [r.left + r.width / 2, r.top + r.height / 2];")
+    if isinstance(coords, list) and len(coords) == 2:
+        return (float(coords[0]), float(coords[1]))
+    return None
+
+
+# ── Running-Chrome detection + graceful close (ENABLE flow ONLY) ────
+
+def _pgrep(args):
+    try:
+        out = subprocess.run(["pgrep"] + args, capture_output=True,
+                             text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [int(p) for p in out.split() if p.isdigit()]
+
+
+def _proc_comm(pid):
+    try:
+        with open(f"/proc/{pid}/comm", "r", encoding="utf-8",
+                  errors="replace") as fh:
+                return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def _chrome_running():
+    """True if any Chrome/Chromium main process is running."""
+    return bool(_pgrep(["chrome"]) or _pgrep(["chromium"]))
+
+
+def _chrome_pids_for_cmdline(pattern):
+    """Chrome MAIN-process pids whose command line contains `pattern`
+    (e.g. a --user-data-dir path) — shells and this REPL mentioning the
+    path are excluded via the comm check."""
+    me, parent = os.getpid(), os.getppid()
+    pids = []
+    for pid in _pgrep(["-f", "--", pattern]):
+        if pid in (me, parent):
+            continue
+        comm = _proc_comm(pid)
+        if comm.startswith("chrome") or comm.startswith("chromium"):
+            pids.append(pid)
+    return pids
+
+
+def _pid_gone(pid):
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return True
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            stat = fh.read()
+        tail = stat[stat.rindex(b")") + 2:]
+        return tail.startswith(b"Z")
+    except (OSError, ValueError):
+        return False
+
+
+def _graceful_close_chrome(pattern=None):
+    """SIGTERM Chrome and wait for a CLEAN exit (never SIGKILL — Chrome
+    saves the session on SIGTERM, which is what makes the enable restart
+    tab-safe). pattern=None -> every Chrome/Chromium via pkill; a
+    pattern -> only matching instances. Returns True when all exited."""
+    if pattern is None:
+        ok = False
+        for pat in ("chrome", "chromium"):
+            try:
+                subprocess.run(["pkill", "-TERM", pat], timeout=10)
+                ok = True
+            except (OSError, subprocess.SubprocessError) as exc:
+                print(f"chrome: could not signal {pat}: {exc}")
+        if not ok:
+            return False
+        time.sleep(0.3)
+    else:
+        for pid in _chrome_pids_for_cmdline(pattern):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        time.sleep(0.3)
+    deadline = time.time() + TERM_WAIT_SEC
+    while time.time() < deadline:
+        if pattern is None:
+            alive = [p for p in (_pgrep(["chrome"]) + _pgrep(["chromium"]))
+                     if not _pid_gone(p)]
+        else:
+            alive = [p for p in _chrome_pids_for_cmdline(pattern)
+                     if not _pid_gone(p)]
+        if not alive:
+            return True
+        for pid in alive:
+            try:
+                os.waitpid(pid, os.WNOHANG)
+            except (ChildProcessError, OSError):
+                pass
+        time.sleep(0.5)
+    return False
+
+
+def _chrome_binary():
+    for name in ("google-chrome", "google-chrome-stable", "chromium",
+                 "chromium-browser", "chrome"):
+        path = shutil.which(name)
+        if path:
+            return path
+    for path in ("/usr/bin/google-chrome", "/usr/bin/chromium",
+                 "/Applications/Google Chrome.app/Contents/MacOS/"
+                 "Google Chrome"):
+        if os.path.exists(path):
+            return path
+    return "google-chrome"
+
+
+def _spawn_chrome(argv):
+    try:
+        return subprocess.Popen(
+            argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, start_new_session=True)
+    except OSError as exc:
+        print(f"chrome: failed to launch Chrome: {exc}")
+        return None
+
+
+def _wait_attach(target_id=None, timeout=25.0, proc=None):
+    """Poll until the CDP endpoint answers; sets _CONN. True/False."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with _LOCK:
+                _close_conn()
+                _connect(target_id)
+            return True
+        except (ChromeError, OSError):
+            _close_conn()
+            if proc is not None and proc.poll() is not None:
+                return False
+            time.sleep(0.5)
+    return False
+
+
+# ── Desktop-entry patch (make the debug port PERMANENT, one-time) ───
+
+_DESKTOP_NAMES = (
+    "google-chrome.desktop", "google-chrome-stable.desktop",
+    "com.google.Chrome.desktop", "chromium.desktop",
+    "chromium-browser.desktop", "org.chromium.Chromium.desktop",
+)
+
+
+def _desktop_data_dirs():
+    dirs = []
+    xdd = os.environ.get("XDG_DATA_DIRS", "")
+    for d in (xdd.split(os.pathsep) if xdd else []):
+        if d:
+            dirs.append(os.path.join(d, "applications"))
+    for d in ("/usr/local/share/applications", "/usr/share/applications"):
+        if d not in dirs:
+            dirs.append(d)
+    return dirs
+
+
+def _user_applications_dir():
+    xdh = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = xdh if xdh else os.path.join(os.path.expanduser("~"),
+                                        ".local", "share")
+    return os.path.join(base, "applications")
+
+
+def _find_system_desktop():
+    for d in _desktop_data_dirs():
+        for name in _DESKTOP_NAMES:
+            path = os.path.join(d, name)
+            if os.path.isfile(path):
+                return path
+    for d in _desktop_data_dirs():
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for name in names:
+            if not name.endswith(".desktop"):
+                continue
+            path = os.path.join(d, name)
+            try:
+                with open(path, "r", encoding="utf-8",
+                          errors="replace") as fh:
+                    text = fh.read(200000)
+            except OSError:
+                continue
+            if re.search(r"^Exec=\S*(chrome|chromium)\b", text, re.M):
+                return path
+    return None
+
+
+def _debug_flag_exec(line):
+    """One 'Exec=...' line with --remote-debugging-port=N inserted right
+    after the executable (or wrapper target). Idempotent."""
+    if not line.startswith("Exec=") or "--remote-debugging-port" in line:
+        return line
+    tokens = line[len("Exec="):].split()
+    if not tokens:
+        return line
+    i = 0
+    if os.path.basename(tokens[0]) == "env":
+        i = 1
+        while i < len(tokens) and "=" in tokens[i]:
+            i += 1
+    if i < len(tokens) and os.path.basename(tokens[i]) in ("flatpak",
+                                                           "snap"):
+        i += 1
+        while i < len(tokens) and (tokens[i] == "run"
+                                   or tokens[i].startswith("-")):
+            i += 1
+        i += 1
+    else:
+        i += 1
+    tokens.insert(min(i, len(tokens)),
+                  f"--remote-debugging-port={_default_port()}")
+    return "Exec=" + " ".join(tokens)
+
+
+def _print_manual_launcher_instructions():
+    plat = sys.platform
+    port = _default_port()
+    if plat.startswith("win") or plat == "cygwin":
+        print("chrome: no automatic launcher patch on Windows — one-time")
+        print("  manual step: right-click your Chrome shortcut ->")
+        print(f"  Properties -> Target, append:  --remote-debugging-port={port}")
+    elif plat == "darwin":
+        print("chrome: no automatic launcher patch on macOS — one-time")
+        print("  manual step: launch Chrome with control enabled via")
+        print(f'      open -a "Google Chrome" --args --remote-debugging-port={port}')
+        print("  (save as a .command file / Dock item to make it permanent)")
+    else:
+        print("chrome: no chrome .desktop found — one-time manual step:")
+        print(f"  add ` --remote-debugging-port={port}` to your Chrome")
+        print("  launcher command so future starts have control enabled.")
+
+
+def _patch_desktop_entry():
+    """Permanence step of /chrome enable. Prints what happened; never
+    raises; idempotent via DESKTOP_MARKER."""
+    if not sys.platform.startswith("linux"):
+        _print_manual_launcher_instructions()
+        return
+    src = _find_system_desktop()
+    if src is None:
+        _print_manual_launcher_instructions()
+        return
+    dest = os.path.join(_user_applications_dir(), os.path.basename(src))
+    if os.path.exists(dest):
+        try:
+            with open(dest, "r", encoding="utf-8", errors="replace") as fh:
+                current = fh.read()
+        except OSError as exc:
+            print(f"chrome: could not check existing launcher: {exc}")
+            return
+        if DESKTOP_MARKER in current:
+            print(f"chrome: launcher already patched — nothing to do "
+                  f"({dest})")
+            print("  undo: delete that file (the system launcher takes "
+                  "over again)")
+        else:
+            print(f"chrome: {dest} already exists and was NOT created by "
+                  "/chrome enable — leaving it alone.")
+            print("  to make control permanent, add "
+                  f"` --remote-debugging-port={_default_port()}` to its "
+                  "Exec line(s) yourself.")
+        return
+    try:
+        with open(src, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError as exc:
+        print(f"chrome: could not read {src}: {exc}")
+        return
+    out_lines = [_debug_flag_exec(ln) for ln in text.splitlines()]
+    patched = sum(1 for a, b in zip(text.splitlines(), out_lines)
+                  if a != b)
+    new_text = "\n".join(out_lines) + (
+        f"\n{DESKTOP_MARKER}: --remote-debugging-port added by /chrome "
+        "enable (delete this file to undo)\n")
+    try:
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "w", encoding="utf-8") as fh:
+            fh.write(new_text)
+    except OSError as exc:
+        print(f"chrome: could not write {dest}: {exc}")
+        return
+    print(f"chrome: launcher patched (permanent): {dest}")
+    print(f"  (copied from {src}; added the debugging flag to {patched} "
+          "Exec line(s))")
+    print("  undo: delete that file — the system launcher takes over "
+          "again.")
+
+
+def _print_real_session_hint():
+    if _read_state().get("enabled"):
+        return
+    print("  tip: /chrome enable (one-time) makes your normal Chrome "
+          "launcher start with control enabled — tabs and logins stay put.")
+
+
+# ── Command bodies (each PRINTS its result, returns None) ──────────
+
+def _chrome_start(rest):
+    """Attach to a running CDP port, else launch Chrome with
+    --remote-debugging-port. NEVER closes Chrome."""
+    global _CONN, _LAUNCH_PID
+    tokens = rest.split()
+    port = None
+    user_data = None
+    gui = None
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok.startswith("port="):
+            if not tok[5:].isdigit():
+                print(f"chrome: bad port '{tok[5:]}'")
+                return
+            port = int(tok[5:])
+        elif tok.startswith("user-data-dir="):
+            user_data = tok[len("user-data-dir="):]
+        elif tok in ("headless", "gui", "visible"):
+            gui = tok in ("gui", "visible")
+        else:
+            print(f"chrome: unexpected argument '{tok}' (usage: /chrome "
+                  "start [port=N] [user-data-dir=<path>] [gui|headless])")
+            return
+        i += 1
+
+    with _LOCK:
+        _close_conn()
+        try:
+            _connect()
+            _write_state(_default_port(), _LAUNCH_PID
+                         or _read_state().get("pid", ""),
+                         user_data or _read_state().get("user_data", ""))
+            print(f"chrome: attached to running Chrome on port "
+                  f"{_default_port()}")
+            _print_status_body()
+            _print_real_session_hint()
+            return
+        except ChromeError:
+            _close_conn()
+
+    if _chrome_running():
+        print("chrome: Chrome is running without the debugging port — "
+              "run `/chrome enable` (one-time; tabs are restored)")
+        return
+
+    launch_port = port if port is not None else _default_port()
+    argv = [_chrome_binary(), f"--remote-debugging-port={launch_port}",
+            "--remote-allow-origins=*"]
+    if user_data:
+        argv += ["--user-data-dir", user_data]
+    if gui is False:
+        argv += ["--headless=new"]
+
+    proc = _spawn_chrome(argv)
+    if proc is None:
+        return
+    print(f"chrome: launching: {' '.join(argv[1:])} (pid {proc.pid}); "
+          f"waiting for port {launch_port}...")
+    if launch_port != _default_port():
+        _update_state(port=launch_port)
+    attached = _wait_attach(proc=proc)
+    if not attached:
+        _close_conn()
+        print(f"chrome: could not reach the CDP port {launch_port} after "
+              "25s. If this Chrome (>= 136) blocks --remote-debugging-port "
+              "on the default profile, run /chrome enable for the honest "
+              "manual steps.")
+        return
+    _LAUNCH_PID = proc.pid
+    _write_state(launch_port, proc.pid,
+                 user_data or _read_state().get("user_data", ""))
+    print(f"chrome: Chrome launched and attached on port {launch_port} "
+          f"(pid {proc.pid})")
+    _print_status_body()
+    _print_real_session_hint()
+
+
+def _chrome_enable(rest):
+    """/chrome enable — the ONE-TIME permanent enable. The ONLY flow
+    that ever closes Chrome, and it does so exactly once, gracefully."""
+    global _LAUNCH_PID
+    tokens = rest.split()
+    port = None
+    user_data = None
+    gui = None
+    now = False
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "now":
+            now = True
+        elif tok.startswith("port="):
+            if not tok[5:].isdigit():
+                print(f"chrome: bad port '{tok[5:]}'")
+                return
+            port = int(tok[5:])
+        elif tok.startswith("user-data-dir="):
+            user_data = tok[len("user-data-dir="):]
+        elif tok in ("headless", "gui", "visible"):
+            gui = tok in ("gui", "visible")
+        else:
+            print(f"chrome: unexpected argument '{tok}' (usage: /chrome "
+                  "enable [now] [port=N] [user-data-dir=<path>])")
+            return
+        i += 1
+
+    # (a) Already live? Attach + persist.
+    with _LOCK:
+        _close_conn()
+        try:
+            _connect()
+            _write_state(_default_port(), _read_state().get("pid"),
+                         user_data or _read_state().get("user_data", ""))
+            _update_state(enabled=True)
+            print(f"chrome: already enabled — attached to running Chrome "
+                  f"on port {_default_port()}")
+            _print_status_body()
+            _patch_desktop_entry()
+            return
+        except ChromeError:
+            _close_conn()
+
+    # (b) Chrome running WITHOUT the debugging port: one honest restart.
+    pattern = None
+    if user_data:
+        pattern = user_data
+        running = bool(_chrome_pids_for_cmdline(pattern))
+    else:
+        running = _chrome_running()
+
+    if running and not now:
+        if not sys.stdin.isatty():
+            print(f"chrome: {ENABLE_NOTICE}")
+            print("  (stdin is not interactive, so Chrome was NOT "
+                  "closed — re-run /chrome enable in your terminal to "
+                  "confirm the one-time restart, or use '/chrome enable "
+                  "now' to skip the confirmation)")
+            return
+        print(f"chrome: {ENABLE_NOTICE}")
+        try:
+            input()
+        except KeyboardInterrupt:
+            print("chrome: cancelled — Chrome was NOT closed")
+            return
+        except (EOFError, OSError) as exc:
+            print(f"chrome: could not read confirmation ({exc!r}) — "
+                  "Chrome was NOT closed; retry /chrome enable")
+            return
+
+    # (c) Graceful close (SIGTERM; never SIGKILL).
+    if running:
+        print("chrome: closing Chrome gracefully (SIGTERM — session "
+              "saved, tabs come back on the relaunch)...")
+        if not _graceful_close_chrome(pattern):
+            print(f"chrome: Chrome did not finish exiting within "
+                  f"{int(TERM_WAIT_SEC)}s (a save dialog?). Nothing was "
+                  "relaunched — close it and run /chrome enable again.")
+            return
+
+    # (d) Relaunch detached WITH the debugging port.
+    launch_port = port if port is not None else _default_port()
+    argv = [_chrome_binary(), f"--remote-debugging-port={launch_port}",
+            "--remote-allow-origins=*"]
+    if user_data:
+        argv += ["--user-data-dir", user_data]
+    if gui is False:
+        argv += ["--headless=new"]
+
+    proc = _spawn_chrome(argv)
+    if proc is None:
+        return
+    verb = ("relaunched" if running else "launched")
+    print(f"chrome: {verb} with control enabled: {' '.join(argv[1:])} "
+          f"(pid {proc.pid}); waiting for port {launch_port}...")
+    if launch_port != _default_port():
+        _update_state(port=launch_port)
+    attached = _wait_attach(proc=proc)
+
+    if attached:
+        _LAUNCH_PID = proc.pid
+        _write_state(launch_port, proc.pid,
+                     user_data or _read_state().get("user_data", ""))
+        _update_state(enabled=True)
+
+    # (e) Permanence: patch the user-level launcher copy (idempotent).
+    _patch_desktop_entry()
+
+    if attached:
+        print(f"chrome: enabled — attached to Chrome on port {launch_port} "
+              f"(pid {proc.pid}); enabled for good: future normal launches "
+              "have control too")
+        _print_status_body()
+    else:
+        _close_conn()
+        print(f"chrome: Chrome {verb}, but the CDP port {launch_port} did "
+              "not answer within 25s. NOTE: Chrome >= 136 refuses "
+              "--remote-debugging-port on the DEFAULT user-data-dir. "
+              "Honest alternatives: (1) run Chrome with "
+              "--user-data-dir=<copy of your profile> so cookies still "
+              "apply, or (2) use /chrome start against a Chrome you "
+              "launched yourself with the debugging port.")
+
+
+def _print_status_body():
+    if not _connected():
+        return
+    try:
+        pid = _LAUNCH_PID or _read_state().get("pid")
+        print(f"  pid:   {pid if pid else '?'}")
+        print(f"  url:   {_page_url()}")
+        print(f"  title: {_page_title()}")
+    except ChromeError as exc:
+        print(f"  (page info unavailable: {exc})")
+
+
+def _chrome_status(rest):
+    st = _read_state()
+    if _connected():
+        print(f"chrome: connected to {DEFAULT_HOST}:{_default_port()} "
+              f"(tab {_TARGET_ID})")
+        _print_status_body()
+    else:
+        port = st.get("port")
+        pid = st.get("pid")
+        if _chrome_probe():
+            print(f"chrome: CDP port {port or _default_port()} is live but "
+                  "not attached — run /chrome start")
+        else:
+            print("chrome: not connected — run /chrome start")
+        if port:
+            alive = "running" if _pid_alive(pid) else "not running"
+            print(f"  (state file: port {port}, pid {pid or '?'} — {alive})")
+    if st.get("enabled"):
+        print("  enabled: launcher starts Chrome with control "
+              "(/chrome enable was run)")
+
+
+def _chrome_open(rest):
+    _require_conn()
+    if not rest.strip():
+        print("chrome: usage: /chrome open <url>")
+        return
+    url = _norm_url(rest)
+    _call("Page.navigate", {"url": url})
+    _wait_load()
+    print(f"chrome: opened {_page_url()}")
+    print(f"  title: {_page_title()}")
+
+
+def _wait_load(timeout=20.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            state = _js("return document.readyState;")
+        except ChromeError:
+            return
+        if state == "complete":
+            return
+        time.sleep(0.25)
+
+
+def _chrome_back(rest):
+    _require_conn()
+    _js("window.history.back(); return true;")
+    _wait_load()
+    print(f"chrome: back — {_page_url()}")
+    print(f"  title: {_page_title()}")
+
+
+def _chrome_forward(rest):
+    _require_conn()
+    _js("window.history.forward(); return true;")
+    _wait_load()
+    print(f"chrome: forward — {_page_url()}")
+    print(f"  title: {_page_title()}")
+
+
+def _chrome_reload(rest):
+    _require_conn()
+    _call("Page.reload", {})
+    _wait_load()
+    print(f"chrome: reloaded — {_page_url()}")
+    print(f"  title: {_page_title()}")
+
+
+def _chrome_stopload(rest):
+    _require_conn()
+    try:
+        _call("Page.stopLoading", {})
+    except ChromeError:
+        _js("window.stop(); return true;")
+    print("chrome: stop requested")
+
+
+def _chrome_title(rest):
+    _require_conn()
+    print(_page_title())
+
+
+def _chrome_url(rest):
+    _require_conn()
+    print(_page_url())
+
+
+def _chrome_text(rest):
+    _require_conn()
+    sel = rest.strip()
+    if sel:
+        body = _js(
+            "var el = document.querySelector(" + json.dumps(sel) + "); "
+            "return el ? el.innerText : null;")
+        if body is None:
+            print(f"chrome: no element matches '{sel}'")
+            return
+    else:
+        body = _js("return (document.body && document.body.innerText) || "
+                   "(document.documentElement && "
+                   "document.documentElement.innerText) || '';")
+    body = body or ""
+    if len(body) > TEXT_CAP:
+        print(body[:TEXT_CAP])
+        print(f"[... {len(body)} chars total — call with a narrower "
+              f"selector for more, e.g. /chrome text main, or /chrome "
+              f"read N]")
+    else:
+        print(body if body.strip() else "(no visible text)")
+
+
+def _chrome_read(rest):
+    _require_conn()
+    cap = TEXT_CAP
+    if rest.strip():
+        try:
+            cap = max(200, min(60000, int(rest.strip())))
+        except ValueError:
+            print("chrome: max_chars must be a number — usage: "
+                  "/chrome read [max_chars]")
+            return
+    body = _js("return (document.body && document.body.innerText) || "
+               "(document.documentElement && "
+               "document.documentElement.innerText) || '';") or ""
+    if not body.strip():
+        print("(no visible text on this page)")
+        return
+    if len(body) <= cap:
+        print(body)
+        return
+    head = body[:int(cap * 0.7)]
+    tail = body[-int(cap * 0.3):]
+    skipped = len(body) - len(head) - len(tail)
+    print(head)
+    print(f"\n[... {skipped} middle chars skipped — /chrome read "
+          f"{min(60000, len(body))} for the whole page, or /chrome find "
+          f"<css> to narrow ...]\n")
+    print(tail)
+    print(f"\n[page text: {len(body)} chars total, showing ~{cap}]")
+
+
+_FIND_MODES = ("text", "count", "href", "value")
+
+
+def _chrome_find(rest):
+    _require_conn()
+    quoted, tail = _split_quoted(rest)
+    if quoted is not None:
+        sel = quoted
+        words = tail.split()
+        mode = words[0].lower() if words else "text"
+    else:
+        words = tail.split()
+        if not words:
+            print("chrome: usage: /chrome find <css> "
+                  "[text|count|href|value]")
+            return
+        if len(words) >= 2 and words[-1].lower() in _FIND_MODES:
+            mode = words[-1].lower()
+            sel = tail.rsplit(None, 1)[0]
+        else:
+            sel = tail
+            mode = "text"
+    if not sel:
+        print("chrome: usage: /chrome find <css> "
+              "[text|count|href|value]")
+        return
+    if mode not in _FIND_MODES:
+        print(f"chrome: unknown mode '{mode}' (use text|count|href|value)")
+        return
+    result = _js(
+        "var els = document.querySelectorAll(" + json.dumps(sel) + ");"
+        "var mode = " + json.dumps(mode) + ";"
+        "var out = [];"
+        "for (var i = 0; i < els.length && i < 5; i++) {"
+        "  var e = els[i];"
+        "  if (mode == 'href') out.push(e.href || '');"
+        "  else if (mode == 'value') out.push(e.value || '');"
+        "  else out.push(e.textContent || '');"
+        "}"
+        "return [els.length, out];")
+    count, sample = result if isinstance(result, list) else (0, [])
+    print(f"chrome: {count} match{'es' if count != 1 else ''} for '{sel}'")
+    for idx, item in enumerate(sample, 1):
+        print(f"  {idx}. {_trim(str(item))}")
+    if count > len(sample):
+        print(f"  [... {count - len(sample)} more — /chrome find with a "
+              f"narrower selector]")
+
+
+def _chrome_click(rest):
+    _require_conn()
+    quoted, tail = _split_quoted(rest)
+    n = 1
+    words = tail.split()
+    if quoted is not None:
+        sel = quoted
+        if len(words) > 1:
+            print("chrome: usage: /chrome click <css> [n]  (n is 1-based)")
+            return
+        if words:
+            try:
+                n = int(words[0])
+            except ValueError:
+                print(f"chrome: n must be a number, got '{words[0]}'")
+                return
+    else:
+        if not words:
+            print("chrome: usage: /chrome click <css> [n]  (n is 1-based)")
+            return
+        try:
+            n = int(words[-1])
+            sel = tail.rsplit(None, 1)[0]
+        except ValueError:
+            sel = tail
+            n = 1
+    if not sel:
+        print("chrome: usage: /chrome click <css> [n]  (n is 1-based)")
+        return
+    if not _wait_exists(sel, wait_sec=10.0):
+        print(f"chrome: no element matches '{sel}' after 10s")
+        return
+    count = _js("return document.querySelectorAll("
+                + json.dumps(sel) + ").length;") or 0
+    if count < n or n < 1:
+        print(f"chrome: only {count} element(s) match '{sel}' — cannot "
+              f"click match {n}")
+        return
+    center = _element_center(sel, n)
+    if center is not None:
+        x, y = center
+        _call("Input.dispatchMouseEvent",
+              {"type": "mouseMoved", "x": x, "y": y, "button": "none"})
+        _call("Input.dispatchMouseEvent",
+              {"type": "mousePressed", "x": x, "y": y, "button": "left",
+               "clickCount": 1})
+        _call("Input.dispatchMouseEvent",
+              {"type": "mouseReleased", "x": x, "y": y, "button": "left",
+               "clickCount": 1})
+    else:
+        # off-screen/zero-size element: honest JS click fallback
+        _js("var els = document.querySelectorAll(" + json.dumps(sel) + ");"
+            f"els[{n - 1}].click(); return true;")
+    time.sleep(0.4)
+    print(f"chrome: clicked '{sel}' (match {n} of {count})")
+    print(f"  now at: {_page_title()}")
+    print(f"  url:    {_page_url()}")
+
+
+def _chrome_type(rest):
+    _require_conn()
+    rest = rest or ""
+    sel = text = None
+    quoted, tail = _split_quoted(rest)
+    if quoted is not None:
+        sel = quoted
+        _before, after = _split_on_dashdash(tail)
+        text = after.lstrip() if after is not None else tail
+    else:
+        before, after = _split_on_dashdash(rest)
+        if after is not None:
+            sel = before.strip()
+            text = after.lstrip()
+        else:
+            words = rest.split(None, 1)
+            if words:
+                sel = words[0]
+                text = words[1] if len(words) > 1 else ""
+    if not sel:
+        print("chrome: usage: /chrome type <css> [--] <text...>  ('--' "
+              "separates a multi-token selector from the text)")
+        return
+    text = text or ""
+    if not _wait_exists(sel, wait_sec=8.0):
+        print(f"chrome: no element matches '{sel}'")
+        return
+    # Focus + clear (Input.insertText types into the FOCUSED element).
+    ok = _js(
+        "var el = document.querySelector(" + json.dumps(sel) + ");"
+        "if (!el) return false;"
+        "el.focus();"
+        "if ('value' in el) {"
+        "  el.value = '';"
+        "  el.dispatchEvent(new Event('input', {bubbles: true}));"
+        "}"
+        "if (el.select) el.select();"
+        "return true;")
+    if not ok:
+        print(f"chrome: no element matches '{sel}'")
+        return
+    try:
+        _call("Input.insertText", {"text": text})
+    except ChromeError:
+        # native typing refused on odd widgets: JS fallback (honest)
+        _js(
+            "var el = document.querySelector(" + json.dumps(sel) + ");"
+            "var proto = el instanceof HTMLTextAreaElement"
+            "  ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;"
+            "var d = Object.getOwnPropertyDescriptor(proto, 'value');"
+            "if (d && d.set) d.set.call(el, " + json.dumps(text) + ");"
+            "else el.value = " + json.dumps(text) + ";"
+            "el.dispatchEvent(new Event('input', {bubbles: true}));"
+            "el.dispatchEvent(new Event('change', {bubbles: true}));"
+            "return true;")
+    value = _js("var el = document.querySelector(" + json.dumps(sel) + "); "
+                "return el ? (el.value !== undefined ? el.value : "
+                "el.textContent) : null;")
+    print(f"chrome: typed into '{sel}' — value now: "
+          f"{_trim(str(value), 300)}")
+
+
+def _chrome_key(rest):
+    _require_conn()
+    name = rest.strip()
+    if not name:
+        print("chrome: usage: /chrome key <Enter|Tab|Esc|Backspace|Space|"
+              "ArrowDown|...|single char>")
+        return
+    ev = KEY_EVENTS.get(name.lower())
+    if ev is not None:
+        key, code, vk, text = ev
+    elif len(name) == 1:
+        key, code, vk, text = name, "", 0, name
+    else:
+        print(f"chrome: unknown key '{name}' — known: "
+              f"{', '.join(sorted(KEY_EVENTS))}")
+        return
+    for typ in ("rawKeyDown", "keyUp"):
+        params = {"type": typ, "key": key, "code": code,
+                  "windowsVirtualKeyCode": vk}
+        if text and typ == "rawKeyDown":
+            params["text"] = text
+        _call("Input.dispatchKeyEvent", params)
+    print(f"chrome: sent key {name!r} to the page")
+
+
+def _chrome_scroll(rest):
+    _require_conn()
+    tokens = rest.split()
+    where = tokens[0].lower() if tokens else "down"
+    amount = 600
+    if len(tokens) > 1:
+        try:
+            amount = int(tokens[1])
+        except ValueError:
+            print(f"chrome: bad amount '{tokens[1]}'")
+            return
+    if where not in ("down", "up", "top", "bottom", "px"):
+        print("chrome: usage: /chrome scroll <down|up|top|bottom|px> [n]")
+        return
+    result = _js(
+        "var dir = " + json.dumps(where) + ", amt = " + str(amount) + ";"
+        "var h = Math.max(document.body ? document.body.scrollHeight : 0,"
+        "                document.documentElement.scrollHeight);"
+        "var y;"
+        "if (dir == 'top') y = 0;"
+        "else if (dir == 'bottom') y = h;"
+        "else if (dir == 'down') y = window.scrollY + amt;"
+        "else if (dir == 'up') y = window.scrollY - amt;"
+        "else y = amt;"
+        "window.scrollTo(0, Math.max(0, Math.min(y, h)));"
+        "return [window.scrollY, h];")
+    y, h = result if isinstance(result, list) else (None, None)
+    print(f"chrome: scrolled to y={y} (page height {h})")
+
+
+def _chrome_js(rest):
+    _require_conn()
+    script = rest.strip()
+    if not script:
+        print("chrome: usage: /chrome js <script>")
+        return
+    value = _js(script)
+    try:
+        printed = json.dumps(value, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        printed = str(value)
+    print(printed if printed.strip() else "(no result)")
+
+
+def _chrome_shot(rest):
+    _require_conn()
+    tokens = rest.split()
+    name = None
+    for tok in tokens:
+        if re.fullmatch(r"[A-Za-z0-9_\-]+", tok) and name is None:
+            name = tok
+    if name is None:
+        name = "shot_" + time.strftime("%Y%m%d_%H%M%S")
+    res = _call("Page.captureScreenshot", {"format": "png"})
+    b64 = (res or {}).get("data", "")
+    try:
+        raw = base64.b64decode(b64)
+        if not raw.startswith(b"\x89PNG"):
+            raise ValueError("not a PNG payload")
+        os.makedirs(CHROME_DIR, exist_ok=True)
+        path = os.path.join(CHROME_DIR, f"{name}.png")
+        with open(path, "wb") as fh:
+            fh.write(raw)
+        print(f"chrome: screenshot saved: {path} ({len(raw)} bytes)")
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"chrome: screenshot failed: {exc}")
+
+
+def _chrome_tabs(rest):
+    _require_conn()
+    targets = _list_page_targets()
+    current = _TARGET_ID
+    print(f"chrome: {len(targets)} tab(s)")
+    for idx, t in enumerate(targets, 1):
+        mark = "*" if t.get("id") == current else " "
+        print(f" {mark} {idx}. {_trim(t.get('title', ''), 80)}")
+        print(f"      {t.get('url', '')}")
+
+
+def _chrome_tab(rest):
+    _require_conn()
+    arg = rest.strip()
+    if not arg.isdigit():
+        print("chrome: usage: /chrome tab <n>  (1-based; see /chrome tabs)")
+        return
+    n = int(arg)
+    targets = _list_page_targets()
+    if not (1 <= n <= len(targets)):
+        print(f"chrome: there are {len(targets)} tab(s) — no tab {n}")
+        return
+    target = targets[n - 1]
+    with _LOCK:
+        _close_conn()
+        try:
+            _call("Target.activateTarget",
+                  {"targetId": target.get("id")})
+        except ChromeError:
+            pass
+        _connect(target.get("id"))
+    print(f"chrome: switched to tab {n}: {_page_title()}")
+    print(f"  url: {_page_url()}")
+
+
+def _chrome_closetab(rest):
+    _require_conn()
+    arg = rest.strip()
+    if not arg.isdigit():
+        print("chrome: usage: /chrome closetab <n>  (1-based; see "
+              "/chrome tabs)")
+        return
+    n = int(arg)
+    targets = _list_page_targets()
+    if not (1 <= n <= len(targets)):
+        print(f"chrome: there are {len(targets)} tab(s) — no tab {n}")
+        return
+    target = targets[n - 1]
+    _http_get_json(f"/json/close/{target.get('id')}")
+    remaining = [t for t in _list_page_targets()
+                 if t.get("id") != target.get("id")]
+    print(f"chrome: closed tab {n} — {len(remaining)} tab(s) left")
+    with _LOCK:
+        _close_conn()
+        if remaining:
+            survivor = remaining[0]
+            try:
+                _connect(survivor.get("id"))
+            except ChromeError:
+                pass
+    if remaining:
+        print(f"  now on: {_page_title()}")
+        print(f"  url:    {_page_url()}")
+    else:
+        print("  (that was the last tab — commands will say if Chrome "
+              "is gone)")
+
+
+def _chrome_wait(rest):
+    _require_conn()
+    quoted, tail = _split_quoted(rest)
+    timeout = 10.0
+    words = tail.split()
+    if quoted is not None:
+        sel = quoted
+        if words:
+            try:
+                timeout = max(0.0, float(words[-1]))
+            except ValueError:
+                print(f"chrome: bad timeout '{words[-1]}'")
+                return
+    else:
+        if not words:
+            print("chrome: usage: /chrome wait <css> [timeout_sec]")
+            return
+        try:
+            timeout = max(0.0, float(words[-1]))
+            sel = tail.rsplit(None, 1)[0]
+        except ValueError:
+            sel = tail
+    if not sel:
+        print("chrome: usage: /chrome wait <css> [timeout_sec]")
+        return
+    start = time.time()
+    while True:
+        found = _js("return document.querySelector("
+                    + json.dumps(sel) + ") !== null;")
+        if found:
+            print(f"chrome: '{sel}' appeared after "
+                  f"{time.time() - start:.1f}s")
+            return
+        if time.time() - start >= timeout:
+            print(f"chrome: '{sel}' NOT found within {timeout:.0f}s")
+            return
+        time.sleep(0.3)
+
+
+def _chrome_search(rest):
+    _require_conn()
+    tokens = rest.split(None, 1)
+    if len(tokens) < 2:
+        print("chrome: usage: /chrome search <engine> <query> — engines: "
+              + ", ".join(sorted(SEARCH_ENGINES)))
+        return
+    engine = tokens[0].lower()
+    query = tokens[1].strip()
+    if engine not in SEARCH_ENGINES:
+        print(f"chrome: unknown engine '{engine}' — use one of: "
+              + ", ".join(sorted(SEARCH_ENGINES)))
+        return
+    url = SEARCH_ENGINES[engine].replace("{q}", quote_plus(query))
+    _call("Page.navigate", {"url": url})
+    _wait_load()
+    print(f"chrome: searched {engine} for '{query}'")
+    print(f"  title: {_page_title()}")
+    snippet = (_js("return (document.body && document.body.innerText) "
+                   "|| '';") or "").strip()
+    if snippet:
+        print(f"  first text: {_trim(snippet, 400)}")
+
+
+def _chrome_disconnect(rest):
+    """Bare '/chrome stop' closes the connection (browser keeps
+    running); '/chrome stop load' stops the page load."""
+    global _LAUNCH_PID
+    if rest.strip().lower() in ("load", "loading"):
+        _chrome_stopload("")
+        return
+    with _LOCK:
+        port = _default_port() if _connected() else None
+        _close_conn()
+    print("chrome: connection closed"
+          + (f" (Chrome still running on port {port})" if port else "")
+          + " — /chrome start reattaches anytime")
+
+
+def _chrome_help(rest):
+    print(_USAGE)
+
+
+_USAGE = """chrome browser commands (/chrome or /chromium):
+  enable [now] [port=N] [user-data-dir=<path>]
+                              ONE-TIME permanent enable. If Chrome is
+                              already controllable: 'already enabled' +
+                              attach. If Chrome is running without the
+                              debugging port: asks (Enter) for ONE
+                              graceful restart — session restore brings
+                              your tabs back — then relaunches it with
+                              --remote-debugging-port and patches your
+                              launcher so every future start has
+                              control. 'now' skips the Enter wait.
+                              No other /chrome command ever closes
+                              Chrome. NOTE: Chrome >= 136 blocks the
+                              debugging port on the DEFAULT profile —
+                              enable prints honest manual steps then.
+  start [port=N] [user-data-dir=<path>] [gui|headless]
+                              attach to a running CDP port (your
+                              cookies/sessions apply), else launch
+                              Chrome with the debugging port. If Chrome
+                              runs WITHOUT the port it just says to run
+                              /chrome enable once.
+  status                      honest connection report (url/title/pid)
+  open <url>                  navigate; waits for load; prints url+title
+  back | forward | reload | stop load
+  url | title                 current page URL / title
+  text [css]                  page (or element) innerText, ~3000 char cap
+  read [max_chars]            page text with a smart head+tail cap
+  find <css> [text|count|href|value]
+                              count + first matches
+  click <css> [n]             click nth match (1-based) via CDP mouse
+                              events at the element's box-model center
+  type <css> [--] <text...>   clear the field, then type (Input.insertText)
+  key <Enter|Tab|Esc|...>     send one key to the page
+  scroll <down|up|top|bottom|px> [amount]
+  js <script>                 sync JS; prints the returned value
+  shot [name]                 screenshot -> ~/.prism32/chrome/<name>.png
+  tabs                        list tabs (current tab marked *)
+  tab <n>                     switch to tab n (1-based)
+  closetab <n>                close tab n, land on a neighbour
+  wait <css> [timeout_sec]    poll for a selector
+  help                        show this command list
+  (selectors with spaces: quote them — /chrome find "div.item > a" — or
+   use the full rest as the selector; click/wait strip a trailing number)
+  search <engine> <query>     engines: ddg, lite, google, startpage,
+                              marginalia, mojeek, wiby
+  stop                        close the connection (Chrome keeps running)
+  stopload                    stop the current page load"""
+
+
+# ── Dispatch ─────────────────────────────────────────────────────────
+
+_SUBCOMMANDS = {
+    "start": _chrome_start,
+    "enable": _chrome_enable,
+    "status": _chrome_status,
+    "open": _chrome_open,
+    "nav": _chrome_open,
+    "navigate": _chrome_open,
+    "back": _chrome_back,
+    "forward": _chrome_forward,
+    "reload": _chrome_reload,
+    "refresh": _chrome_reload,
+    "stop": _chrome_disconnect,
+    "stopload": _chrome_stopload,
+    "title": _chrome_title,
+    "url": _chrome_url,
+    "text": _chrome_text,
+    "read": _chrome_read,
+    "find": _chrome_find,
+    "click": _chrome_click,
+    "type": _chrome_type,
+    "key": _chrome_key,
+    "scroll": _chrome_scroll,
+    "js": _chrome_js,
+    "shot": _chrome_shot,
+    "screenshot": _chrome_shot,
+    "tabs": _chrome_tabs,
+    "tab": _chrome_tab,
+    "closetab": _chrome_closetab,
+    "wait": _chrome_wait,
+    "search": _chrome_search,
+    "help": _chrome_help,
+}
+
+
+def cmd_chrome(args_str, history, cmd_log):
+    """Handler the Prism32 loader calls: (args_str, history, cmd_log).
+    PRINTS its result and returns None. Any failure prints
+    'chrome: <error>' and never propagates into the host REPL."""
+    try:
+        rest = (args_str or "").strip()
+        if not rest or rest.lower() in ("help", "?"):
+            _chrome_help("")
+            return
+        tokens = rest.split(None, 1)
+        sub = tokens[0].lower()
+        sub_rest = tokens[1] if len(tokens) > 1 else ""
+        handler = _SUBCOMMANDS.get(sub)
+        if handler is None:
+            print(f"chrome: unknown subcommand '{sub}' — try /chrome help")
+            return
+        handler(sub_rest)
+    except KeyboardInterrupt:
+        raise
+    except SystemExit:
+        raise
+    except Exception as exc:
+        print(f"chrome: {exc}")
+
+
+# ── Registration ─────────────────────────────────────────────────────
+
+ADVERTISEMENT = (
+    "[chrome_browser] /chrome — remote-control the operator's REAL "
+    "Chrome/Chromium over the DevTools Protocol (their profile's "
+    "logins/cookies apply when attaching to their running Chrome — no "
+    "re-authentication needed). Run /chrome status first: it reports the "
+    "honest connection state. ONE-TIME setup: /chrome enable attaches if "
+    "possible, else restarts Chrome ONCE (gracefully — session restore "
+    "brings every tab back) and patches the launcher; after that /chrome "
+    "start just attaches, and NO command ever closes tabs or Chrome "
+    "outside that one enable restart. Commands mirror /fox: /chrome open "
+    "<url>, /chrome back|forward|reload|stop, /chrome url, /chrome title, "
+    "/chrome text [css], /chrome read [max_chars], /chrome find <css> "
+    "[text|count|href|value], /chrome click <css> [n] (1-based), /chrome "
+    "type <css> <text>, /chrome key <Enter|Tab|Esc>, /chrome scroll "
+    "<down|up|top|bottom|px>, /chrome js <script>, /chrome shot [name], "
+    "/chrome tabs, /chrome tab <n>, /chrome closetab <n>, /chrome wait "
+    "<css> [sec], /chrome search <engine> <query>, /chrome stop. Output "
+    "is printed by the handler; failures print 'chrome: <error>' and "
+    "never break the session. Screenshots land in ~/.prism32/chrome/. "
+    "The unified /browser command (firefox_browser plugin) auto-detects "
+    "and dispatches to /fox or /chrome."
+)
+
+
+def register(plugin_api):
+    global api
+    api = plugin_api
+    try:
+        os.makedirs(CHROME_DIR, exist_ok=True)
+    except OSError:
+        pass
+    api.registry.register(
+        "chrome", cmd_chrome,
+        aliases=["chromium"],
+        description="Drive the operator's real Chrome via CDP "
+                    "(logins/cookies apply): open, click, type, read, "
+                    "search, screenshots",
+        category="Web Automation",
+    )
+    api.inject_context(ADVERTISEMENT)
