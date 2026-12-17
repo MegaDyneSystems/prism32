@@ -158,16 +158,26 @@ _SIBLINGS = {}
 
 
 def _load_sibling(name):
-    """Import a sibling plugin module (plain import, else from the
-    plugin directory next to this file - plugins are loaded by path,
-    so the directory is not always on sys.path)."""
+    """Import a sibling plugin module. Preference order: (1) the HOST's
+    already-loaded plugin instance when Prism32 registered it — the
+    SAME module object, sharing its live Marionette connection
+    (Marionette serves ONE client at a time; a second module instance
+    would fight the first for the connection slot); (2) a plain import
+    (plugins are loaded by path, so the directory is not always on
+    sys.path); (3) from the plugin directory next to this file."""
     if name in _SIBLINGS:
         return _SIBLINGS[name]
     mod = None
-    try:
-        mod = importlib.import_module(name)
-    except Exception:
-        mod = None
+    if api is not None:
+        try:
+            mod = getattr(api, "plugins", {}).get(name)
+        except Exception:
+            mod = None
+    if mod is None:
+        try:
+            mod = importlib.import_module(name)
+        except Exception:
+            mod = None
     if mod is None:
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             name + ".py")
@@ -196,11 +206,72 @@ def _port_open(host, port, timeout=0.4):
         return False
 
 
+def _same_path(a, b):
+    """True when two path strings point at the same directory."""
+    if not a or not b:
+        return False
+    try:
+        return os.path.realpath(os.path.expanduser(a)) == \
+               os.path.realpath(os.path.expanduser(b))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _firefox_controllable():
+    """True when a Firefox we are ALLOWED to drive is listening: the
+    firefox_browser plugin's separate automation window, or a session
+    the operator explicitly opted into ('/fox start default|<path>').
+
+    A bare Marionette listener is NOT ours to claim — the operator's
+    everyday Firefox may still be listening on 2828 (launched while the
+    desktop launcher was patched, before the unpatch). Verify the live
+    session's profile with one throwaway handshake before claiming it;
+    on any doubt return False (never drive a browser we cannot
+    identify)."""
+    try:
+        mod = _load_sibling("firefox_browser")
+    except SocialError:
+        return False
+    try:
+        # An in-process connection the plugin already established (e.g.
+        # '/fox start' in this REPL) IS the controllable Firefox —
+        # probing beside it would fail anyway (Marionette serves one
+        # client at a time; a second handshake gets its socket closed).
+        if getattr(mod, "_CONN", None) is not None:
+            return True
+        st = mod._read_state()
+        port = mod._default_port()
+        if not _port_open("127.0.0.1", port):
+            return False
+        conn = mod._Marionette("127.0.0.1", port)   # read-only peek
+        try:
+            live = mod._dig_profile(getattr(conn, "capabilities", {})) or ""
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        # 1) our separate automation window (any port)
+        if _same_path(live, getattr(mod, "AUTOMATION_PROFILE", "")):
+            return True
+        # 2) the operator's explicit opt-ins, recorded in the plugin's
+        #    state file by '/fox start default' / '/fox start <path>'
+        rec_prof = st.get("profile") or ""
+        if rec_prof == "default":
+            is_def = getattr(mod, "_is_default_profile", None)
+            return bool(live and callable(is_def) and is_def(live))
+        if rec_prof and _same_path(live, rec_prof):
+            return True
+        return False
+    except Exception:
+        return False
+
+
 def detect_browser():
-    """'firefox' if Marionette (2828) is up, else 'chrome' if CDP
-    (9222) is up, else None.  Both plugins launch the SEPARATE
-    automation window on those ports by default."""
-    if _port_open("127.0.0.1", MARIONETTE_PORT):
+    """'firefox' when the controllable automation Firefox is up (profile
+    verified — never the operator's everyday browser), else 'chrome' if
+    CDP (9222) is up, else None."""
+    if _firefox_controllable():
         return "firefox"
     if _port_open("127.0.0.1", CDP_PORT):
         return "chrome"
@@ -855,6 +926,11 @@ def _get_bridge(prefer=None):
     if prefer in ("firefox", "chrome"):
         kind = prefer
     else:
+        # Cached bridge? Return it WITHOUT re-detecting: a live
+        # Marionette client is the only one served, so probing again
+        # mid-session would fail against our own connection.
+        if _BRIDGE is not None:
+            return _BRIDGE
         kind = detect_browser()
     if kind is None:
         raise SocialError(

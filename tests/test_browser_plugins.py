@@ -115,6 +115,19 @@ def test_chrome_norm_url(chrome):
     assert chrome._norm_url("http://a.b/c") == "http://a.b/c"
     assert chrome._norm_url("data:text/html,hi") == "data:text/html,hi"
     assert chrome._norm_url("about:blank") == "about:blank"
+    # agents habitually quote URLs — matched quotes must be stripped
+    # (unstripped they become a dnsNotFound on '"https://…')
+    assert chrome._norm_url('"https://a.b/c"') == "https://a.b/c"
+    assert chrome._norm_url("'example.com'") == "https://example.com"
+    # unmatched quotes are not silently stripped (still scheme-prefixed)
+    assert chrome._norm_url('"https://a.b/c') == 'https://"https://a.b/c'
+
+
+def test_fox_norm_url_strips_agent_quotes(fox):
+    assert fox._norm_url('"https://a.b/c"') == "https://a.b/c"
+    assert fox._norm_url("'  https://a.b/c  '") == "https://a.b/c"
+    assert fox._norm_url('"https://a.b/c') == 'https://"https://a.b/c'
+    assert fox._norm_url("example.com") == "https://example.com"
 
 
 def test_ws_frame_roundtrip_unicode(chrome):
@@ -528,7 +541,7 @@ def test_prompt_window_mode_non_tty_defaults_separate(fox, monkeypatch,
 
 
 def test_fox_start_launches_separate_automation_window(fox, monkeypatch,
-                                                       capsys):
+                                                        capsys):
     """No argument = the isolated window (firefox --profile
     /tmp/prism32_browser --new-instance), even when the everyday
     Firefox is running — it must never be launched into."""
@@ -536,6 +549,8 @@ def test_fox_start_launches_separate_automation_window(fox, monkeypatch,
     monkeypatch.setattr(fox, "_firefox_running", lambda: True)
     monkeypatch.setattr(fox, "_print_status_body", lambda: None)
     monkeypatch.setattr(fox, "_print_real_session_hint", lambda: None)
+    monkeypatch.setattr(fox, "_write_port_pref",
+                        lambda *a, **k: None)     # hermetic: no /tmp write
     captured = {}
 
     def fake_spawn(argv):
@@ -551,6 +566,89 @@ def test_fox_start_launches_separate_automation_window(fox, monkeypatch,
     assert "--new-instance" in argv
     assert "--headless" not in argv          # visible: user can minimize it
     assert "--marionette" in argv
+
+
+def test_fox_start_refuses_foreign_marionette(fox, monkeypatch, capsys):
+    """/fox start with no args must NEVER attach to a live Marionette
+    that runs a different profile — e.g. the operator's everyday Firefox
+    still listening on 2828 (launched while the desktop launcher was
+    patched). It must refuse, then launch the separate window."""
+    monkeypatch.setattr(fox, "_try_attach", lambda *a, **k: 2828)
+    monkeypatch.setattr(fox, "_session_profile",
+                        lambda: "/home/op/.mozilla/firefox/abcd.default")
+    monkeypatch.setattr(fox, "_close_conn", lambda: None)
+    monkeypatch.setattr(fox, "_print_status_body", lambda: None)
+    monkeypatch.setattr(fox, "_print_real_session_hint", lambda: None)
+    monkeypatch.setattr(fox, "_write_port_pref", lambda *a, **k: None)
+    captured = {}
+
+    def fake_spawn(argv):
+        captured["argv"] = argv
+        return type("P", (), {"pid": 99, "poll": lambda self: None})()
+
+    monkeypatch.setattr(fox, "_spawn_firefox", fake_spawn)
+    monkeypatch.setattr(fox, "_wait_attach", lambda port, proc=None, **k: True)
+    assert fox._fox_start("") is None
+    out = capsys.readouterr().out
+    assert "not attaching" in out
+    assert "attached to running Firefox" not in out
+    argv = captured["argv"]          # fell through to the separate window
+    i = argv.index("--profile")
+    assert argv[i + 1] == fox.AUTOMATION_PROFILE
+    assert "--new-instance" in argv
+
+
+def test_fox_start_attaches_to_live_automation_window(fox, monkeypatch,
+                                                       capsys):
+    """A live Marionette that DOES run the automation profile is ours:
+    attach (no second window)."""
+    monkeypatch.setattr(fox, "_try_attach", lambda *a, **k: 2829)
+    monkeypatch.setattr(fox, "_session_profile",
+                        lambda: fox.AUTOMATION_PROFILE)
+    monkeypatch.setattr(fox, "_print_status_body", lambda: None)
+    monkeypatch.setattr(fox, "_print_real_session_hint", lambda: None)
+    monkeypatch.setattr(
+        fox, "_spawn_firefox",
+        lambda *a, **k: pytest.fail("already attached — must not relaunch"))
+    assert fox._fox_start("") is None
+    assert "attached to running Firefox on port 2829" in \
+        capsys.readouterr().out
+
+
+def test_fox_start_bumps_busy_port(fox, monkeypatch, capsys):
+    """When the preferred port is held by a foreign listener (the
+    profile guard refused it), the automation window must take the NEXT
+    FREE port — never launch onto the busy one (it could not bind, and
+    _wait_attach would reconnect to that foreign browser)."""
+    monkeypatch.setattr(fox, "_try_attach", lambda *a, **k: None)
+    monkeypatch.setattr(fox, "_attach_candidates", lambda port=None: [2828])
+    monkeypatch.setattr(fox, "_port_free",
+                        lambda port, host=None: port != 2828)
+    monkeypatch.setattr(fox, "_print_status_body", lambda: None)
+    monkeypatch.setattr(fox, "_print_real_session_hint", lambda: None)
+    prefs = []
+    monkeypatch.setattr(fox, "_write_port_pref",
+                        lambda path, port: prefs.append((path, port)))
+    captured = {}
+
+    def fake_spawn(argv):
+        captured["argv"] = argv
+        return type("P", (), {"pid": 55, "poll": lambda self: None})()
+
+    waited = {}
+    monkeypatch.setattr(fox, "_spawn_firefox", fake_spawn)
+
+    def fake_wait(port, proc=None, **k):
+        waited["port"] = port
+        return True
+
+    monkeypatch.setattr(fox, "_wait_attach", fake_wait)
+    assert fox._fox_start("") is None
+    assert waited["port"] != 2828            # bumped off the busy port
+    assert prefs and prefs[0][0] == fox.AUTOMATION_PROFILE
+    assert prefs[0][1] == waited["port"]    # pref matches the attach port
+    out = capsys.readouterr().out
+    assert "busy" in out.lower()
 
 
 def test_fox_start_default_opts_into_real_profile(fox, monkeypatch, capsys):
@@ -576,6 +674,8 @@ def test_fox_enable_separate_never_closes_firefox(fox, monkeypatch,
     monkeypatch.setattr(fox, "_firefox_pids_for_cmdline", lambda pattern: [])
     monkeypatch.setattr(fox, "_session_profile", lambda: "")
     monkeypatch.setattr(fox, "_print_status_body", lambda: None)
+    monkeypatch.setattr(fox, "_write_port_pref",
+                        lambda *a, **k: None)     # hermetic: no /tmp write
     captured = {}
 
     def fake_spawn(argv):
@@ -592,6 +692,64 @@ def test_fox_enable_separate_never_closes_firefox(fox, monkeypatch,
     out = capsys.readouterr().out.lower()
     assert "separate" in out
     assert "not touched" in out or "never" in out
+
+
+def test_fox_enable_separate_refuses_foreign_marionette(fox, monkeypatch,
+                                                         capsys):
+    """Even with an automation cmdline pid present, a live Marionette on
+    a candidate port that runs a DIFFERENT profile (stale state file /
+    the operator's everyday Firefox) must never be relabeled 'automation
+    window' — launch fresh instead."""
+    monkeypatch.setattr(fox, "_firefox_pids_for_cmdline",
+                        lambda pattern: [1234])
+    monkeypatch.setattr(fox, "_try_attach", lambda *a, **k: 2828)
+    monkeypatch.setattr(fox, "_session_profile",
+                        lambda: "/home/op/.mozilla/firefox/abcd.default")
+    monkeypatch.setattr(fox, "_close_conn", lambda: None)
+    monkeypatch.setattr(fox, "_print_status_body", lambda: None)
+    monkeypatch.setattr(fox, "_write_port_pref",
+                        lambda *a, **k: None)
+    monkeypatch.setattr(
+        fox, "_graceful_close_firefox",
+        lambda *a, **k: pytest.fail("separate mode must never signal Firefox"))
+    captured = {}
+
+    def fake_spawn(argv):
+        captured["argv"] = argv
+        return type("P", (), {"pid": 8, "poll": lambda self: None})()
+
+    monkeypatch.setattr(fox, "_spawn_firefox", fake_spawn)
+    monkeypatch.setattr(fox, "_wait_attach", lambda port, proc=None, **k: True)
+    assert fox._fox_enable("window=separate now") is None
+    out = capsys.readouterr().out
+    assert "not attaching" in out
+    assert "already enabled" not in out
+    argv = captured["argv"]          # fell through to a fresh launch
+    i = argv.index("--profile")
+    assert argv[i + 1] == fox.AUTOMATION_PROFILE
+
+
+def test_write_port_pref_replaces_stale_lines(fox, tmp_path):
+    """user.js persists across launches; a stale marionette.port line
+    must be REPLACED (Firefox applies the LAST line), never appended
+    beside — otherwise the browser listens on a port nobody attaches
+    to."""
+    prof = tmp_path / "throwaway"
+    fox._write_port_pref(str(prof), 2829)
+    fox._write_port_pref(str(prof), 2830)
+    userjs = prof / "user.js"
+    text = userjs.read_text(encoding="utf-8")
+    assert 'user_pref("marionette.port", 2830);' in text
+    assert "2829" not in text            # stale line replaced, not appended
+    # an existing unrelated pref survives the rewrite
+    userjs.write_text(
+        'user_pref("browser.shell.checkDefaultBrowser", false);\n'
+        'user_pref("marionette.port", 2829);\n', encoding="utf-8")
+    fox._write_port_pref(str(prof), 2828)
+    text = userjs.read_text(encoding="utf-8")
+    assert 'user_pref("marionette.port", 2828);' in text
+    assert "2829" not in text
+    assert "checkDefaultBrowser" in text
 
 
 def test_chrome_start_launches_separate_automation_window(chrome, monkeypatch,
@@ -650,13 +808,21 @@ def test_chrome_enable_separate_never_closes_chrome(chrome, monkeypatch,
 # ── macOS support (Chrome + Firefox .app bundles, `open` launch) ────
 
 def test_automation_dirs_use_tempfile_gettempdir(fox, chrome):
-    """No hardcoded /tmp — the throwaway dirs live under the platform
-    temp root (tempfile.gettempdir())."""
+    """No hardcoded /tmp — the automation dirs live under ~/.prism32
+    (persistent, so synced cookies/logins survive restarts), falling
+    back to the platform temp root when ~/.prism32 is absent."""
     import tempfile
-    assert fox.AUTOMATION_PROFILE == os.path.join(
-        tempfile.gettempdir(), "prism32_browser")
-    assert chrome.AUTOMATION_USER_DATA == os.path.join(
-        tempfile.gettempdir(), "prism32_chrome")
+    prism32 = os.path.expanduser("~/.prism32")
+    if os.path.isdir(prism32):
+        assert fox.AUTOMATION_PROFILE == os.path.join(
+            prism32, "firefox_automation")
+        assert chrome.AUTOMATION_USER_DATA == os.path.join(
+            prism32, "chrome_automation")
+    else:
+        assert fox.AUTOMATION_PROFILE == os.path.join(
+            tempfile.gettempdir(), "prism32_browser")
+        assert chrome.AUTOMATION_USER_DATA == os.path.join(
+            tempfile.gettempdir(), "prism32_chrome")
 
 
 def test_macos_app_bundle_detection(fox, chrome):

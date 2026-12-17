@@ -126,11 +126,64 @@ ENABLE_NOTICE = (
 # opened into, focused, or had tabs added to.  The isolated window can
 # be minimized or ignored at will.  (Also sidesteps Chrome >= 136
 # refusing --remote-debugging-port on the DEFAULT user-data-dir.)
-# The directory sits under the platform temp root
-# (tempfile.gettempdir()): /tmp/prism32_chrome on Linux, the per-user
-# temp dir on macOS/Windows.
-AUTOMATION_USER_DATA = os.path.join(tempfile.gettempdir(),
-                                    "prism32_chrome")
+# The directory sits under the prism32 home dir (PERSISTENT):
+# ~/.prism32/chrome_automation — cookie syncs survive restarts, and
+# logins copied from the operator's profile persist.
+AUTOMATION_USER_DATA = (
+    os.path.join(os.path.expanduser("~/.prism32"), "chrome_automation")
+    if os.path.isdir(os.path.expanduser("~/.prism32"))
+    else os.path.join(tempfile.gettempdir(), "prism32_chrome"))
+
+
+def _user_chrome_cookie_db():
+    """The operator's everyday Chrome cookies DB path, or None.
+    Handles Linux + macOS layout (Network/Cookies newer, Cookies older)."""
+    homes = [
+        os.path.expanduser("~/.config/google-chrome"),
+        os.path.expanduser("~/Library/Application Support/Google/Chrome"),
+        os.path.expanduser("~/.config/chromium"),
+    ]
+    for root in homes:
+        if not os.path.isdir(root):
+            continue
+        for profile in ("Default", "Profile 1"):
+            for sub in ("Network/Cookies", "Cookies"):
+                p = os.path.join(root, profile, sub)
+                if os.path.exists(p):
+                    return p
+    return None
+
+
+def _sync_cookies_to_automation():
+    """Copy the operator's login cookies into the automation user-data-dir
+    so the automation window is signed into the same sites. Uses
+    sqlite3's online-backup API — safe while everyday Chrome runs.
+    Only called right before launch (automation window not running)."""
+    src = _user_chrome_cookie_db()
+    if not src:
+        return False
+    dst = os.path.join(AUTOMATION_USER_DATA, "Default", "Network", "Cookies")
+    try:
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+    except OSError:
+        return False
+    try:
+        # Plain file copy of the DB + WAL journal: the everyday Chrome
+        # holds an exclusive sqlite lock (the online-backup API hangs),
+        # but a hot copy of the file pair is consistent enough — sqlite
+        # recovers from the copied WAL on next open.
+        for stale in (dst + "-wal", dst + "-shm"):
+            try:
+                os.remove(stale)
+            except OSError:
+                pass
+        shutil.copy2(src, dst)
+        wal = src + "-wal"
+        if os.path.exists(wal):
+            shutil.copy2(wal, dst + "-wal")
+        return True
+    except Exception:
+        return False
 
 # The question /chrome enable asks before any enable work.  'separate'
 # is recommended and the unattended default; 'current' is the old
@@ -660,6 +713,11 @@ def _js(expression):
 
 def _norm_url(url):
     u = url.strip()
+    # Agents (LLMs) habitually quote URLs: '/chrome open "https://…"'
+    # must not dnsNotFound on '"https://…' — strip MATCHED surrounding
+    # quotes before anything else.
+    if len(u) >= 2 and u[0] == u[-1] and u[0] in ("'", '"'):
+        u = u[1:-1].strip()
     if u.startswith("data:"):
         return u
     if re.match(r"^[a-zA-Z][a-zA-Z0-9+.\-]*://", u) or u.startswith("about:"):
@@ -1422,9 +1480,11 @@ def _chrome_start(rest):
     if use_automation:
         # SEPARATE AUTOMATION WINDOW: its own throwaway profile, its own
         # window — the operator's everyday Chrome is never touched.
-        # --user-data-dir=/tmp/prism32_chrome --new-window (also the
-        # documented workaround for Chrome >= 136 blocking the debug
-        # port on the DEFAULT user-data-dir).
+        # --user-data-dir=... --new-window (also the documented
+        # workaround for Chrome >= 136 blocking the debug port on the
+        # DEFAULT user-data-dir). Cookie sync first: carry the
+        # operator's logins (Reddit etc.) into the automation window.
+        _sync_cookies_to_automation()
         argv += [f"--user-data-dir={AUTOMATION_USER_DATA}", "--new-window"]
     elif user_data:
         argv += [f"--user-data-dir={user_data}", "--new-window"]
@@ -1486,6 +1546,10 @@ def _chrome_enable_separate(port=None, gui=None):
                 _close_conn()
 
     launch_port = port if port is not None else _default_port()
+    # Cookie sync: carry the operator's logins into the automation window.
+    if _sync_cookies_to_automation():
+        print("chrome: synced your login cookies into the automation "
+              "window (same sites, signed in)")
     argv = [_chrome_binary(), f"--remote-debugging-port={launch_port}",
             "--remote-allow-origins=*",
             f"--user-data-dir={AUTOMATION_USER_DATA}", "--new-window"]

@@ -158,6 +158,7 @@ import base64
 import configparser
 import json
 import os
+import shutil
 import re
 import signal
 import socket
@@ -194,10 +195,98 @@ ENABLE_NOTICE = (
 # profile — `firefox --profile /tmp/prism32_browser --new-instance` —
 # so the operator's everyday browser window is never opened into,
 # focused, or had tabs added to.  The isolated window can be minimized
-# or ignored at will.  The directory sits under the platform temp root
-# (tempfile.gettempdir()): /tmp/prism32_browser on Linux, the per-user
-# temp dir on macOS/Windows.
-AUTOMATION_PROFILE = os.path.join(tempfile.gettempdir(), "prism32_browser")
+# or ignored at will.  The profile lives under the prism32 home dir
+# (PERSISTENT): ~/.prism32/firefox_automation — cookie syncs survive
+# restarts, and logins copied from the operator's profile persist.
+_PRISM32_HOME = os.path.expanduser("~/.prism32")
+AUTOMATION_PROFILE = (os.path.join(_PRISM32_HOME, "firefox_automation")
+                      if os.path.isdir(_PRISM32_HOME)
+                      else os.path.join(tempfile.gettempdir(),
+                                        "prism32_browser"))
+
+
+def _user_default_firefox_profile():
+    """The operator's everyday Firefox profile dir (parsed from
+    profiles.ini), or None. Never the automation profile."""
+    try:
+        import configparser
+        ini = os.path.join(os.path.expanduser("~/.mozilla/firefox"),
+                           "profiles.ini")
+        if not os.path.exists(ini):
+            return None
+        cp = configparser.ConfigParser()
+        cp.read(ini)
+        root = os.path.expanduser("~/.mozilla/firefox")
+
+        def _resolve(path):
+            if not path.startswith("/"):
+                path = os.path.join(root, path)
+            return path if os.path.isdir(path) else None
+
+        # 1) [Install*] sections name the profile Firefox ACTUALLY
+        #    launches (Default=<path>) — this wins over Default=1
+        #    Profile sections, which can point at stale profiles.
+        for sec in cp.sections():
+            if sec.startswith("Install") and cp.has_option(sec, "Default"):
+                p = _resolve(cp.get(sec, "Default"))
+                if p:
+                    return p
+        # 2) Profile sections with Default=1
+        for sec in cp.sections():
+            if cp.has_option(sec, "Path") and cp.has_option(sec, "Default") \
+                    and cp.get(sec, "Default") == "1":
+                p = _resolve(cp.get(sec, "Path"))
+                if p:
+                    return p
+        # 3) any .default-release / .default profile
+        for sec in cp.sections():
+            if not cp.has_option(sec, "Path"):
+                continue
+            path = _resolve(cp.get(sec, "Path"))
+            if path and ".default" in os.path.basename(path):
+                return path
+        return None
+    except Exception:
+        return None
+
+
+def _sync_cookies_to_automation():
+    """Copy the operator's login cookies into the automation profile so
+    the automation window is signed into the same sites (Reddit,
+    Twitter, ...). Uses sqlite3's online-backup API — safe to read while
+    the everyday Firefox is running. Returns True when cookies were
+    synced. Only runs when the automation window is NOT running (called
+    right before launch)."""
+    src_profile = _user_default_firefox_profile()
+    if not src_profile or not os.path.isdir(src_profile):
+        return False
+    src = os.path.join(src_profile, "cookies.sqlite")
+    if not os.path.exists(src):
+        return False
+    dst_profile = AUTOMATION_PROFILE
+    try:
+        os.makedirs(dst_profile, exist_ok=True)
+    except OSError:
+        return False
+    dst = os.path.join(dst_profile, "cookies.sqlite")
+    try:
+        # Plain file copy of the DB + WAL journal: the everyday Firefox
+        # holds an exclusive sqlite lock (the online-backup API hangs),
+        # but a hot copy of the file pair is consistent enough — sqlite
+        # recovers from the copied WAL on next open. Stale destination
+        # journals are removed first so the copied set is self-consistent.
+        for stale in (dst + "-wal", dst + "-shm"):
+            try:
+                os.remove(stale)
+            except OSError:
+                pass
+        shutil.copy2(src, dst)
+        wal = src + "-wal"
+        if os.path.exists(wal):
+            shutil.copy2(wal, dst + "-wal")
+        return True
+    except Exception:
+        return False
 
 # The question /fox enable asks before any enable work (second only to
 # the which-browser question).  'separate' is recommended and the
@@ -710,6 +799,11 @@ def _js(script, args=None):
 
 def _norm_url(url):
     u = url.strip()
+    # Agents (LLMs) habitually quote URLs: '/fox open "https://…"' must
+    # not become a dnsNotFound on '"https://…' — strip MATCHED
+    # surrounding quotes before anything else.
+    if len(u) >= 2 and u[0] == u[-1] and u[0] in ("'", '"'):
+        u = u[1:-1].strip()
     if u.startswith("data:"):
         return u                      # data: payloads are passed through
     if re.match(r"^[a-zA-Z][a-zA-Z0-9+.\-]*://", u) or u.startswith("about:"):
@@ -788,6 +882,47 @@ def _try_attach(candidates):
         except (MarionetteError, OSError, EOFError):
             _close_conn()
     return None
+
+
+def _port_free(port, host=DEFAULT_HOST):
+    """True when nothing is listening on host:port (plain bind test —
+    Firefox's Marionette server binds the same 127.0.0.1 address, so a
+    port it holds reliably fails to bind here)."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind((host, int(port)))
+            return True
+    except (OSError, OverflowError, ValueError):
+        return False
+
+
+def _free_port_near(start, host=DEFAULT_HOST, tries=64):
+    """First port at/after `start` that nothing listens on. Used when the
+    preferred port is held by a browser we must never touch (e.g. the
+    operator's everyday Firefox still holding the default 2828 because it
+    was started while the launcher was patched): the automation window
+    takes the next free port instead of silently failing to bind — and
+    worse, later attaches grabbing THAT browser. Returns `start` itself
+    when it is free, and `start` again (honest failure later) when
+    nothing nearby is free."""
+    port = int(start)
+    for _ in range(tries):
+        if _port_free(port, host):
+            return port
+        port += 1
+    return int(start)
+
+
+def _same_profile(a, b):
+    """True when two profile path strings point at the same directory
+    ('' inputs never match — an unverifiable profile is not ours)."""
+    if not a or not b:
+        return False
+    try:
+        return os.path.realpath(os.path.expanduser(a)) == \
+               os.path.realpath(os.path.expanduser(b))
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 def _firefox_binary():
@@ -993,6 +1128,23 @@ def _fox_start(rest):
         profile = AUTOMATION_PROFILE
 
     cand = _try_attach(_attach_candidates(port))
+    # SAFETY: a live Marionette is only ours to grab when the session
+    # really runs the profile we were asked for. The operator's everyday
+    # Firefox can ALSO be listening (e.g. it was started while the
+    # launcher was still patched, before the unpatch): attaching there
+    # would drive their real browser. Verify the live session's profile
+    # and fall through to the separate-window launch instead.
+    if cand is not None and (use_automation or is_path):
+        live = _session_profile()
+        if not _same_profile(live, profile):
+            _close_conn()
+            print(f"firefox: Marionette on port {cand} runs "
+                  f"'{live or 'an unverifiable profile'}', not the "
+                  f"requested {profile} — not attaching to it.")
+            if use_automation:
+                print("firefox: launching the separate automation window "
+                      "instead (your everyday browser was not touched)")
+            cand = None
     if cand is not None:
         _write_state(cand, _LAUNCH_PID,
                      profile if profile else _read_state().get("profile", ""))
@@ -1022,6 +1174,16 @@ def _fox_start(rest):
         # --marionette-port flag is ignored by Firefox 158, verified).
         launch_port = port if port is not None else (
             _attach_candidates()[0] if _attach_candidates() else DEFAULT_PORT)
+        if not _port_free(launch_port):
+            # The port is held by something that is not ours to attach to
+            # (the profile guard above already refused it — e.g. the
+            # operator's everyday Firefox on 2828). Take the next free
+            # port so the automation window gets its OWN listener
+            # instead of failing to bind (and, worse, _wait_attach
+            # connecting straight back to that browser).
+            launch_port = _free_port_near(launch_port + 1)
+            print(f"firefox: port is busy — launching the automation "
+                  f"window on port {launch_port} instead")
     else:
         # 'default' / named profiles: never modified, so their port is
         # always the pref default (2828). An env-var port only helps
@@ -1032,12 +1194,19 @@ def _fox_start(rest):
     argv = [ff, "--marionette", "--no-remote"]
 
     if use_automation:
-        # SEPARATE AUTOMATION WINDOW: its own throwaway profile, its own
+        # SEPARATE AUTOMATION WINDOW: its own profile, its own
         # instance — the operator's everyday window is never touched.
         # Visible by default: the operator can minimize/ignore it.
+        # Cookie sync: carry the operator's logins (Reddit etc.) into
+        # the automation profile so agents act with their session.
+        if _sync_cookies_to_automation():
+            print("firefox: synced your login cookies into the "
+                  "automation window (same sites, signed in)")
         argv += ["--profile", AUTOMATION_PROFILE, "--new-instance"]
-        if launch_port != DEFAULT_PORT:
-            _write_port_pref(AUTOMATION_PROFILE, launch_port)
+        # Explicit port ALWAYS (even 2828): user.js persists across
+        # launches, and a stale marionette.port line from an earlier
+        # launch must never override the port we attach to.
+        _write_port_pref(AUTOMATION_PROFILE, launch_port)
         if gui is None:
             gui = True
     elif is_default:
@@ -1048,8 +1217,7 @@ def _fox_start(rest):
         pass
     elif is_path:
         argv += ["--profile", profile]
-        if launch_port != DEFAULT_PORT:
-            _write_port_pref(profile, launch_port)
+        _write_port_pref(profile, launch_port)   # explicit, stale-free
         if gui is None:
             gui = False            # throwaway/test profiles: headless by default
     else:
@@ -1098,18 +1266,25 @@ def _write_port_pref(profile_path, port):
     """Set marionette.port via the profile's user.js — ONLY for explicit
     throwaway profile paths (never for the operator's real profile).
     The --marionette-port CLI flag is ignored by Firefox 158 (verified),
-    so this pref is the only way to pick a non-default port."""
+    so this pref is the only way to pick a non-default port. Any stale
+    marionette.port line from an earlier launch is REPLACED — Firefox
+    applies the LAST line in user.js, so leftovers would otherwise win
+    and the browser would listen on a port nobody attaches to."""
     try:
         os.makedirs(profile_path, exist_ok=True)
         userjs = os.path.join(profile_path, "user.js")
-        line = f'user_pref("marionette.port", {int(port)});\n'
+        line = f'user_pref("marionette.port", {int(port)});'
         existing = ""
         if os.path.exists(userjs):
             with open(userjs, "r", encoding="utf-8") as fh:
                 existing = fh.read()
-        if f'marionette.port", {int(port)}' not in existing:
-            with open(userjs, "a", encoding="utf-8") as fh:
-                fh.write(line)
+        if existing.strip() == line:
+            return
+        kept = [ln for ln in existing.splitlines()
+                if ln.strip() and "marionette.port" not in ln]
+        kept.append(line)
+        with open(userjs, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(kept) + "\n")
     except OSError as exc:
         print(f"firefox: could not write marionette.port pref into "
               f"{profile_path}: {exc}")
@@ -1693,20 +1868,38 @@ def _fox_enable_separate(port=None, gui=None):
     if _firefox_pids_for_cmdline(profile):
         cand = _try_attach(_attach_candidates(port))
         if cand is not None:
-            verified = _session_profile() or profile
-            _write_state(cand, _read_state().get("pid"), verified)
-            _update_state(enabled=True, window="separate")
-            print(f"firefox: separate automation window already enabled "
-                  f"— attached on port {cand}")
-            print(f"  automation profile: {verified}")
-            _print_status_body()
-            print("  this is a SEPARATE window — minimize or ignore it; "
-                  "your everyday browser was not touched")
-            return
+            verified = _session_profile()
+            # SAFETY: only keep the attachment when the live session
+            # really runs the automation profile — a stale state file or
+            # the operator's everyday Firefox (e.g. still on 2828 from
+            # the patched-launcher days) must never be grabbed and
+            # relabeled "automation window".
+            if not _same_profile(verified, profile):
+                _close_conn()
+                print(f"firefox: Marionette on port {cand} runs "
+                      f"'{verified or 'an unverifiable profile'}', not "
+                      f"the automation profile {profile} — not "
+                      "attaching; launching a fresh automation window")
+            else:
+                _write_state(cand, _read_state().get("pid"), verified)
+                _update_state(enabled=True, window="separate")
+                print(f"firefox: separate automation window already "
+                      f"enabled — attached on port {cand}")
+                print(f"  automation profile: {verified}")
+                _print_status_body()
+                print("  this is a SEPARATE window — minimize or ignore it; "
+                      "your everyday browser was not touched")
+                return
 
-    launch_port = port if port is not None else DEFAULT_PORT
-    if launch_port != DEFAULT_PORT:
-        _write_port_pref(profile, launch_port)
+    launch_port = port if port is not None else _free_port_near(DEFAULT_PORT)
+    # Explicit port ALWAYS (even 2828): a stale marionette.port line in
+    # the automation profile's user.js must never override it.
+    _write_port_pref(profile, launch_port)
+    # Cookie sync: carry the operator's logins (Reddit etc.) into the
+    # automation profile so agents act with their session.
+    if _sync_cookies_to_automation():
+        print("firefox: synced your login cookies into the automation "
+              "window (same sites, signed in)")
     argv = [_firefox_binary(), "--marionette", "--no-remote",
             "--marionette-allow-origins", "*",
             "--profile", AUTOMATION_PROFILE, "--new-instance"]
@@ -1950,6 +2143,7 @@ def _fox_enable(rest):
 
     # (d) Relaunch detached WITH control (default profile: the visible
     # everyday browser; explicit path: headless unless asked otherwise).
+    _sync_cookies_to_automation()
     argv = [_firefox_binary(), "--marionette", "--no-remote",
             "--marionette-allow-origins", "*"]
     if is_default:

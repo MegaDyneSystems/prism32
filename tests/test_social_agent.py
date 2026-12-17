@@ -545,15 +545,107 @@ def test_upload_file_missing_path_raises(sa, monkeypatch):
 # ── Browser detection + bridge contracts ────────────────────────────
 
 def test_detect_browser_ports(sa, monkeypatch):
-    monkeypatch.setattr(sa, "_port_open",
-                        lambda host, port, timeout=0.4: port == 2828)
-    assert sa.detect_browser() == "firefox"
+    """firefox only when a PROFILE-VERIFIED controllable Firefox is up
+    (a bare Marionette listener may be the operator's everyday browser
+    — never claim it); chrome via the CDP port; else None."""
+    monkeypatch.setattr(sa, "_firefox_controllable", lambda: True)
     monkeypatch.setattr(sa, "_port_open",
                         lambda host, port, timeout=0.4: port == 9222)
+    assert sa.detect_browser() == "firefox"
+    monkeypatch.setattr(sa, "_firefox_controllable", lambda: False)
     assert sa.detect_browser() == "chrome"
     monkeypatch.setattr(sa, "_port_open",
                         lambda host, port, timeout=0.4: False)
     assert sa.detect_browser() is None
+
+
+class _FakeFoxMod:
+    """Minimal firefox_browser surface for _firefox_controllable."""
+    AUTOMATION_PROFILE = "/tmp/prism32_browser"
+
+    def __init__(self, state, capabilities):
+        self._state = state
+        self.caps = capabilities
+
+    def _read_state(self):
+        return self._state
+
+    def _default_port(self):
+        return self._state.get("port", 2828)
+
+    class _Conn:
+        def __init__(self, caps):
+            self.capabilities = caps
+
+        def close(self):
+            pass
+
+    def _Marionette(self, host, port):
+        return self._Conn(self.caps)
+
+    @staticmethod
+    def _dig_profile(caps):
+        return caps.get("moz:profile", "")
+
+    @staticmethod
+    def _is_default_profile(path):
+        return path == "/home/op/.mozilla/firefox/abcd.default"
+
+
+def test_firefox_controllable_rejects_bare_everyday_listener(sa, monkeypatch):
+    """A live Marionette on the default port with NO recorded session is
+    the operator's everyday browser (e.g. still on 2828 from the
+    patched-launcher days) — must NOT be claimed as controllable."""
+    fake = _FakeFoxMod(state={}, capabilities={
+        "moz:profile": "/home/op/.mozilla/firefox/abcd.default"})
+    monkeypatch.setattr(sa, "_load_sibling", lambda name: fake)
+    monkeypatch.setattr(sa, "_port_open",
+                        lambda host, port, timeout=0.4: True)
+    assert sa._firefox_controllable() is False
+
+
+def test_firefox_controllable_accepts_automation_window(sa, monkeypatch):
+    fake = _FakeFoxMod(state={"port": 2829, "profile": "/tmp/prism32_browser"},
+                       capabilities={"moz:profile": "/tmp/prism32_browser"})
+    monkeypatch.setattr(sa, "_load_sibling", lambda name: fake)
+    monkeypatch.setattr(sa, "_port_open",
+                        lambda host, port, timeout=0.4: True)
+    assert sa._firefox_controllable() is True
+
+
+def test_firefox_controllable_accepts_default_opt_in(sa, monkeypatch):
+    """/fox start default records the opt-in: the everyday profile is
+    then (and only then) controllable."""
+    fake = _FakeFoxMod(state={"port": 2828, "profile": "default"},
+                       capabilities={
+                           "moz:profile":
+                               "/home/op/.mozilla/firefox/abcd.default"})
+    monkeypatch.setattr(sa, "_load_sibling", lambda name: fake)
+    monkeypatch.setattr(sa, "_port_open",
+                        lambda host, port, timeout=0.4: True)
+    assert sa._firefox_controllable() is True
+
+
+def test_firefox_controllable_rejects_mismatched_recording(sa, monkeypatch):
+    """State records the automation window but a DIFFERENT browser
+    answers (stale port): refuse — never drive an unidentified browser."""
+    fake = _FakeFoxMod(state={"port": 2828, "profile": "/tmp/prism32_browser"},
+                       capabilities={
+                           "moz:profile":
+                               "/home/op/.mozilla/firefox/abcd.default"})
+    monkeypatch.setattr(sa, "_load_sibling", lambda name: fake)
+    monkeypatch.setattr(sa, "_port_open",
+                        lambda host, port, timeout=0.4: True)
+    assert sa._firefox_controllable() is False
+
+
+def test_firefox_controllable_no_listener(sa, monkeypatch):
+    fake = _FakeFoxMod(state={"port": 2829},
+                       capabilities={"moz:profile": "/tmp/prism32_browser"})
+    monkeypatch.setattr(sa, "_load_sibling", lambda name: fake)
+    monkeypatch.setattr(sa, "_port_open",
+                        lambda host, port, timeout=0.4: False)
+    assert sa._firefox_controllable() is False
 
 
 def test_bridge_wrappers_use_execute_script_contracts(sa, monkeypatch):
