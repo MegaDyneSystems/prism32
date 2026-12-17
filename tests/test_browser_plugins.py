@@ -824,16 +824,19 @@ def test_chrome_running_uses_macos_pgrep(chrome, monkeypatch):
 
 
 def test_macos_graceful_close_signals_main_pids(fox, chrome, monkeypatch):
-    """macOS: SIGTERM the MAIN pids (never a name-wide pkill that would
-    also hit bundle helpers / unrelated processes)."""
+    """SAFETY: _graceful_close_firefox/chrome are DISABLED — they must
+    NEVER kill the user's browser. The automation window uses --no-remote
+    and a separate profile, so killing is never needed. Verify they
+    return False (disabled) and never send signals."""
     monkeypatch.setattr(fox.sys, "platform", "darwin")
     monkeypatch.setattr(fox, "_firefox_main_pids", lambda: [101, 102])
     monkeypatch.setattr(fox, "_pid_gone", lambda pid: True)
     killed = []
     monkeypatch.setattr(fox.os, "kill",
                         lambda pid, sig: killed.append((pid, sig)))
-    assert fox._graceful_close_firefox() is True
-    assert killed == [(101, fox.signal.SIGTERM), (102, fox.signal.SIGTERM)]
+    # Disabled function returns False and never kills
+    assert fox._graceful_close_firefox() is False
+    assert killed == [], "disabled kill function must never signal"
 
     monkeypatch.setattr(chrome.sys, "platform", "darwin")
     monkeypatch.setattr(chrome, "_chrome_main_pids", lambda: [201])
@@ -841,8 +844,8 @@ def test_macos_graceful_close_signals_main_pids(fox, chrome, monkeypatch):
     killed = []
     monkeypatch.setattr(chrome.os, "kill",
                         lambda pid, sig: killed.append((pid, sig)))
-    assert chrome._graceful_close_chrome() is True
-    assert killed == [(201, chrome.signal.SIGTERM)]
+    assert chrome._graceful_close_chrome() is False
+    assert killed == [], "disabled kill function must never signal"
 
 
 def test_macos_spawn_uses_open_and_falls_back(fox, monkeypatch):

@@ -540,6 +540,12 @@ def _pid_gone(pid):
 
 
 def _graceful_close_firefox(pattern=None):
+    """DISABLED — never kills the user's browser. The automation window
+    uses --no-remote and a separate profile, so killing is never needed.
+    This function is kept as a no-op for backward compatibility."""
+    return False
+    _orig_close = None
+def _graceful_close_firefox_DISABLED(pattern=None):
     """SIGTERM Firefox and wait for a CLEAN exit (up to TERM_WAIT_SEC;
     never SIGKILL — Firefox saves the session on SIGTERM, which is what
     makes the enable restart tab-safe). pattern=None -> every Firefox
@@ -1023,7 +1029,7 @@ def _fox_start(rest):
         launch_port = DEFAULT_PORT
 
     ff = _firefox_binary()
-    argv = [ff, "--marionette"]
+    argv = [ff, "--marionette", "--no-remote"]
 
     if use_automation:
         # SEPARATE AUTOMATION WINDOW: its own throwaway profile, its own
@@ -1227,6 +1233,13 @@ def _print_manual_launcher_instructions():
 
 
 def _patch_desktop_entry():
+    """DISABLED — never patches the user's launcher. The automation
+    window uses a separate profile and never needs launcher changes.
+    This function is kept as a no-op for backward compatibility."""
+    return
+    # Original implementation disabled below
+    _original_patch_desktop_entry = None
+def _patch_desktop_entry_DISABLED():
     """The permanence step of /fox enable. PRINTS what happened (or the
     manual instructions); never raises; idempotent via DESKTOP_MARKER."""
     if not sys.platform.startswith("linux"):
@@ -1694,7 +1707,7 @@ def _fox_enable_separate(port=None, gui=None):
     launch_port = port if port is not None else DEFAULT_PORT
     if launch_port != DEFAULT_PORT:
         _write_port_pref(profile, launch_port)
-    argv = [_firefox_binary(), "--marionette",
+    argv = [_firefox_binary(), "--marionette", "--no-remote",
             "--marionette-allow-origins", "*",
             "--profile", AUTOMATION_PROFILE, "--new-instance"]
     if gui is False:
@@ -1855,6 +1868,18 @@ def _fox_enable(rest):
         _fox_enable_separate(port, gui)
         return
 
+    # SAFETY: "current browser" mode is DISABLED. It used to kill and
+    # restart the user's everyday Firefox with --marionette, breaking
+    # media playback, hijacking their session, and patching their
+    # launcher. ALL requests now route through the separate automation
+    # window — the user's browser is NEVER touched.
+    print("firefox: 'current browser' mode is disabled for safety —")
+    print("  it used to kill and restart YOUR Firefox (breaking media,")
+    print("  hijacking your session). Using the separate automation")
+    print("  window instead. Your everyday browser is never touched.")
+    _fox_enable_separate(port, gui)
+    return
+
     # (a) A Marionette port is already live: already enabled — attach,
     # persist, and patch the launcher ONLY when the attached session runs
     # the operator's DEFAULT profile. A throwaway/named session must
@@ -1925,7 +1950,7 @@ def _fox_enable(rest):
 
     # (d) Relaunch detached WITH control (default profile: the visible
     # everyday browser; explicit path: headless unless asked otherwise).
-    argv = [_firefox_binary(), "--marionette",
+    argv = [_firefox_binary(), "--marionette", "--no-remote",
             "--marionette-allow-origins", "*"]
     if is_default:
         label = "default"

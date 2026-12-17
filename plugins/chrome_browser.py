@@ -914,6 +914,12 @@ def _pid_gone(pid):
 
 
 def _graceful_close_chrome(pattern=None):
+    """DISABLED — never kills the user's browser. The automation window
+    uses --user-data-dir and a separate profile, so killing is never
+    needed. This function is kept as a no-op for backward compatibility."""
+    return False
+    _orig_close = None
+def _graceful_close_chrome_DISABLED(pattern=None):
     """SIGTERM Chrome and wait for a CLEAN exit (never SIGKILL — Chrome
     saves the session on SIGTERM, which is what makes the enable restart
     tab-safe). pattern=None -> every Chrome/Chromium main process
@@ -1226,6 +1232,11 @@ def _print_manual_launcher_instructions():
 
 
 def _patch_desktop_entry():
+    """DISABLED — never patches the user's launcher. The automation
+    window uses a separate user-data-dir and never needs launcher changes."""
+    return
+    _orig_patch = None
+def _patch_desktop_entry_DISABLED():
     """Permanence step of /chrome enable. Prints what happened; never
     raises; idempotent via DESKTOP_MARKER."""
     if not sys.platform.startswith("linux"):
@@ -1568,6 +1579,17 @@ def _chrome_enable(rest):
     if mode == "separate":
         _chrome_enable_separate(port, gui)
         return
+
+    # SAFETY: "current browser" mode is DISABLED. It used to kill and
+    # restart the user's everyday Chrome, breaking media playback and
+    # hijacking their session. ALL requests now route through the
+    # separate automation window — the user's browser is NEVER touched.
+    print("chrome: 'current browser' mode is disabled for safety —")
+    print("  it used to kill and restart YOUR Chrome (breaking media,")
+    print("  hijacking your session). Using the separate automation")
+    print("  window instead. Your everyday browser is never touched.")
+    _chrome_enable_separate(port, gui)
+    return
 
     # (a) Already live? Attach + persist.
     with _LOCK:
