@@ -650,7 +650,11 @@ def test_firefox_controllable_no_listener(sa, monkeypatch):
 
 def test_bridge_wrappers_use_execute_script_contracts(sa, monkeypatch):
     """FoxBridge.eval_body -> WebDriver:ExecuteScript (return-wrapped);
-    ChromeBridge.eval_body -> Runtime.evaluate (expression-wrapped)."""
+    ChromeBridge.eval_body -> Runtime.evaluate via chrome_browser._js,
+    which natively accepts function-body style ('var x = ...; return x')
+    and wraps it exactly once (_js_wrap).  The bridge must NOT pre-wrap:
+    that made _js_wrap wrap the IIFE a second time and the outer
+    wrapper dropped the value (every /web find/read returned None)."""
     calls = []
 
     class FoxMod:
@@ -670,7 +674,9 @@ def test_bridge_wrappers_use_execute_script_contracts(sa, monkeypatch):
     assert "return (function(){" in calls[-1][1]
     chrome = sa._ChromeBridge(ChromeMod)
     assert chrome.eval_body("return 1;") == {"ok": True}
-    assert calls[-1][1].startswith("(function(){")
+    # The body reaches chrome_browser._js UNWRAPPED — _js_wrap there
+    # handles the statement-style wrapping itself, exactly once.
+    assert calls[-1] == ("chrome", "return 1;")
 
 
 def test_fox_bridge_tabs_never_steal_focus(sa):

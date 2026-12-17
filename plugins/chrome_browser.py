@@ -156,31 +156,43 @@ def _user_chrome_cookie_db():
 
 def _sync_cookies_to_automation():
     """Copy the operator's login cookies into the automation user-data-dir
-    so the automation window is signed into the same sites. Uses
-    sqlite3's online-backup API — safe while everyday Chrome runs.
+    so the automation window is signed into the same sites. Plain file
+    copy (the everyday browser holds an exclusive sqlite lock, so the
+    online-backup API hangs; a hot copy of the DB + journal is
+    consistent enough — sqlite recovers on next open).
     Only called right before launch (automation window not running)."""
     src = _user_chrome_cookie_db()
     if not src:
         return False
-    dst = os.path.join(AUTOMATION_USER_DATA, "Default", "Network", "Cookies")
+    # MIRROR THE SOURCE LAYOUT: the automation window runs the same
+    # browser binary that owns `src`, so it expects its cookie DB at
+    # the same sub-path — stock Chrome uses <profile>/Network/Cookies,
+    # but some distro builds (Arch's chromium 158) still use
+    # <profile>/Cookies.  Writing to the wrong one means the browser
+    # never even opens the synced cookies.
+    if os.path.basename(os.path.dirname(src)) == "Network":
+        dst = os.path.join(AUTOMATION_USER_DATA, "Default", "Network",
+                           "Cookies")
+    else:
+        dst = os.path.join(AUTOMATION_USER_DATA, "Default", "Cookies")
     try:
         os.makedirs(os.path.dirname(dst), exist_ok=True)
     except OSError:
         return False
     try:
-        # Plain file copy of the DB + WAL journal: the everyday Chrome
-        # holds an exclusive sqlite lock (the online-backup API hangs),
-        # but a hot copy of the file pair is consistent enough — sqlite
-        # recovers from the copied WAL on next open.
-        for stale in (dst + "-wal", dst + "-shm"):
+        for stale in (dst + "-wal", dst + "-shm", dst + "-journal"):
             try:
                 os.remove(stale)
             except OSError:
                 pass
         shutil.copy2(src, dst)
-        wal = src + "-wal"
-        if os.path.exists(wal):
-            shutil.copy2(wal, dst + "-wal")
+        for suffix in ("-wal", "-journal"):
+            side = src + suffix
+            if os.path.exists(side):
+                try:
+                    shutil.copy2(side, dst + suffix)
+                except OSError:
+                    pass
         return True
     except Exception:
         return False

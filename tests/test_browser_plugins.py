@@ -810,18 +810,28 @@ def test_chrome_enable_separate_never_closes_chrome(chrome, monkeypatch,
 def test_automation_dirs_use_tempfile_gettempdir(fox, chrome):
     """No hardcoded /tmp — the automation dirs live under ~/.prism32
     (persistent, so synced cookies/logins survive restarts), falling
-    back to the platform temp root when ~/.prism32 is absent."""
+    back to the platform temp root when ~/.prism32 is absent.
+
+    Loads FRESH module copies instead of using the module-scoped fox/
+    chrome fixtures: those load ONCE at the first test that requests
+    them (sandbox ~/.prism32 often absent then — the constants capture
+    the tempfile fallback), while later tests create ~/.prism32 in the
+    sandbox via state-file writes.  Comparing cached constants against
+    the live filesystem made this test order-dependent; fresh loads
+    pin constant and filesystem to the same instant."""
     import tempfile
+    fox_fresh = _load("firefox_browser")
+    chrome_fresh = _load("chrome_browser")
     prism32 = os.path.expanduser("~/.prism32")
     if os.path.isdir(prism32):
-        assert fox.AUTOMATION_PROFILE == os.path.join(
+        assert fox_fresh.AUTOMATION_PROFILE == os.path.join(
             prism32, "firefox_automation")
-        assert chrome.AUTOMATION_USER_DATA == os.path.join(
+        assert chrome_fresh.AUTOMATION_USER_DATA == os.path.join(
             prism32, "chrome_automation")
     else:
-        assert fox.AUTOMATION_PROFILE == os.path.join(
+        assert fox_fresh.AUTOMATION_PROFILE == os.path.join(
             tempfile.gettempdir(), "prism32_browser")
-        assert chrome.AUTOMATION_USER_DATA == os.path.join(
+        assert chrome_fresh.AUTOMATION_USER_DATA == os.path.join(
             tempfile.gettempdir(), "prism32_chrome")
 
 

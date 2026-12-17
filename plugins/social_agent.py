@@ -879,7 +879,13 @@ class _ChromeBridge(_Bridge):
         self.mod = mod
 
     def eval_body(self, body):
-        return self.mod._js("(function(){" + body + "})()")
+        # chrome_browser._js natively accepts function-body style
+        # scripts ('var x = …; return x') — _js_wrap wraps them itself.
+        # Pre-wrapping here made _js_wrap wrap the IIFE a SECOND time,
+        # and that outer wrapper had no return — every evaluation
+        # silently collapsed to undefined (find/read/extract all
+        # returned nothing against Chrome).
+        return self.mod._js(body)
 
     def navigate(self, url):
         norm = url
