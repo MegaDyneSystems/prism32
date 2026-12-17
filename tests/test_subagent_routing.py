@@ -114,3 +114,147 @@ def test_default_subagent_fallbacks_require_key_and_base():
     finally:
         PROVIDER_REGISTRY.clear()
         PROVIDER_REGISTRY.update(snapshot)
+
+
+# ── Issue 5: faster failover on dead endpoints (2026-12 UX fixes) ─────
+
+def test_fallback_chain_excludes_primary_and_unknown():
+    snapshot = {k: dict(v) for k, v in PROVIDER_REGISTRY.items()}
+    fb = list(Config.SUBAGENT_FALLBACKS or [])
+    try:
+        PROVIDER_REGISTRY.clear()
+        PROVIDER_REGISTRY["p1"] = {"api_base": "http://p1.example/v1", "name": "P1"}
+        PROVIDER_REGISTRY["p2"] = {"api_base": "http://p2.example/v1", "name": "P2"}
+        Config.SUBAGENT_FALLBACKS = ["p1", "p2", "ghost", "p2"]
+        assert prism32._fallback_chain("p1") == ["p2"]   # primary + unknown dropped
+        assert prism32._fallback_chain("p2") == ["p1"]
+        Config.SUBAGENT_FALLBACKS = []
+        assert prism32._fallback_chain("p1") == []
+    finally:
+        Config.SUBAGENT_FALLBACKS = fb
+        PROVIDER_REGISTRY.clear()
+        PROVIDER_REGISTRY.update(snapshot)
+
+
+def test_seed_subagent_fallbacks_prefers_configured_chain():
+    snapshot = {k: dict(v) for k, v in PROVIDER_REGISTRY.items()}
+    fb = list(Config.SUBAGENT_FALLBACKS or [])
+    try:
+        PROVIDER_REGISTRY.clear()
+        # keyless-but-configured fallback must still seed (the autoscan
+        # swarm pool is keyless) even though the auto-derive skips it
+        PROVIDER_REGISTRY["p1"] = {"api_base": "http://p1.example/v1",
+                                   "default_key": "sk-1", "name": "P1"}
+        PROVIDER_REGISTRY["pool"] = {"api_base": "http://pool.example/v1", "name": "POOL"}
+        Config.SUBAGENT_FALLBACKS = ["pool"]
+        assert prism32._seed_subagent_fallbacks("p1") == ["pool"]
+        Config.SUBAGENT_FALLBACKS = []
+        assert prism32._seed_subagent_fallbacks("p1") == []   # pool is keyless
+    finally:
+        Config.SUBAGENT_FALLBACKS = fb
+        PROVIDER_REGISTRY.clear()
+        PROVIDER_REGISTRY.update(snapshot)
+
+
+def test_failover_budget_is_small():
+    # The dead-endpoint failover must fire in seconds, not the 30-minute park
+    assert 0 < prism32._FAILOVER_PROVIDER_BUDGET <= 60
+
+
+def test_subagent_rotates_after_budget_on_slow_failure(monkeypatch):
+    """500s are NOT rate-limited yet a dead endpoint must still rotate once
+    the per-provider retry budget (~30s) is burned."""
+    snapshot = {k: dict(v) for k, v in PROVIDER_REGISTRY.items()}
+    orig = (Config.PROVIDER, Config.MODEL, Config.API_KEY, Config.API_BASE)
+    try:
+        PROVIDER_REGISTRY.clear()
+        PROVIDER_REGISTRY["p1"] = {"api_base": "http://p1.example/v1", "model": "m",
+                                   "default_key": "sk-1", "name": "P1"}
+        PROVIDER_REGISTRY["p2"] = {"api_base": "http://p2.example/v1", "model": "m",
+                                   "default_key": "sk-2", "name": "P2"}
+        Config.PROVIDER = "p1"
+        Config.MODEL = "m"
+        Config.API_KEY = "sk-1"
+        Config.API_BASE = "http://p1.example/v1"
+
+        monkeypatch.setattr(prism32, "ask_ai",
+                            lambda *a, **k: "[HTTP ERROR 500] boom")
+        monkeypatch.setattr(prism32, "check_endpoint_reachable", lambda *a, **k: (True, ""))
+        monkeypatch.setattr(prism32, "_SA_RETRY_DELAY_BASE", 0)
+        # budget already burned: the first failure must rotate
+        monkeypatch.setattr(prism32, "_FAILOVER_PROVIDER_BUDGET", -1)
+
+        sa = SubAgent("doomed", max_steps=4, provider="p1",
+                      fallback_providers=["p2"])
+        sa._run_loop()
+        assert sa.used_providers == ["p1", "p2"]
+    finally:
+        PROVIDER_REGISTRY.clear()
+        PROVIDER_REGISTRY.update(snapshot)
+        (Config.PROVIDER, Config.MODEL, Config.API_KEY, Config.API_BASE) = orig
+
+
+def test_subagent_preflight_fails_over_to_fallback(monkeypatch):
+    """A disappeared local endpoint must route the run to the fallback
+    pool at the pre-flight instead of dying with 'unreachable'."""
+    snapshot = {k: dict(v) for k, v in PROVIDER_REGISTRY.items()}
+    orig = (Config.PROVIDER, Config.MODEL, Config.API_KEY, Config.API_BASE)
+    try:
+        PROVIDER_REGISTRY.clear()
+        PROVIDER_REGISTRY["p1"] = {"api_base": "http://p1.example/v1", "model": "m",
+                                   "default_key": "sk-1", "name": "P1"}
+        PROVIDER_REGISTRY["p2"] = {"api_base": "http://p2.example/v1", "model": "m",
+                                   "default_key": "sk-2", "name": "P2"}
+        Config.PROVIDER = "p1"
+        Config.MODEL = "m"
+        Config.API_KEY = "sk-1"
+        Config.API_BASE = "http://p1.example/v1"
+
+        monkeypatch.setattr(prism32, "ask_ai", lambda *a, **k: "task done")
+        monkeypatch.setattr(
+            prism32, "check_endpoint_reachable",
+            lambda base, **k: (False, "refused") if "p1" in str(base) else (True, ""))
+
+        sa = SubAgent("t", max_steps=2, provider="p1", fallback_providers=["p2"])
+        sa._run_loop()
+        assert sa.used_providers == ["p1", "p2"]
+        assert sa.resolved_provider == "p2"
+        assert not str(sa.result or "").startswith("[SUBAGENT ERROR]")
+    finally:
+        PROVIDER_REGISTRY.clear()
+        PROVIDER_REGISTRY.update(snapshot)
+        (Config.PROVIDER, Config.MODEL, Config.API_KEY, Config.API_BASE) = orig
+
+
+def test_subagent_seeds_fallbacks_from_configured_chain(monkeypatch):
+    """Config.SUBAGENT_FALLBACKS (the swarm pool registered by autoscan /
+    the fallback prompt) drives the auto-failover — not just keyed
+    alternates."""
+    snapshot = {k: dict(v) for k, v in PROVIDER_REGISTRY.items()}
+    orig = (Config.PROVIDER, Config.MODEL, Config.API_KEY, Config.API_BASE)
+    fb = list(Config.SUBAGENT_FALLBACKS or [])
+    try:
+        PROVIDER_REGISTRY.clear()
+        PROVIDER_REGISTRY["p1"] = {"api_base": "http://p1.example/v1", "model": "m",
+                                   "default_key": "sk-1", "name": "P1"}
+        PROVIDER_REGISTRY["pool"] = {"api_base": "http://pool.example/v1", "model": "m",
+                                     "name": "POOL"}
+        Config.PROVIDER = "p1"
+        Config.MODEL = "m"
+        Config.API_KEY = "sk-1"
+        Config.API_BASE = "http://p1.example/v1"
+        Config.SUBAGENT_FALLBACKS = ["pool"]
+
+        monkeypatch.setattr(prism32, "ask_ai",
+                            lambda *a, **k: "[HTTP ERROR 429] slow down")
+        monkeypatch.setattr(prism32, "check_endpoint_reachable", lambda *a, **k: (True, ""))
+        monkeypatch.setattr(prism32, "_SA_RETRY_DELAY_BASE", 0)
+
+        sa = SubAgent("doomed", max_steps=6, provider="p1")   # fallbacks auto
+        sa._run_loop()
+        assert sa.used_providers == ["p1", "pool"]
+    finally:
+        Config.SUBAGENT_FALLBACKS = fb
+        PROVIDER_REGISTRY.clear()
+        PROVIDER_REGISTRY.update(snapshot)
+        (Config.PROVIDER, Config.MODEL, Config.API_KEY, Config.API_BASE) = orig

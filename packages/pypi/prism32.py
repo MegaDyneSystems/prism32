@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Prism32 v7.8.0 - MegaDyne Systems Terminal Agent
+Prism32 v7.9.0 - MegaDyne Systems Terminal Agent
 Orange phosphor vibes. Pure terminal energy.
 """
 import urllib.request
@@ -542,6 +542,9 @@ _FOOTER_ANIMATOR = None
 _FOOTER_FRAME = 0
 _FOOTER_HISTORY_REF = None
 _FOOTER_TOOL_NAME = ""
+# Stable ref to the main conversation history for the session panel
+# (Left/Right full-panel switch: the main view redraws this history).
+_MAIN_HISTORY_REF = None
 
 # ── Session cost tracking ────────────────────────────────────
 _SESSION_INPUT_TOKENS = 0
@@ -5907,12 +5910,13 @@ def cmd_provider_autoscan(input_fn=input, scan_fn=None, models_fn=None):
             _switch_main_provider(_main_name)
             print(f"  {t['bright']}+ Main agent: {_main_name} → {_main['api_base']}{RST}")
             # Rest as subagent fallback pool
+            _pool = []
             for r in rows[1:]:
                 _sn = _dedupe_provider_name(r["suggest"])
                 _sm = r["models"][0] if r["models"] else ""
                 Config.set_provider_entry(_sn, api_base=r["api_base"], model=_sm or None)
+                _pool.append(_sn)
                 print(f"  {t['bright']}+ Subagent pool: {_sn} → {_api_base_short(r['api_base'])}{RST}")
-            _pool = [_dedupe_provider_name(r["suggest"]) for r in rows[1:]]
             try:
                 Config.SUBAGENT_FALLBACKS = _pool
                 Config.save_config()
@@ -5981,7 +5985,32 @@ def cmd_provider_autoscan(input_fn=input, scan_fn=None, models_fn=None):
             added.append(name)
             print(f"  {t['bright']}+ Provider added: {name} → {r['api_base']}"
                   f"{('  (model: ' + model + ')') if model else ''}{RST}")
-        print(f"  {t['dim']}Switch to it: {t['bright']}/provider use <name>{RST}"
+        # UX fix: with several endpoints found, configuring ONE wires the
+        # REST as the subagent swarm + fallback chain automatically (the old
+        # flow asked "add other found endpoints as subagent providers?" — the
+        # answer is always yes, so don't ask).
+        _rest = [rows[i] for i in range(len(rows)) if i not in picks]
+        if _rest:
+            _fb = []
+            for r in _rest:
+                name = _dedupe_provider_name(r["suggest"])
+                if name in added:
+                    continue
+                model = r["models"][0] if r["models"] else ""
+                Config.set_provider_entry(name, api_base=r["api_base"], model=model or None)
+                added.append(name)
+                _fb.append(name)
+                print(f"  {t['bright']}+ Subagent swarm: {name} → {_api_base_short(r['api_base'])}"
+                      f"{('  (model: ' + model + ')') if model else ''}{RST}")
+            if _fb:
+                try:
+                    Config.SUBAGENT_FALLBACKS = list(dict.fromkeys(
+                        list(Config.SUBAGENT_FALLBACKS or []) + _fb))
+                    Config.save_config()
+                except Exception:
+                    pass
+                print(f"  {t['dim']}Fallbacks: subagents auto-route to {', '.join(_fb)} on failure{RST}")
+        print(f"  {t['dim']}Make one active: {t['bright']}/provider use <name>{RST}"
               f"{t['dim']}   Keys: /provider key <name> <key>{RST}")
         if len(added) >= len(rows):
             return added
@@ -6337,6 +6366,13 @@ def read_footer_input(status_bar):
                 vis_count += 1
                 i += 1
         status_bar = truncated + "\u2026"
+    # While subagents are running the plain input() prompt swallows both
+    # arrow keys (readline history) and Escape — the session panel switch
+    # is dead exactly when the operator needs it (user report 2026-12).
+    # Take over the keyboard with the interjection line editor instead:
+    # Left/Right flips the full session panel, Escape returns to main.
+    if _can_cancel_foreground_input() and len(viewable_sessions()) > 1:
+        return _read_input_raw_while_swarm()
     if not _footer_reserved:
         return input(rl_prompt(f" {status_bar}{prompt_prefix}")).strip()
     # Refresh terminal size in case of resize
@@ -6368,6 +6404,40 @@ def read_footer_input(status_bar):
             sys.stdout.write(HIDE)
             sys.stdout.flush()
     return line.strip()
+
+def _read_input_raw_while_swarm():
+    """REPL input while subagents are running (raw key takeover).
+
+    The interjection line editor drives the prompt so Left/Right can flip
+    the full session panel and Escape can return to the main view while
+    the swarm works in the background. Enter submits the typed line to
+    the REPL exactly like a normal prompt line; Escape aborts the line
+    (and is never a lingering agent-cancel here — nothing is executing
+    on this thread)."""
+    global _INTERJECTION_BUF, _INTERJECTION_CURSOR, _INTERJECTION_HAS_TYPED
+    _interjection_start()
+    try:
+        with stdout_lock:
+            try:
+                _render_footer(history=_MAIN_HISTORY_REF or _FOOTER_HISTORY_REF)
+            except Exception:
+                pass
+        if viewed_session() != "main":
+            draw_session_panel()
+        while True:
+            inj = _interjection_poll()
+            if isinstance(inj, str):
+                return inj
+            if inj is _INTERJECTION_CANCEL:
+                clear_agent_cancel()
+                _INTERJECTION_BUF = ""
+                _INTERJECTION_CURSOR = 0
+                _INTERJECTION_HAS_TYPED = False
+                _draw_interjection_footer()
+                return ""
+            time.sleep(0.03)
+    finally:
+        _interjection_stop()
 
 # ── Interjection (type while AI streams) ─────────────────────
 
@@ -6458,6 +6528,30 @@ def _pause_gate(is_main=False):
     while agent_pause_requested() and not agent_cancel_requested():
         time.sleep(0.25)
 
+def _interruptible_sleep(seconds):
+    """Sleep through an agent-execution wait (auto-retry backoff, provider
+    park) with the key reader live. The old bare time.sleep loops
+    advertised 'Escape to stop' while nothing was reading the keyboard —
+    Left/Right (session panels) and Escape were dead for the whole wait
+    (user report 2026-12)."""
+    end = time.time() + max(0.0, float(seconds or 0))
+    owned = False
+    if _can_cancel_foreground_input() and not _INTERJECTION_ACTIVE:
+        _interjection_start()
+        owned = True
+    try:
+        while time.time() < end:
+            if agent_cancel_requested():
+                return
+            if _INTERJECTION_ACTIVE:
+                inj = _interjection_poll()
+                if inj is _INTERJECTION_CANCEL:
+                    return
+            time.sleep(0.1)
+    finally:
+        if owned:
+            _interjection_stop()
+
 def agent_cancel_message():
     return _AGENT_CANCEL_REASON or "Agent stopped by Escape"
 
@@ -6465,6 +6559,24 @@ _AI_AUTO_RETRIES = 6  # transient-failure resends before giving the turn back
 # Base for the subagent retry-backoff ladder (5s, 10s, ... capped at 60s).
 # Tests drop it to 0 to run the failover ladder instantly.
 _SA_RETRY_DELAY_BASE = 5
+# Per-provider failover budget (seconds). When fallback providers are
+# configured, a dead/rate-limited endpoint gets at most this much retry
+# time before the run rotates to the next provider (UX fix: the main loop
+# used to park up to 30 minutes on a dead endpoint while configured
+# fallbacks sat idle).
+_FAILOVER_PROVIDER_BUDGET = 30
+
+
+def _fallback_chain(primary):
+    """Configured fallback providers (Config.SUBAGENT_FALLBACKS — the shared
+    main+subagent failover chain) minus the primary and unknown names.
+    Returns [] when nothing is configured: callers then keep their old
+    retry/park behavior instead of rotating."""
+    out = []
+    for name in (Config.SUBAGENT_FALLBACKS or []):
+        if name and name != primary and name in PROVIDER_REGISTRY and name not in out:
+            out.append(name)
+    return out
 
 
 def _resp_rate_limited(resp):
@@ -6488,6 +6600,13 @@ def _default_subagent_fallbacks(primary):
         if _row_key_list(row) and (row.get("api_base") or "").strip():
             out.append(name)
     return out
+
+
+def _seed_subagent_fallbacks(primary):
+    """Fallback pool for a subagent run: the configured chain
+    (Config.SUBAGENT_FALLBACKS — swarm pools register here) first, else the
+    auto-derived keyed alternates."""
+    return _fallback_chain(primary) or _default_subagent_fallbacks(primary)
 
 def _ai_failure_kind(resp):
     """Classify an ask_ai result for the agent loops.
@@ -6601,6 +6720,20 @@ def _interjection_stop():
             move_to_scroll_bottom()
             sys.stdout.flush()
 
+def _escape_key_action():
+    """Bare Escape handler for the raw key reader.
+
+    Session-browsing contract (user report 2026-12): while the operator is
+    watching a subagent panel, Escape returns to the MAIN view — it must
+    not kill the swarm just because someone was flipping panels. From the
+    main view Escape keeps its classic meaning: cancel the running agent."""
+    global _VIEWED_SESSION
+    if viewed_session() != "main":
+        _VIEWED_SESSION = "main"
+        draw_session_panel("main")
+        return None
+    return request_agent_cancel()
+
 def _interjection_poll():
     global _INTERJECTION_ACTIVE, _INTERJECTION_BUF, _INTERJECTION_CURSOR, _INTERJECTION_RESULT, _INTERJECTION_HAS_TYPED, _INTERJECTION_ESCAPE, _INTERJECTION_ESCAPE_BUF, _INTERJECTION_HISTORY, _INTERJECTION_HISTORY_IDX, _INTERJECTION_SAVED_BUF
     if not _INTERJECTION_ACTIVE:
@@ -6621,7 +6754,7 @@ def _interjection_poll():
                 if r:
                     data = data + os.read(fd, 4096)
                 else:
-                    return request_agent_cancel()
+                    return _escape_key_action()
             text = data.decode('utf-8', errors='replace')
             for ch in text:
                 if _INTERJECTION_ESCAPE:
@@ -6633,11 +6766,12 @@ def _interjection_poll():
                         _INTERJECTION_ESCAPE = False
                         _INTERJECTION_ESCAPE_BUF = ""
                         # Re-process this char through the main chain below
-                    # Second Escape = cancel (double-Esc)
+                    # Second Escape = back to main view from a subagent
+                    # panel, or cancel (double-Esc) from the main view.
                     elif b == 0x1b:
                         _INTERJECTION_ESCAPE = False
                         _INTERJECTION_ESCAPE_BUF = ""
-                        return request_agent_cancel()
+                        return _escape_key_action()
                     elif seq in ('[', 'O'):
                         continue
                     elif len(_INTERJECTION_ESCAPE_BUF) > 8:
@@ -6677,14 +6811,17 @@ def _interjection_poll():
                             # prompt just because an arrow was pressed.
                             if not _INTERJECTION_BUF:
                                 if cycle_viewed_session(1):
-                                    _draw_interjection_footer()
+                                    # Full-panel switch (tmux-style): the
+                                    # whole terminal redraws as the viewed
+                                    # session's context in its own color.
+                                    draw_session_panel()
                             else:
                                 _INTERJECTION_CURSOR = min(len(_INTERJECTION_BUF), _INTERJECTION_CURSOR + 1)
                                 _INTERJECTION_HAS_TYPED = True
                         elif seq in ('[D', 'OD'):  # Left
                             if not _INTERJECTION_BUF:
                                 if cycle_viewed_session(-1):
-                                    _draw_interjection_footer()
+                                    draw_session_panel()
                             else:
                                 _INTERJECTION_CURSOR = max(0, _INTERJECTION_CURSOR - 1)
                                 _INTERJECTION_HAS_TYPED = True
@@ -6792,7 +6929,7 @@ def _interjection_poll():
                 r, _, _ = select.select([fd], [], [], 0.05)
                 if r:
                     return _interjection_poll()
-                return request_agent_cancel()
+                return _escape_key_action()
         if _INTERJECTION_HAS_TYPED:
             _draw_interjection_footer()
     except Exception:
@@ -6836,6 +6973,13 @@ _SUBAGENT_COLOR_PALETTE = [
     "\x1b[38;5;216m",  # peach
     "\x1b[38;5;117m",  # sky blue
 ]
+# Human-readable names, index-paired with the palette — shown in the
+# panel header ("═══ SUBAGENT sa_3 (cyan) ═══") so the color is also
+# readable in logs/scrollback where the ANSI code itself is invisible.
+_SUBAGENT_COLOR_NAMES = [
+    "cyan", "pink", "green", "yellow", "purple", "teal",
+    "salmon", "olive", "violet", "sea green", "peach", "sky blue",
+]
 
 def subagent_color(sid):
     """Return a distinct ANSI color for a subagent id. Colors are assigned
@@ -6851,6 +6995,19 @@ def subagent_color(sid):
     except Exception:
         pass
     return T().get("accent", "")
+
+def subagent_color_name(sid):
+    """Name of the color subagent_color() assigns to `sid` ("" for main)."""
+    if sid == "main":
+        return ""
+    try:
+        sessions = viewable_sessions()
+        idx = sessions.index(sid) - 1
+        if idx >= 0:
+            return _SUBAGENT_COLOR_NAMES[idx % len(_SUBAGENT_COLOR_NAMES)]
+    except Exception:
+        pass
+    return ""
 
 def viewable_sessions():
     """The browsable sessions: main agent first, then all ACTIVE subagents."""
@@ -6929,6 +7086,133 @@ def viewed_session_snippet(max_len=60):
     if last:
         bits.append(last[:max_len])
     return " · ".join(bits)
+
+# ── Full-panel session switch (tmux-style) ───────────────────
+# Left/Right does not just tag the status bar: the whole terminal is
+# cleared and redrawn as the viewed session's context, colored with that
+# session's subagent_color (header, output text and prompt line all share
+# it). Escape returns from any subagent panel to the main view.
+
+def _session_panel_lines(sid, rows, cols):
+    """Build the viewport lines for the full session panel of `sid`."""
+    t = T()
+    color = subagent_color(sid)
+    try:
+        rows = max(6, int(rows))
+        cols = max(20, int(cols))
+    except Exception:
+        rows, cols = 24, 80
+    width = min(cols, 78)
+    bar = "═" * width
+    if sid == "main":
+        head = "═══ MAIN AGENT ═══"
+    else:
+        _cname = subagent_color_name(sid)
+        head = f"═══ SUBAGENT {sid}" + (f" ({_cname})" if _cname else "") + " ═══"
+    body = []
+    if sid == "main":
+        # Main view: the normal conversation history.
+        hist = _MAIN_HISTORY_REF if _MAIN_HISTORY_REF is not None else _FOOTER_HISTORY_REF
+        msgs = [m for m in (hist or [])
+                if isinstance(m, dict) and m.get("role") in ("user", "assistant")]
+        for m in msgs[-8:]:
+            tag = "You:" if m.get("role") == "user" else f"{Config.AGENT_NAME}:"
+            text = " ".join(str(m.get("content") or "").split())
+            if not text:
+                continue
+            body.append(f"{tag} {_vis_cap(text, max(10, cols - 6))}")
+        if not body:
+            body.append("(no conversation yet)")
+    else:
+        try:
+            with _subagent_lock:
+                sa = _SUBAGENTS.get(sid)
+        except Exception:
+            sa = None
+        if sa is None:
+            body.append(f"Session {sid} has ended.")
+        else:
+            task = str(getattr(sa, "task", "") or "")
+            body.append(f"Task: {_vis_cap(task, max(10, cols - 6))}")
+            step = getattr(sa, "_step", 0)
+            max_steps = getattr(sa, "max_steps", "?")
+            if getattr(sa, "done", False):
+                state = "ERROR" if getattr(sa, "error", None) else "DONE"
+            else:
+                state = "RUNNING"
+            body.append(f"Step: {step}/{max_steps} · {state}")
+            last_cmd = str(getattr(sa, "_last_cmd_snippet", "") or "")
+            if last_cmd:
+                body.append(f"Last command: {_vis_cap(last_cmd, max(10, cols - 15))}")
+            hist = list(getattr(sa, "_history", None) or [])
+            last_asst = ""
+            outputs = []
+            for m in reversed(hist):
+                if not isinstance(m, dict):
+                    continue
+                if not last_asst and m.get("role") == "assistant" and m.get("content"):
+                    last_asst = " ".join(str(m["content"]).split())
+                elif m.get("role") == "user" and m.get("content"):
+                    txt = " ".join(str(m["content"]).split())
+                    if txt.startswith(("[STEER", "[RESUME]", "[QUANTUM")):
+                        continue
+                    outputs.append(txt)
+                if last_asst and len(outputs) >= 3:
+                    break
+            outputs.reverse()
+            if outputs:
+                body.append("── recent commands & output ──")
+                for o in outputs:
+                    body.extend(_wrap_line(f"» {o}", max(10, cols - 2))[:2])
+            if last_asst:
+                body.append("── last assistant message ──")
+                body.extend(_wrap_line(last_asst, max(10, cols - 2))[:4])
+            if getattr(sa, "done", False):
+                fin = str(getattr(sa, "result", None) or getattr(sa, "error", None) or "done")
+                body.append(f"Result: {_vis_cap(' '.join(fin.split()), max(10, cols - 8))}")
+    # Budget: total printed lines must stay inside the scroll region so a
+    # live stream can append below the panel without overwriting it.
+    budget = max(1, rows - 9)
+    lines = [f"{color}{bar}{RST}",
+             f"{color}{head}{RST}",
+             f"{color}{bar}{RST}"]
+    for ln in body[:budget]:
+        lines.append(f"{color}{ln}{RST}")
+    lines.append("")
+    lines.append(f"{t['dim']}←/→ switch session · Esc: main view{RST}")
+    if sid == "main":
+        lines.append(f"{color}▶{RST}")
+    else:
+        lines.append(f"{color}{sid} ▶{RST}")
+    return lines
+
+def draw_session_panel(sid=None):
+    """Full-panel session switch (tmux-style window flip).
+
+    Clears the whole terminal and redraws the viewport with the viewed
+    session's output/context, in that session's assigned color. Called
+    from the Left/Right handlers; Escape calls it with "main" to come
+    back. Degrades to plain stacked output when ANSI is unavailable."""
+    global _LAST_RENDERED_FOOTER
+    try:
+        sid = sid or viewed_session()
+        lines = _session_panel_lines(sid, _terminal_height(), _terminal_width())
+        with stdout_lock:
+            if ansi_enabled():
+                sys.stdout.write("\x1b[2J\x1b[H")   # clear screen + home
+            for ln in lines:
+                sys.stdout.write(ln + "\n")
+            sys.stdout.flush()
+        # The clear wiped the footer line — force the next footer render.
+        _LAST_RENDERED_FOOTER = None
+        if _footer_reserved and ansi_enabled():
+            with stdout_lock:
+                try:
+                    _render_footer(history=_MAIN_HISTORY_REF or _FOOTER_HISTORY_REF)
+                except Exception:
+                    pass
+    except Exception:
+        pass
 
 def build_status_bar(spin_char=None, history=None, include_indicator=False):
     """Build the bottom status bar: Prism32 ◈ Ctx 42% ◈ $0.0042 ◈ SA:2 ◈ Q ◈ ▶"""
@@ -7879,7 +8163,7 @@ def banner():
     c = t['bright']
     d = t['dim']
     if _LOW_RAM:
-        print(f"\n{c}Prism32 v7.8.0 — MegaDyne Systems{RST}")
+        print(f"\n{c}Prism32 v7.9.0 — MegaDyne Systems{RST}")
         return
     art = [
         " ____  ____  ___ ____  __  __ _________  ",
@@ -7890,12 +8174,12 @@ def banner():
         "                                         ",
     ]
     print(c + "\n".join(f"  {line}" for line in art) + RST)
-    print(f"{d}  v7.8.0 - MegaDyne Systems MDS{RST}")
+    print(f"{d}  v7.9.0 - MegaDyne Systems MDS{RST}")
     print(f"{d}  {'='*80}{RST}")
 def boot_sequence():
     t = T()
     if _LOW_RAM:
-        print(f"\n {t['dim']}Prism32 v7.8.0 — MegaDyne Systems (low-RAM mode){RST}")
+        print(f"\n {t['dim']}Prism32 v7.9.0 — MegaDyne Systems (low-RAM mode){RST}")
         return
     model_str = str(Config.MODEL or "")
     subagent_str = str(Config.SUBAGENT_MODEL or "")
@@ -9663,6 +9947,29 @@ class SubAgent:
             # used to surface as a cryptic '<Errno 111> Connection refused'
             # after burning every retry. Fail fast with an actionable message.
             _ok, _why = check_endpoint_reachable(_api_base)
+            # Issue 5: a dead primary must FAIL OVER to the fallback pool,
+            # not kill the run at the pre-flight (a disappeared local
+            # endpoint with fallbacks set routes around immediately).
+            if not _ok:
+                if self._fallback_auto and not self.fallback_providers:
+                    self.fallback_providers = _seed_subagent_fallbacks(_prov)
+                while not _ok and self.fallback_providers:
+                    cand = self.fallback_providers.pop(0)
+                    if (cand and cand != _prov
+                            and cand not in self.used_providers
+                            and cand in PROVIDER_REGISTRY):
+                        _b2, _k2, _m2 = resolve_runtime(cand, self.model)
+                        _ok2, _why2 = check_endpoint_reachable(_b2)
+                        if _ok2:
+                            viz.status(f"[{self.id}] provider {_prov} unreachable ({_why}) — "
+                                       f"routing to fallback provider {cand}", "warning")
+                            _prov = cand
+                            self.resolved_provider = _prov
+                            self.used_providers.append(_prov)
+                            _api_base, _api_key, _model = _b2, _k2, _m2
+                            _ok = True
+                        else:
+                            _why = _why2
             if not _ok:
                 # Bugsweep F2: the early return used to skip the finally
                 # bookkeeping — no [SUBAGENT FAILED] event, no quantum
@@ -9675,6 +9982,7 @@ class SubAgent:
                 return
             nudges = 0
             ai_retries = 0
+            _sa_fail_t0 = None  # first-failure time on the current provider (Issue 5)
             nudge_marks = []  # marked announce/nudge exchanges in self._history
             for iteration in range(self.max_steps):
                 self._step = iteration + 1
@@ -9735,14 +10043,24 @@ class SubAgent:
                     if _fail in ('retry', 'empty'):
                         ai_retries += 1
                         _max_r = 3 if _fail == 'empty' else _AI_AUTO_RETRIES
+                        if _sa_fail_t0 is None:
+                            _sa_fail_t0 = time.time()
                         # Multi-provider routing (Feature 3): a primary stuck
                         # on 429/timeout AFTER 2 retries hands the remaining
                         # work to the next fallback provider instead of burning
                         # the whole retry ladder on a rate-limited endpoint.
-                        if (_fail == 'retry' and ai_retries > 2
-                                and _resp_rate_limited(resp)):
+                        # Issue 5: also rotate once one provider has burned
+                        # ~_FAILOVER_PROVIDER_BUDGET seconds of retries — a
+                        # dead endpoint must not hold the run for the whole
+                        # ladder while fallbacks sit idle.
+                        _fb_avail = bool(self.fallback_providers or self._fallback_auto)
+                        if ((_fail == 'retry' and ai_retries > 2
+                                and _resp_rate_limited(resp))
+                            or (_fb_avail
+                                and time.time() - _sa_fail_t0
+                                    > _FAILOVER_PROVIDER_BUDGET)):
                             if self._fallback_auto and not self.fallback_providers:
-                                self.fallback_providers = _default_subagent_fallbacks(_prov)
+                                self.fallback_providers = _seed_subagent_fallbacks(_prov)
                             _nxt = None
                             while self.fallback_providers:
                                 cand = self.fallback_providers.pop(0)
@@ -9759,6 +10077,7 @@ class SubAgent:
                                 self.used_providers.append(_prov)
                                 _api_base, _api_key, _model = resolve_runtime(_prov, self.model)
                                 ai_retries = 0
+                                _sa_fail_t0 = None
                                 continue
                         if ai_retries <= _max_r:
                             _delay = 2 if _fail == 'empty' else min(60, _SA_RETRY_DELAY_BASE * (2 ** (ai_retries - 1)))
@@ -9783,6 +10102,7 @@ class SubAgent:
                     # used to accumulate over the whole run, so four
                     # lifetime gateway hiccups killed a healthy subagent.
                     ai_retries = 0
+                    _sa_fail_t0 = None
                 resp, _asked = handle_ask_blocks(resp, self._history, allow_input=False, return_asked=True)
                 commands = extract_blocks(resp, 'execute')
                 was_healed = False
@@ -12630,7 +12950,7 @@ def cmd_extend(args_str, history, cmd_log):
 # ── Main Loop ────────────────────────────────────────────────
 
 def main():
-    global _shutdown_flag, _LAST_INTERJECT, _INTERJECTION_RESULT, _CURRENT_SESSION_ID, _MAIN_REPEAT_GUARD
+    global _shutdown_flag, _LAST_INTERJECT, _INTERJECTION_RESULT, _CURRENT_SESSION_ID, _MAIN_REPEAT_GUARD, _MAIN_HISTORY_REF
     # Mission workspaces (board.md/goals.md) expire with their mission;
     # orphaned dirs from crashed runs are gone by definition — missions
     # do not survive process death. Clean slate every start.
@@ -12688,7 +13008,7 @@ def main():
     _check_stale_pyc()
 
     if args.version:
-        print("Prism32 v7.8.0 — MegaDyne Systems")
+        print("Prism32 v7.9.0 — MegaDyne Systems")
         sys.exit(0)
 
     # Auto-load saved config, then CLI args override
@@ -12819,19 +13139,48 @@ def main():
             except Exception:
                 _pick = ""
             if _pick == "a":
+                _all_names = []
                 for _fd in _found:
                     _fn = _dedupe_provider_name(_fd.get("suggest") or "server")
                     Config.set_provider_entry(_fn, api_base=_fd["api_base"])
+                    _all_names.append(_fn)
                     print(f"   + {_fn} → {_fd['api_base']}")
                 # Switch to first
-                _first = _dedupe_provider_name(_found[0].get("suggest") or "server")
+                _first = _all_names[0]
                 _switch_main_provider(_first)
+                _rest = _all_names[1:]
+                if _rest:
+                    try:
+                        Config.SUBAGENT_FALLBACKS = list(dict.fromkeys(
+                            list(Config.SUBAGENT_FALLBACKS or []) + _rest))
+                        Config.save_config()
+                    except Exception:
+                        pass
+                    print(f"   {t['dim']}Subagent swarm: {', '.join(_rest)} (auto-routed on failure){RST}")
             elif _pick.isdigit() and 1 <= int(_pick) <= min(6, len(_found)):
                 _fd = _found[int(_pick) - 1]
                 _fn = _dedupe_provider_name(_fd.get("suggest") or "server")
                 Config.set_provider_entry(_fn, api_base=_fd["api_base"])
                 _switch_main_provider(_fn)
                 print(f"   + {_fn} → {_fd['api_base']} — now pick a model with /model")
+                # UX fix: the OTHER found endpoints become the subagent
+                # swarm + fallback chain automatically (no extra prompt).
+                _rest_fds = [_x for _i, _x in enumerate(_found, 1)
+                             if _i != int(_pick)]
+                _rest = []
+                for _x in _rest_fds:
+                    _xn = _dedupe_provider_name(_x.get("suggest") or "server")
+                    Config.set_provider_entry(_xn, api_base=_x["api_base"])
+                    _rest.append(_xn)
+                    print(f"   + {_xn} → {_x['api_base']} {t['dim']}(subagent swarm){RST}")
+                if _rest:
+                    try:
+                        Config.SUBAGENT_FALLBACKS = list(dict.fromkeys(
+                            list(Config.SUBAGENT_FALLBACKS or []) + _rest))
+                        Config.save_config()
+                    except Exception:
+                        pass
+                    print(f"   {t['dim']}Fallbacks: subagents auto-route to {', '.join(_rest)} on failure{RST}")
             else:
                 print(f" {t['dim']}Skipped — run /provider to set up manually.{RST}")
         else:
@@ -12886,6 +13235,10 @@ def main():
 
     print(f"  {t['dim']}Prism32 MDS terminal ready. Type /help for commands. Talk to the AI naturally.{RST}")
     print(f"  {t['dim']}Prism32 by MegaDyne Systems. Use /mission <goal> for orchestrated autonomous work.{RST}\n")
+
+    # Session panel (Left/Right full-panel switch): the main view redraws
+    # the conversation history — keep a stable ref for the panel builder.
+    _MAIN_HISTORY_REF = history
 
     # Set up persistent footer using terminal scroll regions
     update_terminal_size()
@@ -12966,7 +13319,7 @@ def main():
 
         if cmd == 'version':
             box("VERSION", "\n".join([
-                f"{t['bright']}Prism32 v7.8.0 — MegaDyne Systems{RST}",
+                f"{t['bright']}Prism32 v7.9.0 — MegaDyne Systems{RST}",
                 f"Python {sys.version.split()[0]} on {platform.system()} {platform.release()} ({platform.machine()})",
                 f"{t['dim']}Runtime dir: {_PRISM32_HOME}{RST}",
                 f"{t['dim']}Config: {os.path.join(_PRISM32_HOME, 'config.json')}{RST}",
@@ -14562,32 +14915,40 @@ def main():
             if not args_str:
                 current = Config.SUBAGENT_MODEL or f"{t['dim']}(same as main: {Config.MODEL}){RST}"
                 print(f"  Current subagent model: {current}\n")
+                # Pool UX: the picker lists models from ALL providers in one
+                # combined list (provider-tagged) — subagent and main models
+                # can mix across providers freely.
                 try:
-                    models = fetch_models()
+                    entries, _fails = _fetch_catalog_entries()
                 except Exception as e:
                     print(f"  {t['err']}Could not fetch models: {e}{RST}")
                     print()
                     continue
-                if not models:
-                    print(f"  {t['warn']}No models available from {Config.PROVIDER}.{RST}")
+                if not entries:
+                    print(f"  {t['warn']}No models available across providers.{RST}")
                     print(f"  {t['dim']}Check your API key with /provider key, or the provider may not expose /v1/models.{RST}")
                     print()
                     continue
-                models.sort(key=lambda m: m["id"].lower())
                 page_size = 30
                 page = 0
                 search_term = ""
                 while True:
-                    filtered = [m for m in models if search_term.lower() in m["id"].lower()] if search_term else models
+                    if search_term:
+                        filtered = [m for m in entries if search_term.lower() in m["id"].lower()
+                                    or search_term.lower() in m["provider"].lower()]
+                    else:
+                        filtered = entries
                     tpages = max(1, (len(filtered) + page_size - 1) // page_size)
                     start, end = page * page_size, min(page * page_size + page_size, len(filtered))
                     page_models = filtered[start:end]
-                    print(f" {t['bright']}SELECT SUBAGENT MODEL{RST}  {t['dim']}(page {page+1}/{tpages} | {len(filtered)} total){RST}")
+                    print(f" {t['bright']}SELECT SUBAGENT MODEL{RST}  {t['dim']}(page {page+1}/{tpages} | {len(filtered)} total | all providers){RST}")
                     print(f" {t['dim']}{'─' * 72}{RST}")
                     for i, m in enumerate(page_models, 1):
-                        marker = " ←" if m["id"] == Config.SUBAGENT_MODEL else ""
+                        is_sub = " ←sub" if (m["id"] == Config.SUBAGENT_MODEL and
+                                             m["provider"] == (Config.SUBAGENT_PROVIDER or Config.PROVIDER)) else ""
                         pricing = _pricing_str(m.get("pricing"))
-                        print(f"  {t['primary']}{start + i:>3}.{RST} {m['id'][:50]}{pricing}{t['bright']}{marker}{RST}")
+                        print(f"  {t['primary']}{start + i:>3}.{RST} {m['id'][:44]}"
+                              f" {t['accent']}[{m['provider']}]{RST}{pricing}{t['bright']}{is_sub}{RST}")
                     print(f" {t['dim']}{'─' * 72}{RST}")
                     print(f"  {t['dim']}n next  p prev  /text{RST}{t['bright']} search  q{RST}{t['dim']}uit{RST}{t['bright']}  <number>{RST}{t['dim']} select  clear{RST}{t['dim']} (use main){RST}")
                     try:
@@ -14614,9 +14975,11 @@ def main():
                     try:
                         num = int(sel) - 1
                         if 0 <= num < len(filtered):
-                            Config.SUBAGENT_MODEL = filtered[num]["id"]
-                            Config.save_config()
-                            print(f"  Subagent model set to: {filtered[num]['id']}")
+                            _e = filtered[num]
+                            # Sets SUBAGENT_PROVIDER + SUBAGENT_MODEL (the
+                            # pool routing keeps each slot's own provider).
+                            _apply_model_selection(_e["provider"], _e["id"], "subagent")
+                            _offer_main_fallback(_e["provider"])
                             break
                     except ValueError:
                         pass
@@ -14712,6 +15075,14 @@ def main():
             print()
             continue
         # ── Default AI interaction ──
+        # UX fix: a message typed after an Escape-stop RESUMES the stopped
+        # subagents (same as Ctrl+R) — the text rides along as the steering
+        # note — instead of only queueing the message while the swarm stays
+        # dead. Returns [] when nothing was Escape-stopped (no-op).
+        _resumed = resume_stopped_subagents(user_input)
+        if _resumed:
+            viz.status("SWARM RESUMED — stopped subagent(s) "
+                       + ", ".join(_resumed) + " continue where they left off", "success")
         if not _appended_this_turn:
             # (Turn-scoped: /image already appended its multimodal message.
             # The old isinstance(history[-1], list) check also fired on the
@@ -14722,6 +15093,8 @@ def main():
         nudges = 0
         asks = 0
         ai_retries = 0
+        _prov_fail_t0 = None   # first-failure time on the current provider (Issue 5)
+        _failover_tried = []   # providers already burned this turn (Issue 5)
         pending_notice_given = False  # one bg-work hold-open nudge per turn
         nudge_marks = []  # marked announce/nudge exchanges added this turn
 
@@ -14818,28 +15191,59 @@ def main():
             if _fail is not None:
                 if _fail in ('retry', 'empty'):
                     ai_retries += 1
+                    if _prov_fail_t0 is None:
+                        _prov_fail_t0 = time.time()
+                    # Issue 5: with fallback providers configured, cap the
+                    # retry time on ONE dead endpoint (~_FAILOVER_PROVIDER_BUDGET)
+                    # and rotate to the next fallback — never retry/park for
+                    # 30 minutes on a corpse while alternates sit idle.
+                    _fb = _fallback_chain(Config.PROVIDER)
+                    _next_delay = (min(60, 5 * (2 ** (ai_retries - 1)))
+                                   if ai_retries <= _AI_AUTO_RETRIES else 60)
+                    if _fb and (ai_retries > _AI_AUTO_RETRIES
+                                or (time.time() - _prov_fail_t0 + _next_delay
+                                    > _FAILOVER_PROVIDER_BUDGET)):
+                        _dead = Config.PROVIDER
+                        _nxt = _fb[0]
+                        _failover_tried.append(_dead)
+                        viz.status(f"{_dead} still failing after "
+                                   f"{int(time.time() - _prov_fail_t0)}s — failing over "
+                                   f"to fallback {_nxt}", "warning")
+                        _switch_main_provider(_nxt)
+                        ai_retries = 0
+                        _prov_fail_t0 = None
+                        continue
                     if ai_retries <= _AI_AUTO_RETRIES:
-                        _delay = min(60, 5 * (2 ** (ai_retries - 1)))
+                        _delay = _next_delay
                         _summary = ("No response from AI" if _fail == 'empty'
                                     else (resp or '').splitlines()[0][:90])
                         viz.status(f"{_summary} — resending in {_delay}s "
                                    f"(auto-retry {ai_retries}/{_AI_AUTO_RETRIES})", "warning")
-                        _end_t = time.time() + _delay
-                        _cancelled_during_wait = False
-                        while time.time() < _end_t:
-                            if agent_cancel_requested():
-                                _cancelled_during_wait = True
-                                break
-                            time.sleep(0.5)
-                        if not _cancelled_during_wait:
+                        # Key reader stays live through the backoff
+                        # (Left/Right flips session panels, Escape cancels).
+                        _interruptible_sleep(_delay)
+                        if not agent_cancel_requested():
                             continue  # resend — history/session intact
+                        # Cancelled during the backoff: end the turn cleanly.
+                        clear_agent_cancel()
+                        box("STOPPED", "Agent stopped by Escape (during retry backoff)", "warn")
+                        break
                     if _fail == 'retry':
+                        if _failover_tried:
+                            # Every configured fallback is burned too — end the
+                            # turn now (no 30-minute park when fallbacks exist).
+                            box("AI ERROR", (resp or "No response from AI") +
+                                "\nAll fallback providers failed — turn ended. "
+                                "Your session is intact; send any message to resume.", "err")
+                            break
                         # Transient provider failure (5xx/429/network) that
                         # outlasted the ~4-minute ladder: ENDING THE TURN here
                         # abandoned real work mid-task (timers audit 2026-11).
                         # Extended park: keep retrying every 60s for up to 30
                         # minutes, cancel-aware, visible — work continues when
-                        # the provider recovers.
+                        # the provider recovers. ONLY when no fallbacks are
+                        # configured (with fallbacks set the rotation above
+                        # fails over instead of parking).
                         _park_end = time.time() + 1800
                         _park_n = 0
                         _recovered = False
@@ -14850,14 +15254,14 @@ def main():
                             viz.status(f"Provider still failing — extended retry every 60s "
                                        f"({_park_n}, ~{int((_park_end - time.time())/60)}min left; "
                                        "Escape to stop)", "warning")
-                            _w_end = time.time() + 60
-                            while time.time() < _w_end:
-                                if agent_cancel_requested():
-                                    break
-                                time.sleep(0.5)
+                            # Key reader live through the park wait too —
+                            # the status line promises 'Escape to stop'.
+                            _interruptible_sleep(60)
                             if agent_cancel_requested():
                                 break
-                            resp = ask_ai(history)
+                            resp = ask_ai_cancelable(history, history=history)
+                            if resp == AGENT_CANCELLED_RESPONSE or agent_cancel_requested():
+                                break
                             _fail2 = _ai_failure_kind(resp)
                             if _fail2 is None:
                                 _recovered = True
@@ -14869,6 +15273,10 @@ def main():
                             _fail = None
                             ai_retries = 0
                         else:
+                            if resp == AGENT_CANCELLED_RESPONSE or agent_cancel_requested():
+                                clear_agent_cancel()
+                                box("STOPPED", "Agent stopped by Escape (during provider retry)", "warn")
+                                break
                             box("AI ERROR", (resp or "No response from AI") +
                                 "\nProvider failed for 30+ minutes — turn ended. "
                                 "Your session is intact; send any message to resume.", "err")
@@ -14880,6 +15288,12 @@ def main():
                     elif _fail == 'empty':
                         print(f"\n  {T()['warn']}No response from AI — press Enter to retry or type /quit to exit{RST}\n")
                     break
+
+            # Success ends the per-provider failure episode (Issue 5): the
+            # next failure gets a fresh retry budget instead of inheriting
+            # the counter (and failing over instantly) from earlier hiccups.
+            ai_retries = 0
+            _prov_fail_t0 = None
 
             resp, asked = handle_ask_blocks(resp, history, return_asked=True)
             commands = extract_blocks(resp, 'execute')
@@ -15029,6 +15443,15 @@ def main():
                             inj = _INTERJECTION_RESULT
                             _INTERJECTION_RESULT = None
                             clear_agent_cancel()
+                            # Issue 2: the typed message RESUMES the
+                            # Escape-stopped subagents (riding along as the
+                            # steering note) instead of only queueing into
+                            # history while the swarm stays dead.
+                            _resumed = resume_stopped_subagents(inj)
+                            if _resumed:
+                                viz.status("SWARM RESUMED — stopped subagent(s) "
+                                           + ", ".join(_resumed)
+                                           + " continue where they left off", "success")
                             history.append({"role": "user", "content": inj})
                             move_to_scroll_bottom()
                             print(f" {T()['primary']}You:{RST} {inj}")
@@ -15171,7 +15594,7 @@ def main():
 
 # ── HTTP Helpers ────────────────────────────────────────────
 
-PRISM32_USER_AGENT = "Prism32/7.8"
+PRISM32_USER_AGENT = "Prism32/7.9"
 PRISM32_DEFAULT_HEADERS = {
     "User-Agent": PRISM32_USER_AGENT,
     "Accept": "application/json, text/plain, text/html, */*",
@@ -15309,7 +15732,7 @@ def fetch_models_from(api_base, api_key=None, timeout=15):
     """Fetch model list from one OpenAI-compatible endpoint.
     Returns a list of {"id", "pricing"} dicts; raises on HTTP/network error."""
     _base = normalize_api_base(api_base)
-    h = {"Content-Type": "application/json", "User-Agent": "Prism32/7.8"}
+    h = {"Content-Type": "application/json", "User-Agent": "Prism32/7.9"}
     _key = api_key if api_key is not None else Config.API_KEY
     if isinstance(_key, str):
         _key = _key.strip()
@@ -15337,7 +15760,7 @@ def fetch_models_from(api_base, api_key=None, timeout=15):
 
 
 def build_headers(extra=None, api_key=None, api_base=None):
-    h = {"Content-Type": "application/json", "User-Agent": "Prism32/7.8"}
+    h = {"Content-Type": "application/json", "User-Agent": "Prism32/7.9"}
     _key = api_key if api_key is not None else Config.API_KEY
     if isinstance(_key, str):
         _key = _key.strip()
@@ -15518,8 +15941,32 @@ def _apply_model_selection(provider, model_id, role):
     return True
 
 
+def _offer_main_fallback(provider_name, input_fn=input):
+    """Mirror of the main→sub prompt: when a model is picked FOR SUBAGENTS,
+    ask "Also add as fallback for main model?" — yes adds the provider to
+    Config.SUBAGENT_FALLBACKS (the shared failover chain), so the main agent
+    auto-fails over there when its endpoint dies."""
+    t = T()
+    try:
+        ans = input_fn(rl_prompt(
+            "  Also add as fallback for main model? [y/N]: ")).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    if ans not in ("y", "yes"):
+        return False
+    pn = provider_name or Config.PROVIDER
+    if pn and pn not in (Config.SUBAGENT_FALLBACKS or []):
+        Config.SUBAGENT_FALLBACKS = list(Config.SUBAGENT_FALLBACKS or []) + [pn]
+        Config.save_config()
+        print(f"  {t['bright']}+ {pn} added as fallback for the main model "
+              f"(auto-failover on failure){RST}")
+        return True
+    print(f"  {t['dim']}{pn} already in the fallback chain{RST}")
+    return False
+
+
 def cmd_model_list(history=None, cmd_log=None, provider=None, search=None,
-                   also_sub=False):
+                   also_sub=False, input_fn=input):
     """Unified model browser across ALL providers.
 
     Lists every reachable provider's models with their provider tags, lets
@@ -15581,7 +16028,7 @@ def cmd_model_list(history=None, cmd_log=None, provider=None, search=None,
         print(f"  {t['dim']}n next  p prev  /text{RST}{t['bright']} search  q{RST}{t['dim']}uit"
               f"{t['bright']}  <number>{RST}{t['dim']} select  clear{RST}{t['dim']} (clears search){RST}")
         try:
-            sel = input(rl_prompt(f" {t['bright']}model{RST} {t['primary']}>{RST} ")).strip()
+            sel = input_fn(rl_prompt(f" {t['bright']}model{RST} {t['primary']}>{RST} ")).strip()
         except (EOFError, KeyboardInterrupt):
             print()
             break
@@ -15613,7 +16060,7 @@ def cmd_model_list(history=None, cmd_log=None, provider=None, search=None,
                 entry = fl[idx]
                 print(f"\n  {t['bright']}Selected: {entry['id']} [{entry['provider']}]{RST}")
                 try:
-                    role = input(rl_prompt(
+                    role = input_fn(rl_prompt(
                         f"  Assign: {t['bright']}1{RST}{t['dim']}) main agent  {RST}{t['bright']}2{RST}{t['dim']}) subagent"
                         f"  {t['bright']}3{RST}{t['dim']}) both"
                         f"  {t['dim']}(Enter=1, q=cancel) {t['primary']}>{RST} ")).strip().lower()
@@ -15624,6 +16071,11 @@ def cmd_model_list(history=None, cmd_log=None, provider=None, search=None,
                     continue
                 if role in ('2', 's', 'sub', 'subagent'):
                     _apply_model_selection(entry["provider"], entry["id"], "subagent")
+                    # UX fix (mirror of "Set as subagent model too?"): a
+                    # SUBAGENT pick now also offers the provider as a fallback
+                    # for the MAIN model.
+                    _offer_main_fallback(entry.get("provider") or Config.PROVIDER,
+                                         input_fn=input_fn)
                 elif role in ('3', 'b', 'both'):
                     # Mirror into both slots: subagent model = main model.
                     _apply_model_selection(entry["provider"], entry["id"], "main")
@@ -15636,7 +16088,7 @@ def cmd_model_list(history=None, cmd_log=None, provider=None, search=None,
                     _sub_too = also_sub
                     if not _sub_too:
                         try:
-                            _ans = input(rl_prompt(
+                            _ans = input_fn(rl_prompt(
                                 "  Set as subagent model too? [y/N/f=also add as fallback]: ")).strip().lower()
                         except (EOFError, KeyboardInterrupt):
                             _ans = ""
@@ -16331,8 +16783,13 @@ def _provider_menu_rows(detected=None):
 
 
 def _provider_detail(name, input_fn=input):
-    """Action menu for one selected provider."""
+    """Action menu for one selected provider.
+
+    Selecting a provider makes it ACTIVE immediately (pool UX: providers are
+    a pool to mix models across — there is no separate "switch" step)."""
     t = T()
+    if name in PROVIDER_REGISTRY and name != Config.PROVIDER:
+        _switch_main_provider(name)
     while True:
         reg = PROVIDER_REGISTRY.get(name) or {}
         if not reg and name not in PROVIDER_REGISTRY:
@@ -16347,14 +16804,11 @@ def _provider_detail(name, input_fn=input):
               f"{'   [built-in]' if name in _BUILTIN_PROVIDER_DEFAULTS else ''}{RST}")
         try:
             c = input_fn(rl_prompt(
-                "  [s]witch to it  [u]se for subagents  [e]dit  [t]est  "
+                "  [u]se for subagents  [e]dit  [t]est  "
                 "[r]emove/reset  [b]ack: ")).strip().lower()
         except (EOFError, KeyboardInterrupt):
             return
         if c in ("b", "q", ""):
-            return
-        if c == "s":
-            _switch_main_provider(name)
             return
         if c == "u":
             _mdl = (reg.get("model") or "").strip()
@@ -16373,6 +16827,7 @@ def _provider_detail(name, input_fn=input):
                 Config.save_config()
                 print(f"  {t['bright']}+ Subagent provider: {name}{RST}")
                 print(f"  {t['warn']}No model known yet — /model to pick one.{RST}")
+            _offer_main_fallback(name, input_fn=input_fn)
             return
         if c == "e":
             cmd_provider_edit(name, input_fn=input_fn)
@@ -16462,8 +16917,8 @@ def cmd_provider_menu(input_fn=input, detect_fn=detect_local_servers):
             continue
         # A finished edit flow already showed its summary + test output —
         # break instead of looping back to a second render of the provider
-        # screen (double-print bug). Other actions ([b]ack/[t]est/[s]witch)
-        # return falsy and keep the menu loop intact.
+        # screen (double-print bug). Other actions ([b]ack/[t]est) return
+        # falsy and keep the menu loop intact.
         if _provider_detail(row["name"], input_fn=input_fn):
             break
 

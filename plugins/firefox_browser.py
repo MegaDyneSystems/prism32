@@ -2,8 +2,12 @@
 Prism32 Firefox Browser Plugin — /fox and /firefox
 ==================================================
 
-Real web browsing from inside the agent, driving the OPERATOR'S actual
-Firefox session: same profile, same logins, same cookies — no re-auth.
+Real web browsing from inside the agent.  By default it drives a
+SEPARATE automation Firefox window (its own throwaway profile:
+`firefox --profile /tmp/prism32_browser --new-instance`) so the
+operator's everyday browsing — and their media playback — is never
+disturbed; '/fox start default' opts into the OPERATOR'S actual
+Firefox session (same profile, same logins, same cookies — no re-auth).
 Built directly on Firefox's built-in Marionette remote-control protocol
 over plain TCP. Pure stdlib: socket + threading only. NO websockets, NO
 asyncio, NO extension, NO event loops.
@@ -64,7 +68,12 @@ GetScreenshot / Stop are ALL "unknown command" now — do not use them):
                                     -> {"value": base64 PNG}
     WebDriver:PerformActions / ReleaseActions  {"actions": [...]}
     WebDriver:GetWindowHandles / GetWindowHandle
-    WebDriver:SwitchToWindow        {"handle", "focus": true}
+    WebDriver:SwitchToWindow        {"handle", "focus": false}
+                                    NOTE: this plugin ALWAYS passes
+                                    focus: false — switching tabs/
+                                    windows must NEVER steal the
+                                    operator's window focus (that is
+                                    what broke their video playback).
     WebDriver:CloseWindow           -> remaining handles (raw array);
                                     afterwards the current context is
                                     dead until you SwitchToWindow to a
@@ -108,10 +117,25 @@ Profile flags (from `firefox --help`, verified text):
     -P <name>          -> select profile by NAME from profiles.ini.
     --profile <path>   -> use profile at PATH (throwaway/test profiles).
 
+SEPARATE AUTOMATION WINDOW (default — never disturb the operator):
+    Browsing runs in a SEPARATE Firefox instance on its own throwaway
+    profile:
+        firefox --profile /tmp/prism32_browser --new-instance
+    That isolated window can be minimized/ignored; the operator's
+    everyday browser window (and their media playback) is never
+    touched, focused, or had tabs opened in it.  "/fox start" with no
+    profile argument launches THIS window; "/fox start default" is the
+    explicit opt-in to the operator's real profile.
+
 ENABLE (one-time, permanent):
-    `/fox enable` is the ONLY flow that ever closes Firefox — and it
-    does so ONCE, gracefully (SIGTERM = clean shutdown; Firefox saves
-    the session, and session restore brings the tabs back). Steps:
+    `/fox enable` asks ONE question first: "Use separate automation
+    window (recommended) or current browser?" (window=separate|current
+    skips the question).  'separate' (the default/'now' answer) NEVER
+    closes Firefox, NEVER patches the launcher — it just launches or
+    attaches to the isolated /tmp/prism32_browser instance.  'current'
+    is the ONLY flow that ever closes Firefox — and it does so ONCE,
+    gracefully (SIGTERM = clean shutdown; Firefox saves the session,
+    and session restore brings the tabs back). Steps (current mode):
     (1) if a Marionette port is already live it just attaches
     ("already enabled"); (2) else, if a Firefox is running without
     Marionette it prints the honest one-time notice and waits for Enter
@@ -164,6 +188,22 @@ ENABLE_NOTICE = (
     "Enabling browser control requires ONE Firefox restart (session "
     "restore brings all your tabs back — nothing is lost). Save any "
     "unsaved work in Firefox, then press Enter (Ctrl-C to cancel).")
+
+# ── Separate automation window (never disturb the operator) ─────────
+# Browsing launches a SEPARATE Firefox instance on this throwaway
+# profile — `firefox --profile /tmp/prism32_browser --new-instance` —
+# so the operator's everyday browser window is never opened into,
+# focused, or had tabs added to.  The isolated window can be minimized
+# or ignored at will.  The directory sits under the platform temp root
+# (tempfile.gettempdir()): /tmp/prism32_browser on Linux, the per-user
+# temp dir on macOS/Windows.
+AUTOMATION_PROFILE = os.path.join(tempfile.gettempdir(), "prism32_browser")
+
+# The question /fox enable asks before any enable work (second only to
+# the which-browser question).  'separate' is recommended and the
+# unattended default; 'current' is the old behaviour (drives the
+# operator's everyday Firefox).
+WINDOW_MODE_PROMPT = "Use separate automation window (recommended) or current browser?"
 
 # Marker comment placed in the patched user-level .desktop — the guard
 # that makes the patch idempotent (never double-append).
@@ -397,22 +437,61 @@ def _pgrep(args):
 
 
 def _proc_comm(pid):
-    """Process name from /proc/<pid>/comm ('' if unreadable/non-Linux).
-    Content processes have comms like 'Web Content'/'Socket Process';
-    the browser MAIN process is 'firefox' — so a comm check keeps
-    profile-scoped kills away from shells (or this REPL!) that merely
-    mention a profile path on their command line."""
+    """Process name for `pid` ('' when unknown).  Linux: /proc/<pid>/comm.
+    macOS/BSD (no /proc): `ps -o ucomm=` — the short process name
+    ('firefox', 'Web Content', ...).  Content processes have comms like
+    'Web Content'/'Socket Process'; the browser MAIN process is
+    'firefox' — so a comm check keeps profile-scoped kills away from
+    shells (or this REPL!) that merely mention a profile path on their
+    command line."""
     try:
         with open(f"/proc/{pid}/comm", "r", encoding="utf-8",
                   errors="replace") as fh:
             return fh.read().strip()
     except OSError:
+        pass
+    try:
+        out = subprocess.run(["ps", "-p", str(int(pid)), "-o", "ucomm="],
+                             capture_output=True, text=True,
+                             timeout=10).stdout
+    except (OSError, ValueError, subprocess.SubprocessError):
         return ""
+    return out.strip()
+
+
+def _firefox_main_comm(comm):
+    """True for a Firefox MAIN-process name.  Accepts bare names
+    ('firefox', 'firefox-esr') and full paths (macOS ps can report
+    '/Applications/Firefox.app/Contents/MacOS/firefox').  Helper
+    processes ('Web Content', 'Socket Process', ...) never match."""
+    name = os.path.basename((comm or "").strip()).lower()
+    return name.startswith("firefox")
+
+
+def _firefox_main_pids():
+    """Pids of Firefox MAIN processes (name-based, per-platform).
+    Linux: `pgrep firefox` (also covers firefox-esr/firefox-bin name
+    variants).  macOS: `pgrep -x firefox` (+ name variants) — the .app
+    bundle's binary is named 'firefox' but the helpers ('Web Content')
+    must never count."""
+    if sys.platform == "darwin":
+        pids = []
+        for name in ("firefox", "firefox-esr", "firefox-bin"):
+            pids += _pgrep(["-x", name])
+        return pids
+    return _pgrep(["firefox"])
 
 
 def _firefox_running():
-    """True if any Firefox main process is running (pgrep firefox —
-    also covers firefox-esr/firefox-bin name variants)."""
+    """True if any Firefox process is running.  Linux: `pgrep firefox`
+    (also covers firefox-esr/firefox-bin name variants).  macOS: the
+    MAIN-process names plus a `pgrep -f` match on the .app bundle path
+    (Firefox.app/Contents/MacOS/firefox) so bundle installs are seen
+    regardless of process-name quirks."""
+    if sys.platform == "darwin":
+        return bool(_firefox_main_pids()
+                    or _pgrep(["-f", "--",
+                               "Firefox.app/Contents/MacOS/firefox"]))
     return bool(_pgrep(["firefox"]))
 
 
@@ -420,15 +499,16 @@ def _firefox_pids_for_cmdline(pattern):
     """Firefox MAIN-process pids whose command line contains `pattern`
     (a --profile PATH or a '-P name'). pgrep -f happily matches shells
     and even this REPL's own command line when they mention the path —
-    so keep only pids whose comm starts with 'firefox', never our own
-    pid/parent. The '--' guard matters: a '-P name' pattern would
-    otherwise be eaten as pgrep OPTIONS (procps -P = parent-pid!)."""
+    so keep only pids whose comm is a Firefox main process, never our
+    own pid/parent. The '--' guard matters: a '-P name' pattern would
+    otherwise be eaten as pgrep OPTIONS (procps -P = parent-pid! — and
+    macOS pgrep takes -P for parent pids too)."""
     me, parent = os.getpid(), os.getppid()
     pids = []
     for pid in _pgrep(["-f", "--", pattern]):
         if pid in (me, parent):
             continue
-        if _proc_comm(pid).startswith("firefox"):
+        if _firefox_main_comm(_proc_comm(pid)):
             pids.append(pid)
     return pids
 
@@ -446,23 +526,41 @@ def _pid_gone(pid):
         tail = stat[stat.rindex(b")") + 2:]
         return tail.startswith(b"Z")
     except (OSError, ValueError):
+        pass
+    # macOS/BSD: no /proc — ps reports 'Z' (zombie) / 'X' (dead) while
+    # the entry lingers.
+    try:
+        out = subprocess.run(["ps", "-p", str(int(pid)), "-o", "state="],
+                             capture_output=True, text=True,
+                             timeout=10).stdout
+    except (OSError, ValueError, subprocess.SubprocessError):
         return False
+    state = out.strip()
+    return state.startswith("Z") or state.startswith("X")
 
 
 def _graceful_close_firefox(pattern=None):
     """SIGTERM Firefox and wait for a CLEAN exit (up to TERM_WAIT_SEC;
     never SIGKILL — Firefox saves the session on SIGTERM, which is what
     makes the enable restart tab-safe). pattern=None -> every Firefox
-    instance via `pkill -TERM firefox` (the default-profile enable);
-    a pattern (profile path / '-P name') -> only instances whose
+    instance (Linux: `pkill -TERM firefox`; macOS: SIGTERM to the MAIN
+    pids — name-based pkill there matches bundle helpers too); a
+    pattern (profile path / '-P name') -> only instances whose
     command line matches it, so throwaway profiles never touch the
     operator's everyday browser. Returns True if all exited in time."""
     if pattern is None:
-        try:
-            subprocess.run(["pkill", "-TERM", "firefox"], timeout=10)
-        except (OSError, subprocess.SubprocessError) as exc:
-            print(f"firefox: could not signal Firefox: {exc}")
-            return False
+        if sys.platform == "darwin":
+            for pid in _firefox_main_pids():
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+        else:
+            try:
+                subprocess.run(["pkill", "-TERM", "firefox"], timeout=10)
+            except (OSError, subprocess.SubprocessError) as exc:
+                print(f"firefox: could not signal Firefox: {exc}")
+                return False
         time.sleep(0.3)
     else:
         for pid in _firefox_pids_for_cmdline(pattern):
@@ -474,7 +572,7 @@ def _graceful_close_firefox(pattern=None):
     deadline = time.time() + TERM_WAIT_SEC
     while time.time() < deadline:
         if pattern is None:
-            alive = [p for p in _pgrep(["firefox"]) if not _pid_gone(p)]
+            alive = [p for p in _firefox_main_pids() if not _pid_gone(p)]
         else:
             alive = [p for p in _firefox_pids_for_cmdline(pattern)
                      if not _pid_gone(p)]
@@ -687,19 +785,20 @@ def _try_attach(candidates):
 
 
 def _firefox_binary():
-    """Find the Firefox binary — covers Linux, macOS .app bundles, and PATH."""
-    import sys
+    """Find the Firefox binary — covers macOS .app bundles, Linux, and
+    Windows."""
+    # macOS .app bundle
+    if sys.platform == "darwin":
+        for p in ("/Applications/Firefox.app/Contents/MacOS/firefox",
+                  os.path.expanduser(
+                      "~/Applications/Firefox.app/Contents/MacOS/firefox")):
+            if os.path.exists(p):
+                return p
     # Linux / BSD
     for p in ("/usr/bin/firefox", "/usr/lib/firefox/firefox",
               "/snap/bin/firefox", "/usr/local/bin/firefox"):
         if os.path.exists(p):
             return p
-    # macOS .app bundle
-    if sys.platform == "darwin":
-        for p in ("/Applications/Firefox.app/Contents/MacOS/firefox",
-                  os.path.expanduser("~/Applications/Firefox.app/Contents/MacOS/firefox")):
-            if os.path.exists(p):
-                return p
     # Windows
     if sys.platform == "win32":
         for p in (r"C:\Program Files\Mozilla Firefox\firefox.exe",
@@ -709,8 +808,110 @@ def _firefox_binary():
     return "firefox"  # hope it's on PATH
 
 
+def _app_bundle_for(binary):
+    """'/Applications/Firefox.app/Contents/MacOS/firefox' ->
+    '/Applications/Firefox.app'; '' when the binary is not inside an
+    .app bundle.  Pure string logic (no filesystem access)."""
+    if not binary:
+        return ""
+    parts = binary.split("/")
+    for i, comp in enumerate(parts):
+        if comp.endswith(".app"):
+            return "/".join(parts[:i + 1])
+    return ""
+
+
+def _macos_open_cmd(argv):
+    """macOS launch command for `argv`, or None when the binary must be
+    exec'd directly.  A bundle binary is started through LaunchServices
+    — `open -na <App.app> --args ...` — so the flags reach Firefox
+    exactly like a Dock click with args (and a new instance is
+    guaranteed even when another Firefox runs); the bare default-profile
+    enable relaunch (no --profile/-P) uses `open -a`.  Returns None for
+    headless runs (SSH/automation — no LaunchServices) and for binaries
+    outside an .app bundle."""
+    if not argv:
+        return None
+    if any(a == "--headless" or a.startswith("--headless")
+           for a in argv):
+        return None
+    app = _app_bundle_for(argv[0])
+    if not app:
+        return None
+    flags = list(argv[1:])
+    if "--new-instance" in flags or "--profile" in flags or "-P" in flags:
+        return ["open", "-na", app, "--args"] + flags
+    return ["open", "-a", app, "--args"] + flags
+
+
+class _OpenLaunchHandle:
+    """Popen-shaped handle for a macOS `open` launch.  `open` exits
+    immediately while the browser is still starting, so `.poll()` must
+    NOT report 'gone' before the browser shows up — the attach loop's
+    early-give-up check would otherwise abort a perfectly good launch.
+    `.pid` is the browser's real main-process pid once one exists."""
+
+    def __init__(self, opener, find_pids):
+        self._opener = opener
+        self._find_pids = find_pids
+        self._seen = False
+
+    @property
+    def pid(self):
+        pids = self._find_pids()
+        if pids:
+            self._seen = True
+            return max(pids)
+        return self._opener.pid if self._opener is not None else 0
+
+    def poll(self):
+        pids = self._find_pids()
+        if pids:
+            self._seen = True
+            return None            # browser alive — keep waiting
+        # Never seen it: still starting (give the attach loop its full
+        # budget).  Seen it before and now gone: report the exit.
+        return 0 if self._seen else None
+
+
 def _spawn_firefox(argv):
-    """Detach-launch Firefox (new session: it survives the REPL)."""
+    """Detach-launch Firefox (new session: it survives the REPL).
+    macOS: launch the .app bundle via `open` (see _macos_open_cmd) so
+    startup matches a Dock launch; falls back to direct exec when `open`
+    cannot run the app (or the binary is not in a bundle / headless)."""
+    if sys.platform == "darwin":
+        cmd = _macos_open_cmd(argv)
+        if cmd is not None:
+            profile = None
+            if "--profile" in argv:
+                i = argv.index("--profile")
+                if i + 1 < len(argv):
+                    profile = argv[i + 1]
+
+            def find_pids(profile=profile):
+                if profile:
+                    return (_firefox_pids_for_cmdline(profile)
+                            or _firefox_main_pids())
+                return _firefox_main_pids()
+
+            try:
+                opener = subprocess.Popen(
+                    cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL, start_new_session=True)
+            except OSError as exc:
+                print(f"firefox: `open` launch failed ({exc}) — "
+                      f"falling back to direct launch")
+            else:
+                try:
+                    opener.wait(timeout=5)   # `open` exits right away
+                except subprocess.TimeoutExpired:
+                    pass
+                if getattr(opener, "returncode", 0) not in (0, None):
+                    print(f"firefox: `open` exited "
+                          f"{opener.returncode} — falling back to "
+                          f"direct launch")
+                else:
+                    return _OpenLaunchHandle(opener, find_pids)
     try:
         return subprocess.Popen(
             argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -720,7 +921,7 @@ def _spawn_firefox(argv):
         return None
 
 
-def _wait_attach(port, timeout=25.0, proc=None):
+def _wait_attach(port, timeout=60.0, proc=None):
     """Poll until Marionette answers on `port`; sets _CONN. Returns
     True/False. Gives up early if the launcher process itself died
     (e.g. 'Firefox is already running' delegation exits instantly)."""
@@ -744,9 +945,14 @@ def _wait_attach(port, timeout=25.0, proc=None):
 
 def _fox_start(rest):
     """Attach to a running Marionette port, else launch Firefox with
-    --marionette and attach to that. NEVER closes Firefox: if the
-    everyday Firefox is running without control, say the one honest
-    line and stop."""
+    --marionette and attach to that. NEVER closes Firefox.
+
+    With no profile argument this launches the SEPARATE automation
+    window on the throwaway AUTOMATION_PROFILE —
+    `firefox --profile /tmp/prism32_browser --new-instance` — so the
+    operator's everyday browser window is never disturbed.  The
+    explicit 'default' argument is the opt-in to the operator's real
+    default profile (their logins/cookies apply)."""
     global _CONN, _LAUNCH_PID
     tokens = rest.split()
     profile = None
@@ -770,6 +976,16 @@ def _fox_start(rest):
             profile = tok
         i += 1
 
+    # No argument (or the explicit 'automation' alias) = the separate
+    # automation window — never the operator's default profile.
+    use_automation = (profile is None
+                      or profile in ("automation", "auto", "window"))
+    is_default = profile == "default"
+    is_path = (profile is not None and not is_default and not use_automation
+               and os.path.isdir(profile))
+    if use_automation:
+        profile = AUTOMATION_PROFILE
+
     cand = _try_attach(_attach_candidates(port))
     if cand is not None:
         _write_state(cand, _LAUNCH_PID,
@@ -780,11 +996,7 @@ def _fox_start(rest):
         return
 
     # Nothing to attach to.
-    is_default = profile in (None, "default")
-    is_path = (profile is not None and not is_default
-               and os.path.isdir(profile))
-
-    if port is not None and not is_path:
+    if port is not None and not (is_path or use_automation):
         print("firefox: a custom port (port=N) can only be used with an "
               "explicit profile PATH (we won't write prefs into your real "
               "profile). Run /fox start <profile-path> port=N, or omit "
@@ -798,8 +1010,8 @@ def _fox_start(rest):
               "`/fox enable` (one-time; tabs are restored)")
         return
 
-    if is_path:
-        # Only explicit throwaway paths may pick a port (we write the
+    if use_automation or is_path:
+        # Explicit/throwaway paths may pick a port (we write the
         # marionette.port pref into that profile's user.js — the CLI
         # --marionette-port flag is ignored by Firefox 158, verified).
         launch_port = port if port is not None else (
@@ -813,7 +1025,16 @@ def _fox_start(rest):
     ff = _firefox_binary()
     argv = [ff, "--marionette"]
 
-    if is_default:
+    if use_automation:
+        # SEPARATE AUTOMATION WINDOW: its own throwaway profile, its own
+        # instance — the operator's everyday window is never touched.
+        # Visible by default: the operator can minimize/ignore it.
+        argv += ["--profile", AUTOMATION_PROFILE, "--new-instance"]
+        if launch_port != DEFAULT_PORT:
+            _write_port_pref(AUTOMATION_PROFILE, launch_port)
+        if gui is None:
+            gui = True
+    elif is_default:
         # No profile flag at all: Firefox opens its own DEFAULT profile,
         # so the operator's logins/cookies apply (see firefox --help:
         # -P selects by name, --profile takes a path; omitting both
@@ -846,12 +1067,16 @@ def _fox_start(rest):
         if is_default:
             hint = ("run /fox enable (one-time) — it restarts Firefox "
                     "once, with your tabs restored, and never again.")
+        elif use_automation:
+            hint = ("the separate automation window did not open its "
+                    "control port — close any leftover "
+                    f"{AUTOMATION_PROFILE} Firefox yourself and retry.")
         else:
             hint = ("a Firefox with that profile may already be running "
                     "without control — close it yourself, or run "
                     "/fox enable <profile-path>.")
         print(f"firefox: could not reach Marionette on port {launch_port} "
-              f"after 25s. {hint}")
+              f"after 60s. {hint}")
         return
 
     _LAUNCH_PID = proc.pid
@@ -1244,6 +1469,50 @@ def _prompt_which_browser():
               "(Firefox / Chrome / Both / None)")
 
 
+# ── Window-mode plumbing (separate automation window vs current) ────
+
+_WINDOW_CHOICES = {
+    "1": "separate", "separate": "separate", "automation": "separate",
+    "auto": "separate", "window": "separate", "new": "separate",
+    "2": "current", "current": "current", "browser": "current",
+    "default": "current", "user": "current", "main": "current",
+}
+
+
+def _parse_window_choice(text):
+    """'separate|automation|window' (or 1) / 'current|browser' (or 2)
+    -> the canonical mode; None when unrecognized."""
+    return _WINDOW_CHOICES.get((text or "").strip().lower())
+
+
+def _prompt_window_mode():
+    """The enable-flow question: separate automation window (recommended)
+    or the operator's current browser?  Interactive stdin reads an
+    answer (re-asking on garbage); non-interactive contexts show the
+    prompt and default to the RECOMMENDED separate window so the
+    operator's everyday browsing is never disturbed."""
+    print(WINDOW_MODE_PROMPT)
+    print("  1. Separate automation window (recommended)")
+    print("  2. Current browser")
+    if not sys.stdin.isatty():
+        print("  (stdin is not interactive — defaulting to 1. Separate "
+              "automation window (recommended); pass "
+              "window=separate|current to choose otherwise)")
+        return "separate"
+    while True:
+        try:
+            answer = input("window [1-2]: ")
+        except (EOFError, OSError):
+            print("  (no answer — defaulting to 1. Separate automation "
+                  "window (recommended))")
+            return "separate"
+        choice = _parse_window_choice(answer)
+        if choice is not None:
+            return choice
+        print("  please answer 1 or 2 (Separate automation window "
+              "(recommended) / Current browser)")
+
+
 def _marionette_probe():
     """True when a Marionette server answers on the control port (used
     by /browser auto-detect). Fast-fail TCP peek, no session created."""
@@ -1396,15 +1665,82 @@ def cmd_browser(args_str, history, cmd_log):
         print(f"browser: {exc}")
 
 
+def _fox_enable_separate(port=None, gui=None):
+    """Enable control in the SEPARATE automation window —
+    `firefox --profile /tmp/prism32_browser --new-instance`.  This flow
+    NEVER closes the operator's everyday Firefox, NEVER patches their
+    launcher, and NEVER opens a tab in their window: it only launches
+    (or attaches to) the isolated instance the operator can minimize
+    or ignore."""
+    global _LAUNCH_PID
+    profile = AUTOMATION_PROFILE
+
+    # An automation instance is already running: attach to it (and only
+    # to it — a live Marionette on some other profile is not ours).
+    if _firefox_pids_for_cmdline(profile):
+        cand = _try_attach(_attach_candidates(port))
+        if cand is not None:
+            verified = _session_profile() or profile
+            _write_state(cand, _read_state().get("pid"), verified)
+            _update_state(enabled=True, window="separate")
+            print(f"firefox: separate automation window already enabled "
+                  f"— attached on port {cand}")
+            print(f"  automation profile: {verified}")
+            _print_status_body()
+            print("  this is a SEPARATE window — minimize or ignore it; "
+                  "your everyday browser was not touched")
+            return
+
+    launch_port = port if port is not None else DEFAULT_PORT
+    if launch_port != DEFAULT_PORT:
+        _write_port_pref(profile, launch_port)
+    argv = [_firefox_binary(), "--marionette",
+            "--marionette-allow-origins", "*",
+            "--profile", AUTOMATION_PROFILE, "--new-instance"]
+    if gui is False:
+        argv += ["--headless"]
+
+    proc = _spawn_firefox(argv)
+    if proc is None:
+        return
+    print(f"firefox: launching the separate automation window: "
+          f"{' '.join(argv[1:])} (pid {proc.pid}); waiting for port "
+          f"{launch_port}...")
+    attached = _wait_attach(launch_port, proc=proc)
+    if not attached:
+        _close_conn()
+        print(f"firefox: the automation window did not answer on port "
+              f"{launch_port} within 60s. Your everyday browser was NOT "
+              "touched. Retry /fox enable window=separate.")
+        return
+    _LAUNCH_PID = proc.pid
+    verified = _session_profile() or profile
+    _write_state(launch_port, proc.pid, verified)
+    _update_state(enabled=True, window="separate")
+    print(f"firefox: separate automation window ready on port "
+          f"{launch_port} (pid {proc.pid})")
+    print(f"  automation profile: {verified}")
+    _print_status_body()
+    print("  this is a SEPARATE window — minimize or ignore it; your "
+          "everyday browser was never closed, focused, or modified. "
+          "(launcher NOT patched — it does not need to be)")
+
+
 def _fox_enable(rest):
-    """/fox enable — the ONE-TIME permanent enable. The ONLY flow that
-    ever closes Firefox, and it does it exactly once, gracefully. For
-    the default profile it drives the operator's EVERYDAY Firefox (all
+    """/fox enable — asks "Use separate automation window (recommended)
+    or current browser?" FIRST (after the which-browser question).
+    'separate' (recommended; the 'now' default) NEVER closes Firefox and
+    NEVER patches the launcher: it launches/attaches the isolated
+    automation window on AUTOMATION_PROFILE.  'current' is the ONE-TIME
+    permanent enable of the everyday browser — the ONLY flow that ever
+    closes Firefox, and it does it exactly once, gracefully.  For the
+    default profile it drives the operator's EVERYDAY Firefox (all
     logins, all tabs); a --profile PATH (or '-P name') scopes the
     restart to that profile's instances, so throwaway profiles never
-    touch the everyday browser. FIRST it asks which browser to control
+    touch the everyday browser.  FIRST it asks which browser to control
     (Firefox / Chrome / Both / None) and enables the matching plugin(s)
-    — pass browser=firefox|chrome|both|none to skip the question."""
+    — pass browser=firefox|chrome|both|none to skip that question, and
+    window=separate|current to skip the window-mode question."""
     global _LAUNCH_PID
     tokens = rest.split()
     profile = None
@@ -1412,6 +1748,7 @@ def _fox_enable(rest):
     gui = None
     now = False
     browser_sel = None
+    window_sel = None
     i = 0
     while i < len(tokens):
         tok = tokens[i]
@@ -1428,6 +1765,13 @@ def _fox_enable(rest):
                 print(f"firefox: bad browser '{tok[len('browser='):]}' — "
                       "use browser=firefox|chrome|both|none")
                 return
+        elif tok.startswith("window=") or tok.startswith("mode="):
+            raw = tok.split("=", 1)[1]
+            window_sel = _parse_window_choice(raw)
+            if window_sel is None:
+                print(f"firefox: bad window mode '{raw}' — use "
+                      "window=separate|current")
+                return
         elif tok in ("headless", "gui", "visible"):
             gui = tok in ("gui", "visible")
         else:
@@ -1435,6 +1779,7 @@ def _fox_enable(rest):
                 print(f"firefox: unexpected extra argument '{tok}' "
                       "(usage: /fox enable [now] "
                       "[default|<profile-path>] [port=N] "
+                      "[window=separate|current] "
                       "[browser=firefox|chrome|both|none])")
                 return
             profile = tok
@@ -1481,6 +1826,8 @@ def _fox_enable(rest):
                 ch_args += " now"
             if port is not None:
                 ch_args += f" port={port}"
+            if window_sel is not None:
+                ch_args += f" window={window_sel}"
             if gui is False:
                 ch_args += " headless"
             elif gui is True:
@@ -1489,6 +1836,24 @@ def _fox_enable(rest):
         if choice == "chrome":
             return
     # choice "firefox"/"both": fall through to the Firefox enable below.
+
+    # (0b) WINDOW MODE: "Use separate automation window (recommended) or
+    # current browser?" — explicit window= wins; 'now' (automation)
+    # defaults to the RECOMMENDED separate window; interactive stdin
+    # asks.  'separate' never closes Firefox and never patches the
+    # launcher: it just runs the isolated AUTOMATION_PROFILE instance.
+    mode = window_sel
+    if mode is None:
+        if now:
+            print("firefox: unattended ('now') — defaulting to 1. "
+                  "Separate automation window (recommended) (pass "
+                  "window=separate|current to choose otherwise)")
+            mode = "separate"
+        else:
+            mode = _prompt_window_mode()
+    if mode == "separate":
+        _fox_enable_separate(port, gui)
+        return
 
     # (a) A Marionette port is already live: already enabled — attach,
     # persist, and patch the launcher ONLY when the attached session runs
@@ -1625,7 +1990,7 @@ def _fox_enable(rest):
     else:
         _close_conn()
         print(f"firefox: Firefox {verb}, but Marionette on port "
-              f"{launch_port} did not answer within 25s. The launcher is "
+              f"{launch_port} did not answer within 60s. The launcher is "
               "patched, so its next start has control — attach later "
               "with /fox start.")
 
@@ -2129,8 +2494,9 @@ def _fox_tab(rest):
     if not (1 <= n <= len(handles)):
         print(f"firefox: there are {len(handles)} tab(s) — no tab {n}")
         return
+    # focus: False — never steal the operator's window focus.
     _call("WebDriver:SwitchToWindow", {"handle": handles[n - 1],
-                                       "focus": True})
+                                       "focus": False})
     print(f"firefox: switched to tab {n}: {_page_title()}")
     print(f"  url: {_page_url()}")
 
@@ -2147,7 +2513,7 @@ def _fox_closetab(rest):
         print(f"firefox: there are {len(handles)} tab(s) — no tab {n}")
         return
     target = handles[n - 1]
-    _call("WebDriver:SwitchToWindow", {"handle": target, "focus": True})
+    _call("WebDriver:SwitchToWindow", {"handle": target, "focus": False})
     remaining = _call("WebDriver:CloseWindow")
     remaining = remaining if isinstance(remaining, list) else []
     print(f"firefox: closed tab {n} — {len(remaining)} tab(s) left")
@@ -2158,7 +2524,7 @@ def _fox_closetab(rest):
     survivor = handles[n - 2] if n >= 2 else remaining[0]
     if survivor not in remaining:
         survivor = remaining[0]
-    _call("WebDriver:SwitchToWindow", {"handle": survivor, "focus": True})
+    _call("WebDriver:SwitchToWindow", {"handle": survivor, "focus": False})
     print(f"  now on: {_page_title()}")
     print(f"  url:    {_page_url()}")
 
@@ -2250,31 +2616,42 @@ def _fox_help(rest):
 
 
 _USAGE = """firefox browser commands (/fox or /firefox):
-  enable [now] [default|<profile-path>] [port=N] [browser=...]
-                              ONE-TIME permanent enable. Asks 'Which
-                              browser to control? 1. Firefox / 2. Chrome
-                              / 3. Both / 4. None (skip)' and enables the
-                              matching plugin(s) (browser=firefox|chrome|
-                              both|none skips the question; 'now' alone
-                              defaults to Firefox). For Firefox: if it is
-                              already controllable: 'already enabled' +
-                              attach. If Firefox is running without
-                              control: asks (Enter) for ONE graceful
-                              restart — session restore brings your
-                              tabs back — then relaunches it with
-                              --marionette and patches your launcher
-                              (.desktop) so every future start has
-                              control. Non-interactive contexts never
-                              close Firefox. No other /fox command ever
-                              closes Firefox. Undo: delete the patched
-                              launcher file (path is printed).
-  start [default|<profile-path>] [port=N] [gui|headless]
+  enable [now] [default|<profile-path>] [port=N]
+         [window=separate|current] [browser=...]
+                              asks 'Use separate automation window
+                              (recommended) or current browser?' —
+                              separate (the recommended default) runs
+                              the ISOLATED automation window
+                              (firefox --profile /tmp/prism32_browser
+                              --new-instance) and never closes or
+                              modifies your everyday browser. 'current'
+                              is the ONE-TIME permanent enable of your
+                              real browser: asks 'Which browser to
+                              control? 1. Firefox / 2. Chrome / 3. Both
+                              / 4. None (skip)' (browser=... skips
+                              that), then if it is already controllable:
+                              'already enabled' + attach; if Firefox is
+                              running without control: asks (Enter) for
+                              ONE graceful restart — session restore
+                              brings your tabs back — then relaunches
+                              it with --marionette and patches your
+                              launcher (.desktop) so every future start
+                              has control. Non-interactive contexts
+                              never close Firefox. No other /fox
+                              command ever closes Firefox. Undo: delete
+                              the patched launcher file (path is
+                              printed).
+  start [default|automation|<profile-path>] [port=N] [gui|headless]
                               attach to a running Marionette port, else
-                              launch Firefox with --marionette. 'default'
-                              or no argument = your real default profile
-                              (logins/cookies apply). If Firefox is
+                              launch Firefox. NO argument = the
+                              SEPARATE automation window on its own
+                              throwaway profile (firefox --profile
+                              /tmp/prism32_browser --new-instance) —
+                              your everyday window is never disturbed.
+                              'default' = your real default profile
+                              (logins/cookies apply; if Firefox is
                               already running WITHOUT control it just
-                              says to run /fox enable once. A profile
+                              says to run /fox enable once). A profile
                               PATH is headless by default and may set
                               port=N (via user.js).
   status                      honest connection report (url/title/pid)
@@ -2368,18 +2745,21 @@ def cmd_fox(args_str, history, cmd_log):
 # ── Registration ─────────────────────────────────────────────────────
 
 ADVERTISEMENT = (
-    "[firefox_browser] /fox — remote-control the operator's REAL Firefox "
-    "over Marionette (their profile's logins/cookies apply — no "
-    "re-authentication needed; works for posts, paperwork, research, any "
-    "search engine). Run /fox status first: it reports the honest "
-    "connection state. ONE-TIME setup: /fox enable first asks 'Which "
-    "browser to control? (1. Firefox 2. Chrome 3. Both 4. None)' and "
-    "enables the matching plugin(s); for Firefox it attaches if "
-    "possible, else restarts Firefox ONCE (gracefully — session restore "
-    "brings every tab back) and patches the launcher so future normal "
-    "launches are controllable; after that /fox start just attaches, and "
-    "NO command ever closes tabs or Firefox outside that one enable "
-    "restart. /fox start [default|<profile-path>] attaches or launches. "
+    "[firefox_browser] /fox — remote-control Firefox over Marionette. "
+    "Browsing runs in a SEPARATE automation window on its own throwaway "
+    "profile (firefox --profile /tmp/prism32_browser --new-instance) — "
+    "your everyday browser window is never opened into, focused, or "
+    "disturbed (minimize/ignore the automation window at will; "
+    "'/fox start default' opts into your real profile's logins/cookies). "
+    "Run /fox status first: it reports the honest connection state. "
+    "ONE-TIME setup: /fox enable asks 'Use separate automation window "
+    "(recommended) or current browser?' then 'Which browser to control? "
+    "(1. Firefox 2. Chrome 3. Both 4. None)'; the recommended separate "
+    "mode just launches the isolated window and NEVER closes or modifies "
+    "your everyday browser; 'current' enables your real browser ("
+    "attaches if possible, else restarts Firefox ONCE gracefully — "
+    "session restore brings every tab back — and patches the launcher). "
+    "Tab switches always use focus:false — no focus stealing. "
     "The unified /browser command auto-detects the running browser and "
     "dispatches here or to /chrome. "
     "Commands: /fox open <url>, /fox back|forward|reload|stop, "

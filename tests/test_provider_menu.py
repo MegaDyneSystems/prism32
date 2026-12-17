@@ -163,15 +163,17 @@ def test_menu_configures_and_switches_to_detected_server():
 
 
 def test_menu_switch_to_registry_provider():
-    si = ScriptedInput(["openai", "s", "b", "q"])  # unused direct loop path
-    # switch via the detail menu on a builtin with a known model
+    # UX fix (provider pool): selecting a provider makes it ACTIVE
+    # immediately — there is no separate "[s]witch to it" step.
     rows = _provider_menu_rows([])
     idx = next(i for i, r in enumerate(rows, 1) if r["name"] == "openai")
-    si = ScriptedInput([str(idx), "s", "q"])
+    si = ScriptedInput([str(idx), "b", "q"])  # select (auto-activates), back, quit
     cmd_provider_menu(input_fn=si, detect_fn=lambda: [])
     assert Config.PROVIDER == "openai"
     assert Config.MODEL == "gpt-5.5"  # follows the openai factory default (registry modernized Nov 2026)
     assert Config.API_BASE == "https://api.openai.com/v1"
+    # the detail menu must not offer a switch step any more
+    assert not any("switch" in (p or "").lower() for p, _a in si.seen)
     Config.PROVIDER = "local"
 
 

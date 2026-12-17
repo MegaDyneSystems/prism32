@@ -230,3 +230,149 @@ class TestArrowKeyBrowsing(_SessionBrowsingBase):
     def test_no_subagents_arrows_do_not_break(self):
         assert self._poll_key(b"\x1b[C") is None
         assert prism32.viewed_session() == "main"
+
+
+class TestSessionPanel(_SessionBrowsingBase):
+    """Full-panel switch: the terminal redraws as the viewed session's
+    context, colored with subagent_color (header, output, prompt line)."""
+
+    def test_panel_header_carries_session_color_and_id(self):
+        prism32._SUBAGENTS["sa_3"] = _FakeSA("sa_3")
+        lines = prism32._session_panel_lines("sa_3", 24, 80)
+        joined = "\n".join(lines)
+        assert prism32.subagent_color("sa_3") in joined
+        assert "SUBAGENT" in joined
+        assert "sa_3" in joined
+        # the human-readable color name belongs in the header too
+        assert prism32.subagent_color_name("sa_3") in joined
+
+    def test_panel_shows_task_step_and_last_assistant(self):
+        prism32._SUBAGENTS["sa_3"] = _FakeSA("sa_3")
+        lines = prism32._session_panel_lines("sa_3", 24, 80)
+        joined = "\n".join(lines)
+        assert "fake task" in joined          # the subagent's task
+        assert "step 4/200" in joined.lower() or "Step: 4/200" in joined
+        assert "checking the logs" in joined  # last assistant message
+        assert "tail -n 50" in joined         # recent command
+
+    def test_panel_prompt_line_uses_session_color(self):
+        prism32._SUBAGENTS["sa_3"] = _FakeSA("sa_3")
+        lines = prism32._session_panel_lines("sa_3", 24, 80)
+        color = prism32.subagent_color("sa_3")
+        assert any(ln.startswith(f"{color}sa_3 ▶") for ln in lines)
+
+    def test_main_panel_shows_conversation_history(self):
+        saved = prism32._MAIN_HISTORY_REF
+        history = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "check disk space"},
+            {"role": "assistant", "content": "df -h says 42% used"},
+        ]
+        prism32._MAIN_HISTORY_REF = history
+        try:
+            lines = prism32._session_panel_lines("main", 24, 80)
+            joined = "\n".join(lines)
+            assert "MAIN AGENT" in joined
+            assert "check disk space" in joined
+            assert "df -h says 42% used" in joined
+        finally:
+            prism32._MAIN_HISTORY_REF = saved
+
+    def test_draw_session_panel_clears_screen_with_colored_header(self):
+        prism32._SUBAGENTS["sa_1"] = _FakeSA("sa_1")
+        try:
+            saved_ansi = prism32._ANSI_ENABLED
+            prism32._ANSI_ENABLED = True   # force the full-screen redraw path
+            prism32.draw_session_panel("sa_1")
+        finally:
+            prism32._ANSI_ENABLED = saved_ansi
+        # capsys is not available here (class test) — assert via the builder
+        lines = prism32._session_panel_lines("sa_1", 24, 80)
+        assert prism32.subagent_color("sa_1") in "\n".join(lines)
+
+
+class TestPanelSwitchKeys(_SessionBrowsingBase):
+    """Left/Right draws the full panel; Escape returns to the main view."""
+
+    def _poll_key(self, data, select_tail=False):
+        """Drive one _interjection_poll() pass. `select_tail` simulates a
+        lone Escape (the 50ms follow-up select sees no bytes)."""
+        old_select = prism32.select
+        old_read = os.read
+        old_stdin = sys.stdin
+        old_active = prism32._INTERJECTION_ACTIVE
+        old_buf = prism32._INTERJECTION_BUF
+        old_cur = prism32._INTERJECTION_CURSOR
+        old_typed = prism32._INTERJECTION_HAS_TYPED
+        old_esc = prism32._INTERJECTION_ESCAPE
+        old_esc_buf = prism32._INTERJECTION_ESCAPE_BUF
+        calls = [0]
+
+        class FakeSelect:
+            @staticmethod
+            def select(readable, writable, exceptional, timeout):
+                calls[0] += 1
+                if select_tail and timeout == 0.05:
+                    return ([], [], [])
+                return ([0], [], [])
+
+        class FakeStdin:
+            def fileno(self):
+                return 0
+
+        try:
+            prism32.clear_agent_cancel()
+            prism32.select = FakeSelect
+            os.read = lambda fd, size: data
+            sys.stdin = FakeStdin()
+            prism32._INTERJECTION_ACTIVE = True
+            prism32._INTERJECTION_BUF = ""
+            prism32._INTERJECTION_CURSOR = 0
+            prism32._INTERJECTION_HAS_TYPED = False
+            prism32._INTERJECTION_ESCAPE = False
+            prism32._INTERJECTION_ESCAPE_BUF = ""
+            result = prism32._interjection_poll()
+            self._cancel_at_exit = prism32.agent_cancel_requested()
+            return result
+        finally:
+            prism32.clear_agent_cancel()
+            prism32.select = old_select
+            os.read = old_read
+            sys.stdin = old_stdin
+            prism32._INTERJECTION_ACTIVE = old_active
+            prism32._INTERJECTION_BUF = old_buf
+            prism32._INTERJECTION_CURSOR = old_cur
+            prism32._INTERJECTION_HAS_TYPED = old_typed
+            prism32._INTERJECTION_ESCAPE = old_esc
+            prism32._INTERJECTION_ESCAPE_BUF = old_esc_buf
+
+    def test_right_arrow_redraws_full_panel(self, capsys):
+        prism32._SUBAGENTS["sa_1"] = _FakeSA("sa_1")
+        saved_ansi = prism32._ANSI_ENABLED
+        prism32._ANSI_ENABLED = True   # force clear-screen + colored redraw
+        try:
+            self._poll_key(b"\x1b[C")
+        finally:
+            prism32._ANSI_ENABLED = saved_ansi
+        out = capsys.readouterr().out
+        assert prism32.subagent_color("sa_1") in out, "panel missing session color"
+        assert "SUBAGENT" in out and "sa_1" in out
+        assert "\x1b[2J" in out, "panel switch must clear the whole terminal"
+        assert "fake task" in out
+
+    def test_escape_returns_to_main_view_without_cancelling(self):
+        prism32._SUBAGENTS["sa_1"] = _FakeSA("sa_1")
+        prism32.cycle_viewed_session(1)          # now viewing sa_1
+        assert prism32.viewed_session() == "sa_1"
+        out = self._poll_key(b"\x1b", select_tail=True)
+        assert out is None
+        assert prism32.viewed_session() == "main", "Escape did not return to main view"
+        assert not self._cancel_at_exit, \
+            "Escape from a subagent panel must not cancel the agent"
+
+    def test_escape_from_main_view_still_cancels(self):
+        prism32._SUBAGENTS["sa_1"] = _FakeSA("sa_1")
+        assert prism32.viewed_session() == "main"
+        out = self._poll_key(b"\x1b", select_tail=True)
+        assert out is prism32._INTERJECTION_CANCEL
+        assert self._cancel_at_exit

@@ -2,9 +2,13 @@
 Prism32 Chrome/Chromium Browser Plugin — /chrome and /chromium
 ==============================================================
 
-Real web browsing from inside the agent, driving the OPERATOR'S actual
-Chrome (or Chromium) session: same profile, same logins, same cookies —
-no re-auth. Built directly on the Chrome DevTools Protocol (CDP) over a
+Real web browsing from inside the agent.  By default it drives a
+SEPARATE automation Chrome window (its own throwaway profile:
+`chrome --user-data-dir=/tmp/prism32_chrome --new-window`) so the
+operator's everyday browsing — and their media playback — is never
+disturbed; an explicit user-data-dir=... (or window=current) opts into
+another session: same profile, same logins, same cookies — no re-auth.
+Built directly on the Chrome DevTools Protocol (CDP) over a
 WebSocket, speaking the wire protocol with pure stdlib sockets — NO
 websocket-client package, NO asyncio, NO event loops. This mirrors the
 firefox_browser plugin's architecture (command handlers PRINT results
@@ -55,6 +59,8 @@ COMMANDS USED (verified against Chrome's current protocol):
     Input.insertText        {"text"} — types into the FOCUSED element
     Input.dispatchKeyEvent  {"type": rawKeyDown|keyUp|char, "key", "code",
                              "windowsVirtualKeyCode", "text"}
+    DOM.setFileInputFiles   {"files": [abs paths], "nodeId"} — REAL file
+                            upload into <input type=file> (fox parity)
     Target.activateTarget / Target.closeTarget (also via HTTP above)
 
 ENABLE / COOKIES (mirrors the fox plugin's contract):
@@ -113,6 +119,24 @@ ENABLE_NOTICE = (
     "restore brings all your tabs back — nothing is lost). Save any "
     "unsaved work in Chrome, then press Enter (Ctrl-C to cancel).")
 
+# ── Separate automation window (never disturb the operator) ─────────
+# Browsing launches a SEPARATE Chrome instance on this throwaway
+# user-data-dir — `chrome --user-data-dir=/tmp/prism32_chrome
+# --new-window` — so the operator's everyday browser window is never
+# opened into, focused, or had tabs added to.  The isolated window can
+# be minimized or ignored at will.  (Also sidesteps Chrome >= 136
+# refusing --remote-debugging-port on the DEFAULT user-data-dir.)
+# The directory sits under the platform temp root
+# (tempfile.gettempdir()): /tmp/prism32_chrome on Linux, the per-user
+# temp dir on macOS/Windows.
+AUTOMATION_USER_DATA = os.path.join(tempfile.gettempdir(),
+                                    "prism32_chrome")
+
+# The question /chrome enable asks before any enable work.  'separate'
+# is recommended and the unattended default; 'current' is the old
+# behaviour (drives the operator's everyday Chrome).
+WINDOW_MODE_PROMPT = "Use separate automation window (recommended) or current browser?"
+
 # Marker comment in the patched user-level .desktop (idempotence guard).
 DESKTOP_MARKER = "# prism32-chrome"
 
@@ -148,6 +172,17 @@ KEY_EVENTS = {
     "arrowleft": ("ArrowLeft", "ArrowLeft", 37, ""),
     "right": ("ArrowRight", "ArrowRight", 39, ""),
     "arrowright": ("ArrowRight", "ArrowRight", 39, ""),
+    # parity with fox PUA_KEYS (shift/ctrl/alt/insert/...)
+    "shift": ("Shift", "ShiftLeft", 16, ""),
+    "control": ("Control", "ControlLeft", 17, ""),
+    "ctrl": ("Control", "ControlLeft", 17, ""),
+    "alt": ("Alt", "AltLeft", 18, ""),
+    "insert": ("Insert", "Insert", 45, ""),
+    "pause": ("Pause", "Pause", 19, ""),
+    "help": ("Help", "Help", 47, ""),
+    "clear": ("Clear", "NumpadClear", 12, ""),
+    "null": ("Unidentified", "", 0, ""),
+    "cancel": ("Cancel", "", 3, ""),
 }
 
 SEARCH_ENGINES = {
@@ -588,10 +623,28 @@ def _call(method, params=None):
     raise ChromeError("unreachable")
 
 
+# Runtime.evaluate only accepts an EXPRESSION at the top level, but the
+# scripts here are written function-body style ('var x = …; return x').
+# Statement-style scripts are wrapped in an IIFE so `return` is legal.
+_JS_STATEMENT_RE = re.compile(
+    r"\breturn\b|^\s*(?:var|let|const|if|for|while|do|function)\b")
+
+
+def _js_wrap(expression):
+    """IIFE-wrap function-body style scripts; plain expressions pass
+    through unchanged ('document.title' must keep working)."""
+    expr = (expression or "").strip()
+    if _JS_STATEMENT_RE.search(expr):
+        return "(function(){\n" + expr + "\n})()"
+    return expr
+
+
 def _js(expression):
-    """Synchronous JS via Runtime.evaluate; returns the plain value."""
+    """Synchronous JS via Runtime.evaluate; returns the plain value.
+    Accepts both function-body style ('return document.title') and a
+    plain expression ('document.title')."""
     res = _call("Runtime.evaluate",
-                {"expression": expression, "returnByValue": True,
+                {"expression": _js_wrap(expression), "returnByValue": True,
                  "awaitPromise": False})
     if isinstance(res, dict) and res.get("exceptionDetails"):
         det = res["exceptionDetails"]
@@ -688,6 +741,28 @@ def _dom_node_id(selector):
     return (res or {}).get("nodeId", 0) or 0
 
 
+def _is_file_input(selector):
+    """True when the first match of `selector` is an <input type=file>."""
+    return bool(_js(
+        "var el = document.querySelector(" + json.dumps(selector) + ");"
+        "return !!(el && el.type === 'file');"))
+
+
+def _upload_paths(text):
+    """Existing file path(s) from the type text: the whole text first
+    (paths may contain spaces), else whitespace/comma-split parts.
+    Returns [] when nothing on disk matches."""
+    text = (text or "").strip()
+    if not text:
+        return []
+    if os.path.isfile(text):
+        return [os.path.abspath(text)]
+    parts = [p for p in re.split(r"[\s,]+", text) if p]
+    if parts and all(os.path.isfile(p) for p in parts):
+        return [os.path.abspath(p) for p in parts]
+    return []
+
+
 def _wait_exists(selector, wait_sec=8.0):
     deadline = time.time() + max(0.0, wait_sec)
     while True:
@@ -745,35 +820,76 @@ def _pgrep(args):
 
 
 def _proc_comm(pid):
+    """Process name for `pid` ('' when unknown).  Linux: /proc/<pid>/comm.
+    macOS/BSD (no /proc): `ps -o ucomm=` — the short process name
+    ('Google Chrome', 'Google Chrome Helper (Renderer)', ...)."""
     try:
         with open(f"/proc/{pid}/comm", "r", encoding="utf-8",
                   errors="replace") as fh:
-                return fh.read().strip()
+            return fh.read().strip()
     except OSError:
+        pass
+    try:
+        out = subprocess.run(["ps", "-p", str(int(pid)), "-o", "ucomm="],
+                             capture_output=True, text=True,
+                             timeout=10).stdout
+    except (OSError, ValueError, subprocess.SubprocessError):
         return ""
+    return out.strip()
+
+
+def _chrome_main_comm(comm):
+    """True for a Chrome/Chromium MAIN-process name.  Linux comms are
+    'chrome'/'chromium'; macOS's is 'Google Chrome'.  Helper processes
+    ('Google Chrome Helper (Renderer)' etc., name possibly truncated by
+    ps) must never match."""
+    name = os.path.basename((comm or "").strip()).lower()
+    if not name or "helper" in name or name.startswith("google chrome "):
+        return False
+    return (name.startswith("chrome") or name.startswith("chromium")
+            or name.startswith("google-chrome") or name == "google chrome")
+
+
+def _chrome_main_pids():
+    """Pids of Chrome/Chromium MAIN processes (name-based, per-platform).
+    Linux: `pgrep chrome|chromium`.  macOS: `pgrep -x "Google Chrome"` /
+    `pgrep -x chromium` — helpers must never count."""
+    if sys.platform == "darwin":
+        pids = []
+        for name in ("Google Chrome", "Chromium", "chromium"):
+            pids += _pgrep(["-x", name])
+        return pids
+    return _pgrep(["chrome"]) + _pgrep(["chromium"])
 
 
 def _chrome_running():
-    """True if any Chrome/Chromium main process is running."""
+    """True if any Chrome/Chromium process is running.  Linux: pgrep by
+    name.  macOS: the MAIN-process names plus a `pgrep -f` match on the
+    .app bundle paths (Google Chrome.app / Chromium.app)."""
+    if sys.platform == "darwin":
+        return bool(_chrome_main_pids()
+                    or _pgrep(["-f", "--", "Google Chrome.app"])
+                    or _pgrep(["-f", "--", "Chromium.app"]))
     return bool(_pgrep(["chrome"]) or _pgrep(["chromium"]))
 
 
 def _chrome_pids_for_cmdline(pattern):
     """Chrome MAIN-process pids whose command line contains `pattern`
     (e.g. a --user-data-dir path) — shells and this REPL mentioning the
-    path are excluded via the comm check."""
+    path are excluded via the comm check.  The '--' guard keeps a
+    pattern that starts with '-' from being eaten as a pgrep option."""
     me, parent = os.getpid(), os.getppid()
     pids = []
     for pid in _pgrep(["-f", "--", pattern]):
         if pid in (me, parent):
             continue
-        comm = _proc_comm(pid)
-        if comm.startswith("chrome") or comm.startswith("chromium"):
+        if _chrome_main_comm(_proc_comm(pid)):
             pids.append(pid)
     return pids
 
 
 def _pid_gone(pid):
+    """True when pid no longer exists OR is a zombie."""
     try:
         os.kill(pid, 0)
     except OSError:
@@ -784,24 +900,43 @@ def _pid_gone(pid):
         tail = stat[stat.rindex(b")") + 2:]
         return tail.startswith(b"Z")
     except (OSError, ValueError):
+        pass
+    # macOS/BSD: no /proc — ps reports 'Z' (zombie) / 'X' (dead) while
+    # the entry lingers.
+    try:
+        out = subprocess.run(["ps", "-p", str(int(pid)), "-o", "state="],
+                             capture_output=True, text=True,
+                             timeout=10).stdout
+    except (OSError, ValueError, subprocess.SubprocessError):
         return False
+    state = out.strip()
+    return state.startswith("Z") or state.startswith("X")
 
 
 def _graceful_close_chrome(pattern=None):
     """SIGTERM Chrome and wait for a CLEAN exit (never SIGKILL — Chrome
     saves the session on SIGTERM, which is what makes the enable restart
-    tab-safe). pattern=None -> every Chrome/Chromium via pkill; a
+    tab-safe). pattern=None -> every Chrome/Chromium main process
+    (Linux: `pkill -TERM chrome|chromium`; macOS: SIGTERM to the MAIN
+    pids — name-based pkill there matches bundle helpers too); a
     pattern -> only matching instances. Returns True when all exited."""
     if pattern is None:
-        ok = False
-        for pat in ("chrome", "chromium"):
-            try:
-                subprocess.run(["pkill", "-TERM", pat], timeout=10)
-                ok = True
-            except (OSError, subprocess.SubprocessError) as exc:
-                print(f"chrome: could not signal {pat}: {exc}")
-        if not ok:
-            return False
+        if sys.platform == "darwin":
+            for pid in _chrome_main_pids():
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+        else:
+            ok = False
+            for pat in ("chrome", "chromium"):
+                try:
+                    subprocess.run(["pkill", "-TERM", pat], timeout=10)
+                    ok = True
+                except (OSError, subprocess.SubprocessError) as exc:
+                    print(f"chrome: could not signal {pat}: {exc}")
+            if not ok:
+                return False
         time.sleep(0.3)
     else:
         for pid in _chrome_pids_for_cmdline(pattern):
@@ -813,8 +948,7 @@ def _graceful_close_chrome(pattern=None):
     deadline = time.time() + TERM_WAIT_SEC
     while time.time() < deadline:
         if pattern is None:
-            alive = [p for p in (_pgrep(["chrome"]) + _pgrep(["chromium"]))
-                     if not _pid_gone(p)]
+            alive = [p for p in _chrome_main_pids() if not _pid_gone(p)]
         else:
             alive = [p for p in _chrome_pids_for_cmdline(pattern)
                      if not _pid_gone(p)]
@@ -830,6 +964,22 @@ def _graceful_close_chrome(pattern=None):
 
 
 def _chrome_binary():
+    """Find the Chrome/Chromium binary — macOS .app bundles first, then
+    Linux names on PATH, then Windows-ish fixed paths."""
+    # macOS .app bundles
+    if sys.platform == "darwin":
+        for p in ("/Applications/Google Chrome.app/Contents/MacOS/"
+                  "Google Chrome",
+                  os.path.expanduser(
+                      "~/Applications/Google Chrome.app/Contents/MacOS/"
+                      "Google Chrome"),
+                  "/Applications/Chromium.app/Contents/MacOS/Chromium",
+                  os.path.expanduser(
+                      "~/Applications/Chromium.app/Contents/MacOS/Chromium"),
+                  "/Applications/Google Chrome Canary.app/Contents/MacOS/"
+                  "Google Chrome Canary"):
+            if os.path.exists(p):
+                return p
     for name in ("google-chrome", "google-chrome-stable", "chromium",
                  "chromium-browser", "chrome"):
         path = shutil.which(name)
@@ -843,7 +993,113 @@ def _chrome_binary():
     return "google-chrome"
 
 
+def _app_bundle_for(binary):
+    """'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' ->
+    '/Applications/Google Chrome.app'; '' when the binary is not inside
+    an .app bundle.  Pure string logic (no filesystem access)."""
+    if not binary:
+        return ""
+    parts = binary.split("/")
+    for i, comp in enumerate(parts):
+        if comp.endswith(".app"):
+            return "/".join(parts[:i + 1])
+    return ""
+
+
+def _macos_open_cmd(argv):
+    """macOS launch command for `argv`, or None when the binary must be
+    exec'd directly.  A bundle binary is started through LaunchServices
+    — `open -na <App.app> --args ...` — so the flags reach Chrome
+    exactly like a Dock click with args (and a new instance is
+    guaranteed even when another Chrome runs); the bare default-profile
+    enable relaunch (no --user-data-dir) uses `open -a`.  Returns None
+    for headless runs (SSH/automation — no LaunchServices) and for
+    binaries outside an .app bundle."""
+    if not argv:
+        return None
+    if any(a == "--headless" or a.startswith("--headless")
+           for a in argv):
+        return None
+    app = _app_bundle_for(argv[0])
+    if not app:
+        return None
+    flags = list(argv[1:])
+    if ("--new-instance" in flags or "--new-window" in flags
+            or any(a == "--user-data-dir" or a.startswith("--user-data-dir=")
+                   for a in flags)):
+        return ["open", "-na", app, "--args"] + flags
+    return ["open", "-a", app, "--args"] + flags
+
+
+class _OpenLaunchHandle:
+    """Popen-shaped handle for a macOS `open` launch.  `open` exits
+    immediately while the browser is still starting, so `.poll()` must
+    NOT report 'gone' before the browser shows up — the attach loop's
+    early-give-up check would otherwise abort a perfectly good launch.
+    `.pid` is the browser's real main-process pid once one exists."""
+
+    def __init__(self, opener, find_pids):
+        self._opener = opener
+        self._find_pids = find_pids
+        self._seen = False
+
+    @property
+    def pid(self):
+        pids = self._find_pids()
+        if pids:
+            self._seen = True
+            return max(pids)
+        return self._opener.pid if self._opener is not None else 0
+
+    def poll(self):
+        pids = self._find_pids()
+        if pids:
+            self._seen = True
+            return None            # browser alive — keep waiting
+        # Never seen it: still starting (give the attach loop its full
+        # budget).  Seen it before and now gone: report the exit.
+        return 0 if self._seen else None
+
+
 def _spawn_chrome(argv):
+    """Detach-launch Chrome (new session: it survives the REPL).
+    macOS: launch the .app bundle via `open` (see _macos_open_cmd) so
+    startup matches a Dock launch; falls back to direct exec when `open`
+    cannot run the app (or the binary is not in a bundle / headless)."""
+    if sys.platform == "darwin":
+        cmd = _macos_open_cmd(argv)
+        if cmd is not None:
+            user_data = None
+            for i, a in enumerate(argv):
+                if a.startswith("--user-data-dir="):
+                    user_data = a[len("--user-data-dir="):]
+                elif a == "--user-data-dir" and i + 1 < len(argv):
+                    user_data = argv[i + 1]
+
+            def find_pids(user_data=user_data):
+                if user_data:
+                    return (_chrome_pids_for_cmdline(user_data)
+                            or _chrome_main_pids())
+                return _chrome_main_pids()
+
+            try:
+                opener = subprocess.Popen(
+                    cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL, start_new_session=True)
+            except OSError as exc:
+                print(f"chrome: `open` launch failed ({exc}) — "
+                      f"falling back to direct launch")
+            else:
+                try:
+                    opener.wait(timeout=5)   # `open` exits right away
+                except subprocess.TimeoutExpired:
+                    pass
+                if getattr(opener, "returncode", 0) not in (0, None):
+                    print(f"chrome: `open` exited "
+                          f"{opener.returncode} — falling back to "
+                          f"direct launch")
+                else:
+                    return _OpenLaunchHandle(opener, find_pids)
     try:
         return subprocess.Popen(
             argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -853,7 +1109,7 @@ def _spawn_chrome(argv):
         return None
 
 
-def _wait_attach(target_id=None, timeout=25.0, proc=None):
+def _wait_attach(target_id=None, timeout=60.0, proc=None):
     """Poll until the CDP endpoint answers; sets _CONN. True/False."""
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -1034,14 +1290,66 @@ def _print_real_session_hint():
 
 # ── Command bodies (each PRINTS its result, returns None) ──────────
 
+# ── Window-mode plumbing (separate automation window vs current) ────
+
+_WINDOW_CHOICES = {
+    "1": "separate", "separate": "separate", "automation": "separate",
+    "auto": "separate", "window": "separate", "new": "separate",
+    "2": "current", "current": "current", "browser": "current",
+    "default": "current", "user": "current", "main": "current",
+}
+
+
+def _parse_window_choice(text):
+    """'separate|automation|window' (or 1) / 'current|browser' (or 2)
+    -> the canonical mode; None when unrecognized."""
+    return _WINDOW_CHOICES.get((text or "").strip().lower())
+
+
+def _prompt_window_mode():
+    """The enable-flow question: separate automation window (recommended)
+    or the operator's current browser?  Interactive stdin reads an
+    answer (re-asking on garbage); non-interactive contexts show the
+    prompt and default to the RECOMMENDED separate window so the
+    operator's everyday browsing is never disturbed."""
+    print(WINDOW_MODE_PROMPT)
+    print("  1. Separate automation window (recommended)")
+    print("  2. Current browser")
+    if not sys.stdin.isatty():
+        print("  (stdin is not interactive — defaulting to 1. Separate "
+              "automation window (recommended); pass "
+              "window=separate|current to choose otherwise)")
+        return "separate"
+    while True:
+        try:
+            answer = input("window [1-2]: ")
+        except (EOFError, OSError):
+            print("  (no answer — defaulting to 1. Separate automation "
+                  "window (recommended))")
+            return "separate"
+        choice = _parse_window_choice(answer)
+        if choice is not None:
+            return choice
+        print("  please answer 1 or 2 (Separate automation window "
+              "(recommended) / Current browser)")
+
+
 def _chrome_start(rest):
     """Attach to a running CDP port, else launch Chrome with
-    --remote-debugging-port. NEVER closes Chrome."""
+    --remote-debugging-port. NEVER closes Chrome.
+
+    With no user-data-dir argument this launches the SEPARATE
+    automation window on the throwaway AUTOMATION_USER_DATA profile —
+    `chrome --user-data-dir=/tmp/prism32_chrome --new-window` — so the
+    operator's everyday browser window is never disturbed.  An explicit
+    user-data-dir=<path> (or window=current) is the opt-in to driving
+    another profile."""
     global _CONN, _LAUNCH_PID
     tokens = rest.split()
     port = None
     user_data = None
     gui = None
+    mode = None
     i = 0
     while i < len(tokens):
         tok = tokens[i]
@@ -1052,13 +1360,30 @@ def _chrome_start(rest):
             port = int(tok[5:])
         elif tok.startswith("user-data-dir="):
             user_data = tok[len("user-data-dir="):]
+        elif tok.startswith("window=") or tok.startswith("mode="):
+            mode = _parse_window_choice(tok.split("=", 1)[1])
+            if mode is None:
+                print(f"chrome: bad window mode '{tok.split('=', 1)[1]}' — "
+                      "use window=separate|current")
+                return
+        elif tok == "current":
+            mode = "current"
+        elif tok in ("separate", "automation", "auto"):
+            mode = "separate"
         elif tok in ("headless", "gui", "visible"):
             gui = tok in ("gui", "visible")
         else:
             print(f"chrome: unexpected argument '{tok}' (usage: /chrome "
-                  "start [port=N] [user-data-dir=<path>] [gui|headless])")
+                  "start [port=N] [user-data-dir=<path>] "
+                  "[window=separate|current] [gui|headless])")
             return
         i += 1
+
+    # No user-data-dir (and no window=current) = the separate automation
+    # window — never the operator's default profile.
+    use_automation = user_data is None and mode != "current"
+    if use_automation:
+        user_data = AUTOMATION_USER_DATA
 
     with _LOCK:
         _close_conn()
@@ -1075,7 +1400,7 @@ def _chrome_start(rest):
         except ChromeError:
             _close_conn()
 
-    if _chrome_running():
+    if not use_automation and _chrome_running():
         print("chrome: Chrome is running without the debugging port — "
               "run `/chrome enable` (one-time; tabs are restored)")
         return
@@ -1083,8 +1408,15 @@ def _chrome_start(rest):
     launch_port = port if port is not None else _default_port()
     argv = [_chrome_binary(), f"--remote-debugging-port={launch_port}",
             "--remote-allow-origins=*"]
-    if user_data:
-        argv += ["--user-data-dir", user_data]
+    if use_automation:
+        # SEPARATE AUTOMATION WINDOW: its own throwaway profile, its own
+        # window — the operator's everyday Chrome is never touched.
+        # --user-data-dir=/tmp/prism32_chrome --new-window (also the
+        # documented workaround for Chrome >= 136 blocking the debug
+        # port on the DEFAULT user-data-dir).
+        argv += [f"--user-data-dir={AUTOMATION_USER_DATA}", "--new-window"]
+    elif user_data:
+        argv += [f"--user-data-dir={user_data}", "--new-window"]
     if gui is False:
         argv += ["--headless=new"]
 
@@ -1099,7 +1431,7 @@ def _chrome_start(rest):
     if not attached:
         _close_conn()
         print(f"chrome: could not reach the CDP port {launch_port} after "
-              "25s. If this Chrome (>= 136) blocks --remote-debugging-port "
+              "60s. If this Chrome (>= 136) blocks --remote-debugging-port "
               "on the default profile, run /chrome enable for the honest "
               "manual steps.")
         return
@@ -1112,15 +1444,85 @@ def _chrome_start(rest):
     _print_real_session_hint()
 
 
+def _chrome_enable_separate(port=None, gui=None):
+    """Enable control in the SEPARATE automation window —
+    `chrome --user-data-dir=/tmp/prism32_chrome --new-window`.  This
+    flow NEVER closes the operator's everyday Chrome, NEVER patches
+    their launcher, and NEVER opens a tab in their window: it only
+    launches (or attaches to) the isolated instance the operator can
+    minimize or ignore."""
+    global _LAUNCH_PID
+    user_data = AUTOMATION_USER_DATA
+
+    # An automation instance is already running: attach to it (and only
+    # to it — a live CDP on some other profile is not ours).
+    if _chrome_pids_for_cmdline(user_data):
+        with _LOCK:
+            _close_conn()
+            try:
+                _connect()
+                _write_state(_default_port(),
+                             _LAUNCH_PID or _read_state().get("pid"),
+                             user_data)
+                _update_state(enabled=True, window="separate")
+                print(f"chrome: separate automation window already "
+                      f"enabled — attached on port {_default_port()}")
+                _print_status_body()
+                print("  this is a SEPARATE window — minimize or ignore "
+                      "it; your everyday Chrome was not touched")
+                return
+            except ChromeError:
+                _close_conn()
+
+    launch_port = port if port is not None else _default_port()
+    argv = [_chrome_binary(), f"--remote-debugging-port={launch_port}",
+            "--remote-allow-origins=*",
+            f"--user-data-dir={AUTOMATION_USER_DATA}", "--new-window"]
+    if gui is False:
+        argv += ["--headless=new"]
+    if launch_port != _default_port():
+        _update_state(port=launch_port)
+
+    proc = _spawn_chrome(argv)
+    if proc is None:
+        return
+    print(f"chrome: launching the separate automation window: "
+          f"{' '.join(argv[1:])} (pid {proc.pid}); waiting for port "
+          f"{launch_port}...")
+    attached = _wait_attach(proc=proc)
+    if not attached:
+        _close_conn()
+        print(f"chrome: the automation window did not answer on port "
+              f"{launch_port} within 60s. Your everyday Chrome was NOT "
+              "touched. Retry /chrome enable window=separate.")
+        return
+    _LAUNCH_PID = proc.pid
+    _write_state(launch_port, proc.pid, user_data)
+    _update_state(enabled=True, window="separate")
+    print(f"chrome: separate automation window ready on port "
+          f"{launch_port} (pid {proc.pid})")
+    _print_status_body()
+    print("  this is a SEPARATE window — minimize or ignore it; your "
+          "everyday Chrome was never closed, focused, or modified. "
+          "(launcher NOT patched — it does not need to be)")
+
+
 def _chrome_enable(rest):
-    """/chrome enable — the ONE-TIME permanent enable. The ONLY flow
-    that ever closes Chrome, and it does so exactly once, gracefully."""
+    """/chrome enable — asks "Use separate automation window
+    (recommended) or current browser?" first (window=separate|current
+    skips the question).  'separate' (recommended; the 'now' default)
+    NEVER closes Chrome and NEVER patches the launcher: it launches/
+    attaches the isolated automation window on AUTOMATION_USER_DATA.
+    'current' is the ONE-TIME permanent enable of the everyday browser —
+    the ONLY flow that ever closes Chrome, and it does it exactly once,
+    gracefully."""
     global _LAUNCH_PID
     tokens = rest.split()
     port = None
     user_data = None
     gui = None
     now = False
+    window_sel = None
     i = 0
     while i < len(tokens):
         tok = tokens[i]
@@ -1133,13 +1535,39 @@ def _chrome_enable(rest):
             port = int(tok[5:])
         elif tok.startswith("user-data-dir="):
             user_data = tok[len("user-data-dir="):]
+        elif tok.startswith("window=") or tok.startswith("mode="):
+            raw = tok.split("=", 1)[1]
+            window_sel = _parse_window_choice(raw)
+            if window_sel is None:
+                print(f"chrome: bad window mode '{raw}' — use "
+                      "window=separate|current")
+                return
         elif tok in ("headless", "gui", "visible"):
             gui = tok in ("gui", "visible")
         else:
             print(f"chrome: unexpected argument '{tok}' (usage: /chrome "
-                  "enable [now] [port=N] [user-data-dir=<path>])")
+                  "enable [now] [port=N] [user-data-dir=<path>] "
+                  "[window=separate|current])")
             return
         i += 1
+
+    # WINDOW MODE: "Use separate automation window (recommended) or
+    # current browser?" — explicit window= wins; 'now' (automation)
+    # defaults to the RECOMMENDED separate window; interactive stdin
+    # asks.  'separate' never closes Chrome and never patches the
+    # launcher: it just runs the isolated AUTOMATION_USER_DATA instance.
+    mode = window_sel
+    if mode is None:
+        if now:
+            print("chrome: unattended ('now') — defaulting to 1. "
+                  "Separate automation window (recommended) (pass "
+                  "window=separate|current to choose otherwise)")
+            mode = "separate"
+        else:
+            mode = _prompt_window_mode()
+    if mode == "separate":
+        _chrome_enable_separate(port, gui)
+        return
 
     # (a) Already live? Attach + persist.
     with _LOCK:
@@ -1230,7 +1658,7 @@ def _chrome_enable(rest):
     else:
         _close_conn()
         print(f"chrome: Chrome {verb}, but the CDP port {launch_port} did "
-              "not answer within 25s. NOTE: Chrome >= 136 refuses "
+              "not answer within 60s. NOTE: Chrome >= 136 refuses "
               "--remote-debugging-port on the DEFAULT user-data-dir. "
               "Honest alternatives: (1) run Chrome with "
               "--user-data-dir=<copy of your profile> so cookies still "
@@ -1393,7 +1821,7 @@ def _chrome_read(rest):
     print(f"\n[page text: {len(body)} chars total, showing ~{cap}]")
 
 
-_FIND_MODES = ("text", "count", "href", "value")
+_FIND_MODES = ("text", "count", "href", "value", "html")
 
 
 def _chrome_find(rest):
@@ -1407,7 +1835,7 @@ def _chrome_find(rest):
         words = tail.split()
         if not words:
             print("chrome: usage: /chrome find <css> "
-                  "[text|count|href|value]")
+                  "[text|count|href|value|html]")
             return
         if len(words) >= 2 and words[-1].lower() in _FIND_MODES:
             mode = words[-1].lower()
@@ -1417,10 +1845,10 @@ def _chrome_find(rest):
             mode = "text"
     if not sel:
         print("chrome: usage: /chrome find <css> "
-              "[text|count|href|value]")
+              "[text|count|href|value|html]")
         return
     if mode not in _FIND_MODES:
-        print(f"chrome: unknown mode '{mode}' (use text|count|href|value)")
+        print(f"chrome: unknown mode '{mode}' (use text|count|href|value|html)")
         return
     result = _js(
         "var els = document.querySelectorAll(" + json.dumps(sel) + ");"
@@ -1430,10 +1858,12 @@ def _chrome_find(rest):
         "  var e = els[i];"
         "  if (mode == 'href') out.push(e.href || '');"
         "  else if (mode == 'value') out.push(e.value || '');"
+        "  else if (mode == 'html') out.push(e.outerHTML || '');"
         "  else out.push(e.textContent || '');"
         "}"
         "return [els.length, out];")
-    count, sample = result if isinstance(result, list) else (0, [])
+    count, sample = (result if isinstance(result, (list, tuple))
+                     and len(result) == 2 else (0, []))
     print(f"chrome: {count} match{'es' if count != 1 else ''} for '{sel}'")
     for idx, item in enumerate(sample, 1):
         print(f"  {idx}. {_trim(str(item))}")
@@ -1501,6 +1931,58 @@ def _chrome_click(rest):
     print(f"  url:    {_page_url()}")
 
 
+def _chrome_hover(rest):
+    """hover <css> [n] — move the mouse over the nth match (1-based).
+    Fires real CDP mouseMoved events at the element's box-model center
+    (hover menus/tooltips react to these)."""
+    _require_conn()
+    quoted, tail = _split_quoted(rest)
+    n = 1
+    words = tail.split()
+    if quoted is not None:
+        sel = quoted
+        if len(words) > 1:
+            print("chrome: usage: /chrome hover <css> [n]  (n is 1-based)")
+            return
+        if words:
+            try:
+                n = int(words[0])
+            except ValueError:
+                print(f"chrome: n must be a number, got '{words[0]}'")
+                return
+    else:
+        if not words:
+            print("chrome: usage: /chrome hover <css> [n]  (n is 1-based)")
+            return
+        try:
+            n = int(words[-1])
+            sel = tail.rsplit(None, 1)[0]
+        except ValueError:
+            sel = tail
+            n = 1
+    if not sel:
+        print("chrome: usage: /chrome hover <css> [n]  (n is 1-based)")
+        return
+    if not _wait_exists(sel, wait_sec=10.0):
+        print(f"chrome: no element matches '{sel}' after 10s")
+        return
+    count = _js("return document.querySelectorAll("
+                + json.dumps(sel) + ").length;") or 0
+    if count < n or n < 1:
+        print(f"chrome: only {count} element(s) match '{sel}' — cannot "
+              f"hover match {n}")
+        return
+    center = _element_center(sel, n)
+    if center is None:
+        print(f"chrome: cannot locate match {n} of '{sel}' for hover")
+        return
+    x, y = center
+    _call("Input.dispatchMouseEvent",
+          {"type": "mouseMoved", "x": x, "y": y, "button": "none",
+           "buttons": 0})
+    print(f"chrome: hovered '{sel}' (match {n} of {count})")
+
+
 def _chrome_type(rest):
     _require_conn()
     rest = rest or ""
@@ -1527,6 +2009,24 @@ def _chrome_type(rest):
     text = text or ""
     if not _wait_exists(sel, wait_sec=8.0):
         print(f"chrome: no element matches '{sel}'")
+        return
+    # File inputs: native upload via DOM.setFileInputFiles (parity with
+    # /fox type, where ElementSendKeys carries the real filesystem path).
+    if _is_file_input(sel):
+        paths = _upload_paths(text)
+        if not paths:
+            print(f"chrome: '{sel}' is a file input — give an existing "
+                  f"file path: /chrome type {sel} -- /path/to/file")
+            return
+        node = _dom_node_id(sel)
+        if not node:
+            print(f"chrome: no element matches '{sel}'")
+            return
+        _call("DOM.setFileInputFiles", {"files": paths, "nodeId": node})
+        value = _js("var el = document.querySelector(" + json.dumps(sel) + "); "
+                    "return el ? el.value : null;")
+        print(f"chrome: uploaded {len(paths)} file(s) into '{sel}' — "
+              f"value now: {_trim(str(value), 300)}")
         return
     # Focus + clear (Input.insertText types into the FOCUSED element).
     ok = _js(
@@ -1636,12 +2136,32 @@ def _chrome_shot(rest):
     _require_conn()
     tokens = rest.split()
     name = None
+    view = False
     for tok in tokens:
-        if re.fullmatch(r"[A-Za-z0-9_\-]+", tok) and name is None:
+        if tok.lower() in ("view", "viewport"):
+            view = True
+        elif name is None and re.fullmatch(r"[A-Za-z0-9_\-]+", tok):
             name = tok
     if name is None:
         name = "shot_" + time.strftime("%Y%m%d_%H%M%S")
-    res = _call("Page.captureScreenshot", {"format": "png"})
+    if view:
+        # viewport-only capture
+        res = _call("Page.captureScreenshot", {"format": "png"})
+    else:
+        # full page by default (parity: /fox shot takes `full: not view`)
+        params = {"format": "png", "captureBeyondViewport": True}
+        try:
+            metrics = _call("Page.getLayoutMetrics", {}) or {}
+            size = (metrics.get("cssContentSize")
+                    or metrics.get("contentSize") or {})
+            if size.get("width") and size.get("height"):
+                params["clip"] = {"x": 0, "y": 0,
+                                  "width": float(size["width"]),
+                                  "height": float(size["height"]),
+                                  "scale": 1}
+        except (ChromeError, TypeError, ValueError):
+            pass
+        res = _call("Page.captureScreenshot", params)
     b64 = (res or {}).get("data", "")
     try:
         raw = base64.b64decode(b64)
@@ -1681,11 +2201,10 @@ def _chrome_tab(rest):
     target = targets[n - 1]
     with _LOCK:
         _close_conn()
-        try:
-            _call("Target.activateTarget",
-                  {"targetId": target.get("id")})
-        except ChromeError:
-            pass
+        # NO Target.activateTarget here: activating raises/focuses the
+        # window and would steal the operator's focus (their video
+        # playback suffered for it).  The CDP connection re-attaches to
+        # the target without touching the OS window focus.
         _connect(target.get("id"))
     print(f"chrome: switched to tab {n}: {_page_title()}")
     print(f"  url: {_page_url()}")
@@ -1808,9 +2327,18 @@ def _chrome_help(rest):
 
 _USAGE = """chrome browser commands (/chrome or /chromium):
   enable [now] [port=N] [user-data-dir=<path>]
-                              ONE-TIME permanent enable. If Chrome is
-                              already controllable: 'already enabled' +
-                              attach. If Chrome is running without the
+         [window=separate|current]
+                              asks 'Use separate automation window
+                              (recommended) or current browser?' —
+                              separate (the recommended default) runs
+                              the ISOLATED automation window (chrome
+                              --user-data-dir=/tmp/prism32_chrome
+                              --new-window) and never closes or
+                              modifies your everyday browser. 'current'
+                              is the ONE-TIME permanent enable of your
+                              real browser: if it is already
+                              controllable: 'already enabled' + attach;
+                              if Chrome is running without the
                               debugging port: asks (Enter) for ONE
                               graceful restart — session restore brings
                               your tabs back — then relaunches it with
@@ -1820,28 +2348,40 @@ _USAGE = """chrome browser commands (/chrome or /chromium):
                               No other /chrome command ever closes
                               Chrome. NOTE: Chrome >= 136 blocks the
                               debugging port on the DEFAULT profile —
-                              enable prints honest manual steps then.
-  start [port=N] [user-data-dir=<path>] [gui|headless]
-                              attach to a running CDP port (your
-                              cookies/sessions apply), else launch
-                              Chrome with the debugging port. If Chrome
-                              runs WITHOUT the port it just says to run
-                              /chrome enable once.
+                              the separate window sidesteps this.
+  start [port=N] [user-data-dir=<path>]
+         [window=separate|current] [gui|headless]
+                              attach to a running CDP port, else
+                              launch Chrome. NO user-data-dir = the
+                              SEPARATE automation window on its own
+                              throwaway profile (chrome
+                              --user-data-dir=/tmp/prism32_chrome
+                              --new-window) — your everyday window is
+                              never disturbed. window=current / an
+                              explicit user-data-dir= opts into another
+                              profile.
   status                      honest connection report (url/title/pid)
   open <url>                  navigate; waits for load; prints url+title
   back | forward | reload | stop load
   url | title                 current page URL / title
   text [css]                  page (or element) innerText, ~3000 char cap
   read [max_chars]            page text with a smart head+tail cap
-  find <css> [text|count|href|value]
+  find <css> [text|count|href|value|html]
                               count + first matches
   click <css> [n]             click nth match (1-based) via CDP mouse
                               events at the element's box-model center
-  type <css> [--] <text...>   clear the field, then type (Input.insertText)
+  hover <css> [n]             move the mouse over the nth match (1-based)
+                              — real CDP mouseMoved at its center (hover
+                              menus/tooltips react)
+  type <css> [--] <text...>   clear the field, then type (Input.insertText);
+                              on <input type=file> the text is a file
+                              path and uploads the real file
+                              (DOM.setFileInputFiles)
   key <Enter|Tab|Esc|...>     send one key to the page
   scroll <down|up|top|bottom|px> [amount]
   js <script>                 sync JS; prints the returned value
-  shot [name]                 screenshot -> ~/.prism32/chrome/<name>.png
+  shot [name] [view]          screenshot -> ~/.prism32/chrome/<name>.png
+                              (full page by default; 'view' = viewport only)
   tabs                        list tabs (current tab marked *)
   tab <n>                     switch to tab n (1-based)
   closetab <n>                close tab n, land on a neighbour
@@ -1876,6 +2416,7 @@ _SUBCOMMANDS = {
     "read": _chrome_read,
     "find": _chrome_find,
     "click": _chrome_click,
+    "hover": _chrome_hover,
     "type": _chrome_type,
     "key": _chrome_key,
     "scroll": _chrome_scroll,
@@ -1919,19 +2460,26 @@ def cmd_chrome(args_str, history, cmd_log):
 # ── Registration ─────────────────────────────────────────────────────
 
 ADVERTISEMENT = (
-    "[chrome_browser] /chrome — remote-control the operator's REAL "
-    "Chrome/Chromium over the DevTools Protocol (their profile's "
-    "logins/cookies apply when attaching to their running Chrome — no "
-    "re-authentication needed). Run /chrome status first: it reports the "
-    "honest connection state. ONE-TIME setup: /chrome enable attaches if "
-    "possible, else restarts Chrome ONCE (gracefully — session restore "
-    "brings every tab back) and patches the launcher; after that /chrome "
-    "start just attaches, and NO command ever closes tabs or Chrome "
-    "outside that one enable restart. Commands mirror /fox: /chrome open "
+    "[chrome_browser] /chrome — remote-control Chrome/Chromium over the "
+    "DevTools Protocol. Browsing runs in a SEPARATE automation window "
+    "on its own throwaway profile (chrome --user-data-dir=/tmp/"
+    "prism32_chrome --new-window) — your everyday browser window is "
+    "never opened into, focused, or disturbed (minimize/ignore the "
+    "automation window at will; window=current / user-data-dir=... "
+    "opts into another profile's logins/cookies). Run /chrome status "
+    "first: it reports the honest connection state. ONE-TIME setup: "
+    "/chrome enable asks 'Use separate automation window (recommended) "
+    "or current browser?'; the recommended separate mode just launches "
+    "the isolated window and NEVER closes or modifies your everyday "
+    "browser; 'current' enables your real browser (attaches if "
+    "possible, else restarts Chrome ONCE gracefully — session restore "
+    "brings every tab back — and patches the launcher). Tab switches "
+    "never steal focus. Commands mirror /fox: /chrome open "
     "<url>, /chrome back|forward|reload|stop, /chrome url, /chrome title, "
     "/chrome text [css], /chrome read [max_chars], /chrome find <css> "
-    "[text|count|href|value], /chrome click <css> [n] (1-based), /chrome "
-    "type <css> <text>, /chrome key <Enter|Tab|Esc>, /chrome scroll "
+    "[text|count|href|value|html], /chrome click <css> [n] (1-based), /chrome "
+    "hover <css> [n], /chrome type <css> <text>, /chrome key <Enter|Tab|Esc>, "
+    "/chrome scroll "
     "<down|up|top|bottom|px>, /chrome js <script>, /chrome shot [name], "
     "/chrome tabs, /chrome tab <n>, /chrome closetab <n>, /chrome wait "
     "<css> [sec], /chrome search <engine> <query>, /chrome stop. Output "
