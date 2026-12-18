@@ -172,11 +172,15 @@ def test_bare_swarm_empty_case(capsys):
         env.close()
 
 
-def test_bare_swarm_merges_configured_providers(capsys):
+def test_bare_swarm_merges_configured_providers(capsys, monkeypatch):
     """No scan hits → already-configured providers (config.json) still
     form the swarm; the current provider is the default main."""
     env = _Env()
     try:
+        # configured providers must pass the AI-ness check to join —
+        # stub the validator (the fake domains serve nothing).
+        monkeypatch.setattr(prism32, "_validate_ai_endpoint",
+                            lambda base, key="", timeout=4: (True, "m"))
         _reg("cloudy", "https://api.cloud.example/v1", "cm")
         Config.set_provider_entry("cloudy", api_base="https://api.cloud.example/v1",
                                   model="cm")
@@ -198,11 +202,13 @@ def test_bare_swarm_merges_configured_providers(capsys):
         env.close()
 
 
-def test_bare_swarm_uses_keyed_registry_provider(capsys):
+def test_bare_swarm_uses_keyed_registry_provider(capsys, monkeypatch):
     """A keyed registry row (cloud provider with a stored key, no scan)
     qualifies for the swarm even without a config.json entry."""
     env = _Env()
     try:
+        monkeypatch.setattr(prism32, "_validate_ai_endpoint",
+                            lambda base, key="", timeout=4: (True, "km"))
         _reg("keyed", "https://keyed.example/v1", "km", key="sk-9")
         Config.PROVIDER = ""
         members = cmd_swarm("", input_fn=ScriptedInput([]), scan_fn=lambda: [])

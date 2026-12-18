@@ -551,6 +551,29 @@ _INTERJECTION_ESCAPE_BUF = ""
 _INTERJECTION_HISTORY = []
 _INTERJECTION_HISTORY_IDX = -1
 _INTERJECTION_SAVED_BUF = ""
+# ── Lone-Escape deferral (user report 2026-12: "left/right tabs to view
+# subagent windows don't work over SSH") ─────────────────────────────
+# An arrow key sends 3 bytes (\x1b [ D). Over SSH those bytes can arrive
+# split across reads, so the first read delivers a lone \x1b that looks
+# exactly like a standalone Escape press. Resolving it after a 50ms guess
+# fired spurious cancels and typed the late [C/[D tail into the interject
+# buffer as junk (which permanently disabled arrow browsing, since
+# arrows edit the buffer once it is non-empty). Instead, a possibly-lone
+# ESC is parked for this window; any tail arriving inside it completes as
+# a sequence, and only a truly tail-less ESC resolves to the Escape
+# action. tmux's escape-time default is 500ms, vim's ttimeoutlen 100ms —
+# 300ms sits between and still feels instant for a deliberate ESC press.
+_INTERJECTION_ESC_AT = 0.0           # monotonic time a pending lone ESC was seen
+_INTERJECTION_ESC_RESOLVED_AT = 0.0  # when a pending ESC was resolved (tail grace)
+_ESC_LONE_WINDOW = 0.30             # seconds to wait for a sequence tail
+_ESC_TAIL_GRACE = 1.0                # swallow orphan tails this long after resolve
+# A complete CSI/SS3 tail ([D, [C, [3~, OD, …) at the start of a chunk and
+# followed by end-of-chunk or another ESC — the remnant of a split
+# keystroke whose leading ESC was already resolved as lone. Swallowed so
+# it is never typed as junk; it must not navigate (the keystroke was
+# already settled as an Escape).
+_CSI_TAIL_RE = re.compile(
+    rb'^\[[0-9;:<=>?]*[\x40-\x7e](?=\x1b|$)|^O[\x40-\x7e](?=\x1b|$)')
 _INTERJECTION_CANCEL = object()
 AGENT_CANCELLED_RESPONSE = "[CANCELLED] Agent stopped by Escape"
 RESPONSE_BUDGET_EXHAUSTED = "[BUDGET EXHAUSTED] reasoning consumed the entire response budget before any content was produced"
@@ -5891,11 +5914,22 @@ def cmd_provider_autoscan(input_fn=input, scan_fn=None, models_fn=None):
     for d in found:
         if not d.get("api_base"):
             continue
+        _scan_model = (d.get("model") or "").strip() if isinstance(d, dict) else ""
         ms = []
-        try:
-            ms = list(models_of(d["api_base"]) or [])
-        except Exception:
-            ms = []
+        if _scan_model:
+            ms = [_scan_model]     # pre-validated by the default scan
+        else:
+            try:
+                ms = list(models_of(d["api_base"]) or [])
+            except Exception:
+                ms = []
+        if not ms:
+            # Proof of AI-ness (remote incident 2026-12-18): an open port
+            # serving HTML (web apps, tunnels, admin UIs) is NOT an AI
+            # server — never list it as an addable provider.
+            print(f"  {t['dim']}skipped {_api_base_short(d['api_base'])} — not an AI server "
+                  f"(no /v1/models){RST}")
+            continue
         rows.append({"suggest": d.get("suggest") or "server",
                      "label": d.get("label") or d["api_base"],
                      "api_base": d["api_base"], "models": ms})
@@ -5941,6 +5975,7 @@ def cmd_provider_autoscan(input_fn=input, scan_fn=None, models_fn=None):
                 print(f"  {t['bright']}+ Subagent pool: {_sn} → {_api_base_short(r['api_base'])}{RST}")
             try:
                 Config.SUBAGENT_FALLBACKS = _pool
+                _clear_subagent_slot_for_pool()
                 Config.save_config()
             except Exception:
                 pass
@@ -5957,6 +5992,7 @@ def cmd_provider_autoscan(input_fn=input, scan_fn=None, models_fn=None):
             _switch_main_provider(_names[0])
             try:
                 Config.SUBAGENT_FALLBACKS = _names[1:]
+                _clear_subagent_slot_for_pool()
                 Config.save_config()
             except Exception:
                 pass
@@ -5975,6 +6011,7 @@ def cmd_provider_autoscan(input_fn=input, scan_fn=None, models_fn=None):
             _switch_main_provider(_names[0])
             try:
                 Config.SUBAGENT_FALLBACKS = _names[1:]
+                _clear_subagent_slot_for_pool()
                 Config.save_config()
             except Exception:
                 pass
@@ -6028,6 +6065,7 @@ def cmd_provider_autoscan(input_fn=input, scan_fn=None, models_fn=None):
                 try:
                     Config.SUBAGENT_FALLBACKS = list(dict.fromkeys(
                         list(Config.SUBAGENT_FALLBACKS or []) + _fb))
+                    _clear_subagent_slot_for_pool()
                     Config.save_config()
                 except Exception:
                     pass
@@ -6059,9 +6097,61 @@ def _short_base(url):
     return u
 
 
+def _validate_ai_endpoint(api_base, api_key="", timeout=4):
+    """Proof-of-AI-ness for an endpoint (remote incident 2026-12-18: a
+    netshare web app, a Next.js frontend, a Nextcloud box and an "AI
+    Application Builder API" all joined a swarm as dead workers because
+    the scanners only proved a port was OPEN).
+
+    Cheap TCP pre-flight, then GET {base}/v1/models requiring ≥1 model
+    entry in any of the shapes fetch_models_from accepts (OpenAI
+    data[].id, llama.cpp / koboldcpp models[].name, ...). HTML pages,
+    404s, connection errors and empty catalogs all fail. Returns
+    (ok, reason): reason is the first model id when ok, else a short
+    human note.
+    """
+    _ok_tcp, _tcp_why = check_endpoint_reachable(api_base, timeout=min(timeout, 1.0))
+    if not _ok_tcp:
+        return False, f"no /v1/models (endpoint unreachable: {_tcp_why[:60]})"
+    try:
+        models = fetch_models_from(api_base, api_key or "", timeout=timeout) or []
+    except Exception as e:
+        _why = str(e).split("\n")[0][:80]
+        return False, f"no /v1/models ({_why})"
+    if not models:
+        return False, "no /v1/models (empty model list)"
+    return True, (models[0].get("id") or "")
+
+
+def _filter_ai_endpoints(detected, quiet=False):
+    """Keep only scanned endpoints that prove they are AI servers
+    (_validate_ai_endpoint). Every dropped endpoint gets an honest skip
+    note printed: `skipped 192.168.0.X:8080 — not an AI server (...)`.
+    Surviving rows get the fetched first model id attached as "model" so
+    callers never need a second fetch."""
+    t = T()
+    out = []
+    for d in (detected or []):
+        base = (d.get("api_base") or "").strip()
+        if not base:
+            continue
+        ok, info = _validate_ai_endpoint(base, timeout=4)
+        if not ok:
+            if not quiet:
+                print(f"  {t['dim']}skipped {_short_base(base)} — "
+                      f"not an AI server ({info}){RST}")
+            continue
+        row = dict(d)
+        row["model"] = info or (d.get("model") or "")
+        out.append(row)
+    return out
+
+
 def _swarm_scan_default():
     """Local + LAN sweep across every known OpenAI-compatible port (the
-    /provider autoscan probe set; the LAN prober retries busy boxes)."""
+    /provider autoscan probe set; the LAN prober retries busy boxes).
+    Every hit must prove AI-ness (/v1/models with ≥1 model) — an open
+    port alone used to enroll web apps and tunnels as swarm workers."""
     probes = [(sug, label, f"http://127.0.0.1:{port}/v1")
               for port, sug, label in AUTOSCAN_PORTS]
     try:
@@ -6072,7 +6162,7 @@ def _swarm_scan_default():
         out += detect_lan_servers(ports=AUTOSCAN_PORTS) or []
     except Exception:
         pass
-    return out
+    return _filter_ai_endpoints(out)
 
 
 def _swarm_models_default(api_base):
@@ -6083,17 +6173,46 @@ def _swarm_models_default(api_base):
         return []
 
 
-def _swarm_usable_providers():
+def _swarm_usable_providers(verify=True, skip_endpoints=None):
     """Providers that can actually serve a swarm right now: the active
     provider, every user-configured entry (config.json providers section
     with a base plus a model or a key), and keyed registry rows (cloud
     providers the user gave a key via /provider key). Factory built-ins
     with no key and no config entry never auto-join — polling them would
-    only burn timeouts. Order: active first, then the rest sorted."""
+    only burn timeouts. Order: active first, then the rest sorted.
+
+    verify=True (default) proves each merged provider is a live AI
+    server (/v1/models with ≥1 model — provider's own key when it has
+    one): a stale config.json entry whose endpoint died or never was an
+    AI server (web app on a scanned port) is skipped with a printed
+    note. The ACTIVE provider is never dropped — the operator picked it
+    explicitly — but a failed check still prints a warning. Pass
+    verify=False for the fast no-HTTP path (/sam pool). skip_endpoints
+    (host, port) tuples spare providers the scan already proved — their
+    endpoints were validated by the scan itself."""
+    t = T()
+    _skip = set(skip_endpoints or [])
     out = []
+
+    def _check(name, base):
+        """(ok, reason) for one provider endpoint, using its own key.
+        Endpoints the scan already proved are accepted as-is."""
+        if _base_endpoint(base) in _skip:
+            return True, "scan-validated"
+        _reg_row = PROVIDER_REGISTRY.get(name) or {}
+        _keys = _row_key_list(_reg_row)
+        if not _keys:
+            _keys = [(_reg_row.get("api_key") or "").strip()]
+        return _validate_ai_endpoint(base, _keys[0] if _keys and _keys[0] else "", timeout=4)
+
     _active = (Config.PROVIDER or "").strip()
     if _active and _active in PROVIDER_REGISTRY \
             and (PROVIDER_REGISTRY.get(_active) or {}).get("api_base"):
+        if verify:
+            _ok, _why = _check(_active, PROVIDER_REGISTRY[_active].get("api_base") or "")
+            if not _ok:
+                print(f"  {t['warn']}⚠ main provider {_active} failed its AI check "
+                      f"({_why}) — kept, but it will not answer{RST}")
         out.append(_active)
     try:
         with open(Config.CONFIG_FILE, 'r', encoding='utf-8') as f:
@@ -6109,12 +6228,24 @@ def _swarm_usable_providers():
         _mreg = PROVIDER_REGISTRY.get(pname) or {}
         if (prow.get("model") or _mreg.get("model")
                 or prow.get("api_key") or _row_key_list(_mreg)):
+            if verify:
+                _ok, _why = _check(pname, prow["api_base"])
+                if not _ok:
+                    print(f"  {t['dim']}skipped {pname} — not an AI server "
+                          f"({_why}){RST}")
+                    continue
             out.append(pname)
     for pname in sorted(PROVIDER_REGISTRY):
         if pname in out or pname == _active:
             continue
         row = PROVIDER_REGISTRY.get(pname) or {}
         if (row.get("api_base") or "").strip() and _row_key_list(row):
+            if verify:
+                _ok, _why = _check(pname, row["api_base"])
+                if not _ok:
+                    print(f"  {t['dim']}skipped {pname} — not an AI server "
+                          f"({_why}){RST}")
+                    continue
             out.append(pname)
     return out
 
@@ -6192,11 +6323,31 @@ def _swarm_set_main(name):
     _switch_main_provider(name)
     try:
         Config.SUBAGENT_FALLBACKS = _fb
+        if _clear_subagent_slot_for_pool():
+            print(f"  {t['dim']}cleared the single subagent slot — runs route across the pool now{RST}")
         Config.save_config()
     except Exception:
         pass
     _swarm_print_summary([name] + _fb)
     return [name] + _fb
+
+
+def _clear_subagent_slot_for_pool():
+    """Drop the single subagent provider/model slot when a POOL is wired.
+
+    Remote incident 2026-12-18 (labcomputer21): config.json kept
+    subagent_provider=koboldcpp-95 + subagent_model=<gguf path> from an
+    earlier /sam pick, so a 20-provider swarm looked configured while
+    EVERY subagent silently pinned to one box — SubAgent._run_loop reads
+    Config.SUBAGENT_PROVIDER before it ever touches the fallback pool.
+    Pool routing means: subagents start on the MAIN provider and
+    fail over across Config.SUBAGENT_FALLBACKS. Returns True when a
+    slot was actually cleared (caller prints the note)."""
+    had_provider = bool((Config.SUBAGENT_PROVIDER or "").strip())
+    had_model = bool((Config.SUBAGENT_MODEL or "").strip())
+    Config.SUBAGENT_PROVIDER = ""
+    Config.SUBAGENT_MODEL = ""
+    return had_provider or had_model
 
 
 def _swarm_add(name):
@@ -6215,6 +6366,8 @@ def _swarm_add(name):
         return [main] + _fallback_chain(main)
     try:
         Config.SUBAGENT_FALLBACKS = list(Config.SUBAGENT_FALLBACKS or []) + [name]
+        if _clear_subagent_slot_for_pool():
+            print(f"  {t['dim']}cleared the single subagent slot — runs route across the pool now{RST}")
         Config.save_config()
     except Exception:
         pass
@@ -6316,6 +6469,14 @@ def cmd_swarm(args_str="", input_fn=input, scan_fn=None, models_fn=None):
 
     # Candidate rows: scanned endpoints first (locals ahead of LAN hits),
     # then every usable configured provider not already covered by a scan.
+    # Snapshot the configured pool BEFORE the scan loop below writes new
+    # entries to config.json — validation must probe what was configured
+    # BEFORE this run, not the endpoints the scan just added (those are
+    # proven by their own /v1/models fetch in the merge). Endpoints the
+    # scan already returns were validated by it — don't re-probe them.
+    _scan_eps = {_base_endpoint((d.get("api_base") or "").strip())
+                 for d in found if (d.get("api_base") or "").strip()}
+    _configured_usable = _swarm_usable_providers(skip_endpoints=_scan_eps)
     rows = []          # {"name","base","model","label","scanned"}
     seen_ep = set()
     scanned_any = False
@@ -6328,6 +6489,23 @@ def cmd_swarm(args_str="", input_fn=input, scan_fn=None, models_fn=None):
             continue
         seen_ep.add(ep)
         scanned_any = True
+        # Proof of AI-ness: a scanned endpoint must serve /v1/models with
+        # ≥1 model or it is NOT an AI server (remote incident 2026-12-18:
+        # web apps, tunnels and admin UIs on common ports joined the
+        # swarm as dead workers). Rows pre-validated by the default scan
+        # carry their fetched model id; injected scans fetch here.
+        _scan_model = (d.get("model") or "").strip() if isinstance(d, dict) else ""
+        if _scan_model:
+            ms = [_scan_model]
+        else:
+            try:
+                ms = list(models_of(base) or [])
+            except Exception:
+                ms = []
+        if not ms:
+            print(f"  {t['dim']}skipped {_short_base(base)} — not an AI server "
+                  f"(no /v1/models){RST}")
+            continue
         # Reuse the provider name when this endpoint is already configured
         # (one box = one provider; never list llamacpp AND llamacpp2).
         name = None
@@ -6336,26 +6514,22 @@ def cmd_swarm(args_str="", input_fn=input, scan_fn=None, models_fn=None):
                 name = pn
                 break
         if name:
-            model = ((PROVIDER_REGISTRY.get(name) or {}).get("model") or "").strip()
+            model = ((PROVIDER_REGISTRY.get(name) or {}).get("model") or "").strip() or ms[0]
         else:
             name = _dedupe_provider_name(d.get("suggest") or "server")
-            try:
-                ms = list(models_of(base) or [])
-            except Exception:
-                ms = []
-            model = ms[0] if ms else ""
+            model = ms[0]
         Config.set_provider_entry(name, api_base=base, model=model or None)
         rows.append({"name": name, "base": base, "model": model,
                      "label": d.get("label") or base, "scanned": True})
-    for pname in _swarm_usable_providers():
+    for pname in _configured_usable:
         reg = PROVIDER_REGISTRY.get(pname) or {}
         base = (reg.get("api_base") or "").strip()
         if not base or _base_endpoint(base) in seen_ep:
             continue
         seen_ep.add(_base_endpoint(base))
         rows.append({"name": pname, "base": base,
-                     "model": (reg.get("model") or "").strip(),
-                     "label": pname, "scanned": False})
+                      "model": (reg.get("model") or "").strip(),
+                      "label": pname, "scanned": False})
 
     if not rows:
         print(f"  {t['warn']}No endpoints found and no usable providers configured.{RST}")
@@ -6406,6 +6580,10 @@ def cmd_swarm(args_str="", input_fn=input, scan_fn=None, models_fn=None):
     members = [main_row["name"]] + [r["name"] for r in workers]
     try:
         Config.SUBAGENT_FALLBACKS = [r["name"] for r in workers]
+        if _clear_subagent_slot_for_pool():
+            print(f"  {t['dim']}cleared the single subagent slot — subagents start on "
+                  f"{main_row['name']} and route across the pool (was pinned to one "
+                  f"provider/model){RST}")
         Config.save_config()
     except Exception:
         pass
@@ -7036,7 +7214,7 @@ def _ai_failure_kind(resp):
 _INTERJECTION_DEPTH = 0  # owner nesting (bugsweep A4)
 
 def _interjection_start():
-    global _INTERJECTION_ACTIVE, _INTERJECTION_DEPTH, _INTERJECTION_BUF, _INTERJECTION_CURSOR, _INTERJECTION_RESULT, _SAVED_TERMIOS, _INTERJECTION_HAS_TYPED, _INTERJECTION_ESCAPE, _INTERJECTION_ESCAPE_BUF, _INTERJECTION_HISTORY, _INTERJECTION_HISTORY_IDX, _INTERJECTION_SAVED_BUF
+    global _INTERJECTION_ACTIVE, _INTERJECTION_DEPTH, _INTERJECTION_BUF, _INTERJECTION_CURSOR, _INTERJECTION_RESULT, _SAVED_TERMIOS, _INTERJECTION_HAS_TYPED, _INTERJECTION_ESCAPE, _INTERJECTION_ESCAPE_BUF, _INTERJECTION_HISTORY, _INTERJECTION_HISTORY_IDX, _INTERJECTION_SAVED_BUF, _INTERJECTION_ESC_AT, _INTERJECTION_ESC_RESOLVED_AT
     if _INTERJECTION_ACTIVE:
         # Bugsweep A4: nested ownership. run_cmd inside run_cancelable_blocking
         # (operator /delegate) used to start as a no-op but its finally's
@@ -7054,6 +7232,8 @@ def _interjection_start():
     _INTERJECTION_HAS_TYPED = False
     _INTERJECTION_ESCAPE = False
     _INTERJECTION_ESCAPE_BUF = ""
+    _INTERJECTION_ESC_AT = 0.0
+    _INTERJECTION_ESC_RESOLVED_AT = 0.0
     _INTERJECTION_HISTORY_IDX = -1
     _INTERJECTION_SAVED_BUF = ""
     if sys.platform == 'win32':
@@ -7084,7 +7264,7 @@ def _interjection_start():
         _INTERJECTION_DEPTH = 0
 
 def _interjection_stop():
-    global _INTERJECTION_ACTIVE, _INTERJECTION_DEPTH, _INTERJECTION_BUF, _INTERJECTION_CURSOR, _INTERJECTION_RESULT, _SAVED_TERMIOS, _INTERJECTION_HAS_TYPED, _INTERJECTION_ESCAPE, _INTERJECTION_ESCAPE_BUF, _INTERJECTION_HISTORY_IDX, _INTERJECTION_SAVED_BUF
+    global _INTERJECTION_ACTIVE, _INTERJECTION_DEPTH, _INTERJECTION_BUF, _INTERJECTION_CURSOR, _INTERJECTION_RESULT, _SAVED_TERMIOS, _INTERJECTION_HAS_TYPED, _INTERJECTION_ESCAPE, _INTERJECTION_ESCAPE_BUF, _INTERJECTION_HISTORY_IDX, _INTERJECTION_SAVED_BUF, _INTERJECTION_ESC_AT, _INTERJECTION_ESC_RESOLVED_AT
     # Bugsweep A4: only the outermost owner tears down — a nested stop
     # (run_cmd's finally inside a run_cancelable_blocking owner) just
     # releases its claim and leaves the reader + termios alone.
@@ -7098,6 +7278,8 @@ def _interjection_stop():
     _INTERJECTION_HAS_TYPED = False
     _INTERJECTION_ESCAPE = False
     _INTERJECTION_ESCAPE_BUF = ""
+    _INTERJECTION_ESC_AT = 0.0
+    _INTERJECTION_ESC_RESOLVED_AT = 0.0
     _INTERJECTION_HISTORY_IDX = -1
     _INTERJECTION_SAVED_BUF = ""
     # Always restore cooked mode in finally — a raised teardown must never
@@ -7132,7 +7314,7 @@ def _escape_key_action():
     return request_agent_cancel()
 
 def _interjection_poll():
-    global _INTERJECTION_ACTIVE, _INTERJECTION_BUF, _INTERJECTION_CURSOR, _INTERJECTION_RESULT, _INTERJECTION_HAS_TYPED, _INTERJECTION_ESCAPE, _INTERJECTION_ESCAPE_BUF, _INTERJECTION_HISTORY, _INTERJECTION_HISTORY_IDX, _INTERJECTION_SAVED_BUF
+    global _INTERJECTION_ACTIVE, _INTERJECTION_BUF, _INTERJECTION_CURSOR, _INTERJECTION_RESULT, _INTERJECTION_HAS_TYPED, _INTERJECTION_ESCAPE, _INTERJECTION_ESCAPE_BUF, _INTERJECTION_HISTORY, _INTERJECTION_HISTORY_IDX, _INTERJECTION_SAVED_BUF, _INTERJECTION_ESC_AT, _INTERJECTION_ESC_RESOLVED_AT
     if not _INTERJECTION_ACTIVE:
         return None
     if select is None:
@@ -7140,18 +7322,59 @@ def _interjection_poll():
     try:
         fd = sys.stdin.fileno()
         has_input = select.select([fd], [], [], 0)[0]
+        if not has_input and _INTERJECTION_ESCAPE and not _INTERJECTION_ESCAPE_BUF:
+            # Lone-Escape deferral: an ESC byte is parked with no sequence
+            # tail behind it yet. It may be byte 1 of an arrow keystroke
+            # whose [C/[D tail is still in flight (SSH splits keystrokes
+            # across reads/segments), or a deliberate Escape press. Give
+            # the tail the full window before resolving to the Escape
+            # action — never resolve on a 50ms guess.
+            if time.monotonic() - _INTERJECTION_ESC_AT >= _ESC_LONE_WINDOW:
+                _INTERJECTION_ESCAPE = False
+                _INTERJECTION_ESCAPE_BUF = ""
+                _INTERJECTION_ESC_RESOLVED_AT = time.monotonic()
+                return _escape_key_action()
+            return None  # tail may still arrive; later polls resolve it
         if has_input:
             data = os.read(fd, 4096)
             if not data:
                 if _INTERJECTION_HAS_TYPED:
                     _draw_interjection_footer()
                 return None
+            # Orphan-tail grace: a pending ESC that already resolved as
+            # lone (window expired, Escape action fired) can still be
+            # chased by the [C/[D tail of the arrow the user actually
+            # pressed when the link jitter exceeded the window. Strip a
+            # leading CSI/SS3 tail so it is never typed as junk — it must
+            # not navigate or cancel; the keystroke was already settled.
+            if (_INTERJECTION_ESC_RESOLVED_AT
+                    and time.monotonic() - _INTERJECTION_ESC_RESOLVED_AT <= _ESC_TAIL_GRACE
+                    and not _INTERJECTION_ESCAPE):
+                _m = _CSI_TAIL_RE.match(data)
+                if _m:
+                    data = data[_m.end():]
+                    if not data:
+                        return None
             if data == b'\x1b':
+                if _INTERJECTION_ESCAPE and not _INTERJECTION_ESCAPE_BUF:
+                    # A second lone ESC while the first is still parked =
+                    # double-press, same as ESC ESC delivered in one chunk.
+                    _INTERJECTION_ESCAPE = False
+                    _INTERJECTION_ESCAPE_BUF = ""
+                    _INTERJECTION_ESC_RESOLVED_AT = time.monotonic()
+                    return _escape_key_action()
                 r, _, _ = select.select([fd], [], [], 0.05)
                 if r:
                     data = data + os.read(fd, 4096)
                 else:
-                    return _escape_key_action()
+                    # No tail within 50ms — do NOT fire Escape yet: over
+                    # SSH the [C/[D tail can be far behind byte 1. Park
+                    # in the deferred state; the resolver at the top
+                    # settles it once the window expires with no tail.
+                    _INTERJECTION_ESCAPE = True
+                    _INTERJECTION_ESCAPE_BUF = ""
+                    _INTERJECTION_ESC_AT = time.monotonic()
+                    return None
             text = data.decode('utf-8', errors='replace')
             for ch in text:
                 if _INTERJECTION_ESCAPE:
@@ -7314,19 +7537,23 @@ def _interjection_poll():
                 elif ord(ch) == 27:
                     _INTERJECTION_ESCAPE = True
                     _INTERJECTION_ESCAPE_BUF = ""
+                    _INTERJECTION_ESC_AT = time.monotonic()
                 elif ord(ch) >= 32:
                     _INTERJECTION_BUF = _INTERJECTION_BUF[:_INTERJECTION_CURSOR] + ch + _INTERJECTION_BUF[_INTERJECTION_CURSOR:]
                     _INTERJECTION_CURSOR += 1
                     _INTERJECTION_HAS_TYPED = True
-            # A bare Escape at the END of a mixed chunk ("text\x1b") is
-            # still the cancel key: give a possible sequence tail
-            # ("\x1b[A") 50ms to complete, then cancel when none arrives
-            # (or hand the tail bytes to a fresh poll pass).
+            # A bare Escape at the END of a mixed chunk ("text\x1b"):
+            # give a possible sequence tail ("\x1b[A") 50ms to complete
+            # and hand the tail bytes to a fresh poll pass; when none
+            # arrives, park in the deferred state — the resolver at the
+            # top settles it once the window expires (never cancel on a
+            # 50ms guess: split arrows over SSH look exactly like this).
             if _INTERJECTION_ESCAPE and not _INTERJECTION_ESCAPE_BUF:
                 r, _, _ = select.select([fd], [], [], 0.05)
                 if r:
                     return _interjection_poll()
-                return _escape_key_action()
+                _INTERJECTION_ESC_AT = time.monotonic()
+                return None
         if _INTERJECTION_HAS_TYPED:
             _draw_interjection_footer()
     except Exception:
@@ -7501,11 +7728,23 @@ def _session_panel_lines(sid, rows, cols):
         rows, cols = 24, 80
     width = min(cols, 78)
     bar = "═" * width
+    # Which agent this panel displays + its tab position, e.g.
+    # "Agent: MAIN · 1/5" or "Agent: SUBAGENT sa_3 (cyan) · 2/5" — the
+    # operator must always see WHO is on screen while flipping tabs
+    # (user report 2026-12: "it should show what agent it's displaying").
+    _sessions = viewable_sessions()
+    try:
+        _pos = _sessions.index(sid) + 1
+    except ValueError:
+        _pos = 0
+    _total = len(_sessions)
     if sid == "main":
-        head = "═══ MAIN AGENT ═══"
+        head = f"═══ Agent: MAIN · {_pos}/{_total} ═══"
     else:
         _cname = subagent_color_name(sid)
-        head = f"═══ SUBAGENT {sid}" + (f" ({_cname})" if _cname else "") + " ═══"
+        head = (f"═══ Agent: SUBAGENT {sid}"
+                + (f" ({_cname})" if _cname else "")
+                + f" · {_pos}/{_total} ═══")
     body = []
     if sid == "main":
         # Main view: the normal conversation history.
@@ -7576,7 +7815,7 @@ def _session_panel_lines(sid, rows, cols):
     for ln in body[:budget]:
         lines.append(f"{color}{ln}{RST}")
     lines.append("")
-    lines.append(f"{t['dim']}←/→ switch session · Esc: main view{RST}")
+    lines.append(f"{t['dim']}[←/→] switch agent ({_pos}/{_total}) · Esc: main view{RST}")
     if sid == "main":
         lines.append(f"{color}▶{RST}")
     else:
@@ -11716,6 +11955,97 @@ def ask_ai(messages, stream=None, retry=2, base_delay=2, cancel_event=None,
 
     return last_error
 
+def _shutdown_resp_socket(resp):
+    """Best-effort immediate teardown of a (possibly wrapped) HTTP
+    response socket. shutdown(SHUT_RDWR) wakes a read blocked in another
+    thread instantly; a plain close() would wait on that reader's buffer
+    lock — the close-deadlock that kept the 2026-12-18 session looking
+    'stuck after Escape' even once the cancel was honored."""
+    try:
+        candidates = [resp]
+        _inner = getattr(resp, "_resp", None)     # _AnthropicToOpenAIStream
+        if _inner is not None:
+            candidates.append(_inner)
+        for obj in candidates:
+            fp = getattr(obj, "fp", None)
+            raw = getattr(fp, "raw", None) if fp is not None else None
+            sock = getattr(raw, "_sock", None) if raw is not None else None
+            if isinstance(sock, socket.socket):
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                    return True
+                except OSError:
+                    continue
+    except Exception:
+        pass
+    return False
+
+
+def _iter_resp_lines_cancelable(resp, cancel_event=None):
+    """Yield response lines while keeping the keyboard alive.
+
+    Remote incident 2026-12-18 ("had to end with escape but got stuck"):
+    `for line in resp` parks the loop inside socket readline() — the
+    agent-cancel flag is only checked BETWEEN lines, so when the model
+    server stalls mid-stream (busy llama.cpp box, wedged connection) the
+    keystrokes were never read: Escape set nothing, the STOPPED box
+    never came, and the only way out looked like launching a second
+    process (which then fought the first over the session file).
+
+    Design: a daemon reader thread performs the ORIGINAL blocking line
+    iteration (chunked/content-length decoding stays inside
+    http.client — a socket-timeout hack poisons makefile-backed
+    responses with 'cannot read from timed out object') and pushes
+    lines into a queue. The consumer pulls with a 0.25s timeout: while
+    the server is silent it polls the interjection keyboard
+    (Escape/Ctrl-C/typed text keep working) and honors the cancel flag
+    within ~0.25s even with NO stream data flowing. On exit the
+    response socket is shutdown() so the reader thread (and the caller's
+    `with resp:` close) never deadlock on a wedged connection. Network
+    exceptions are re-raised on the consuming thread so ask_ai's retry
+    logic keeps seeing them.
+    """
+    q = queue.Queue()
+    _EOF = object()
+
+    def _reader():
+        try:
+            for line in resp:
+                q.put(line)
+        except BaseException as e:
+            q.put(e)
+        finally:
+            q.put(_EOF)
+
+    threading.Thread(target=_reader, daemon=True,
+                     name="prism32-stream-reader").start()
+    try:
+        while True:
+            try:
+                item = q.get(timeout=0.25)
+            except queue.Empty:
+                # No stream data right now: keep the keyboard alive so
+                # Escape still lands while the server thinks.
+                if _INTERJECTION_ACTIVE:
+                    try:
+                        _interjection_poll()
+                    except Exception:
+                        pass
+                if agent_cancel_requested(cancel_event):
+                    return
+                continue
+            if item is _EOF:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+    finally:
+        # Reader still parked on a wedged socket (cancel / early return)?
+        # shutdown() unblocks it now; close() alone would wait on its
+        # buffer lock inside the caller's `with resp:` exit.
+        _shutdown_resp_socket(resp)
+
+
 def stream_response(resp, cancel_event=None):
     full = ""
     t = T()
@@ -11852,7 +12182,7 @@ def stream_response(resp, cancel_event=None):
         move_to_scroll_bottom()
     
     try:
-        for line in resp:
+        for line in _iter_resp_lines_cancelable(resp, cancel_event=cancel_event):
             if agent_cancel_requested(cancel_event):
                 break
             line = line.decode('utf-8', errors='ignore').strip()
@@ -15400,7 +15730,9 @@ def main():
                         # subagent pool — runs auto-route across it.
                         Config.SUBAGENT_MODEL = ""
                         Config.SUBAGENT_PROVIDER = ""
-                        _pool = [p for p in _swarm_usable_providers()
+                        # verify=False: the model picker must stay instant;
+                        # dead pool members fail over at run time.
+                        _pool = [p for p in _swarm_usable_providers(verify=False)
                                  if p != (Config.PROVIDER or "").strip()]
                         if not _pool:
                             print(f"  {t['warn']}No other providers configured —"

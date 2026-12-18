@@ -485,8 +485,21 @@ def _probe(ip, port, timeout=1.5):
         req = urllib.request.Request(url, headers={"User-Agent": "Prism32-Installer"})
         with urllib.request.urlopen(req, timeout=timeout) as r:
             data = json.loads(r.read().decode("utf-8", errors="replace"))
-            models = [m.get("id", "") for m in data.get("data", [])]
-            # Require non-empty model list to avoid false positives (router admin APIs etc.)
+            # Accept every OpenAI-compatible shape: data[].id (OpenAI/vLLM),
+            # models[].name/.model (llama.cpp, KoboldCpp legacy), bare list.
+            # HTML pages / 404s / JSON without models fail json.loads or the
+            # empty check below — proof of AI-ness before a host is added.
+            if isinstance(data, dict) and isinstance(data.get("data"), list):
+                models = [m.get("id") or m.get("name") or "" for m in data["data"]]
+            elif isinstance(data, dict) and isinstance(data.get("models"), list):
+                models = [m.get("id") or m.get("name") or m.get("model") or "" for m in data["models"]]
+            elif isinstance(data, list):
+                models = [m.get("id") or m.get("name") or "" for m in data]
+            else:
+                models = []
+            models = [m for m in models if m]
+            # Require non-empty model list to avoid false positives (router
+            # admin APIs, web apps, tunnels on common ports)
             if not models:
                 return None
             # Also try /health for llama.cpp-specific banner

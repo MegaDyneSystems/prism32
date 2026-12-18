@@ -124,8 +124,11 @@ def test_interjection_text_enter_sets_result_once():
         sys.stdin = old_stdin
 
 def test_interjection_escape_requests_cancel():
-    """Bare Escape should stop the active agent operation."""
-    global _INTERJECTION_ACTIVE, _INTERJECTION_BUF, _INTERJECTION_CURSOR, _INTERJECTION_RESULT, _INTERJECTION_HAS_TYPED, _INTERJECTION_ESCAPE, _INTERJECTION_ESCAPE_BUF
+    """Bare Escape should stop the active agent operation — but only
+    after the lone-ESC deferral window expires (an ESC byte may be byte
+    1 of a split arrow keystroke over SSH; cancelling on a 50ms guess
+    killed swarms and typed the late [C/[D tail as junk)."""
+    global _INTERJECTION_ACTIVE, _INTERJECTION_BUF, _INTERJECTION_CURSOR, _INTERJECTION_RESULT, _INTERJECTION_HAS_TYPED, _INTERJECTION_ESCAPE, _INTERJECTION_ESCAPE_BUF, _INTERJECTION_ESC_AT
     old_select = globals().get('select')
     old_read = os.read
     old_stdin = sys.stdin
@@ -135,9 +138,11 @@ def test_interjection_escape_requests_cancel():
         @staticmethod
         def select(readable, writable, exceptional, timeout):
             call_count[0] += 1
-            if call_count[0] == 2 and timeout == 0.05:
-                return ([], [], [])  # No follow-up: genuine lone Escape
-            return ([0], [], [])
+            # first select sees the ESC chunk; afterwards stdin is empty
+            # (50ms follow-up AND every later poll find no tail)
+            if call_count[0] == 1:
+                return ([0], [], [])
+            return ([], [], [])
 
     class FakeStdin:
         def fileno(self):
@@ -155,6 +160,12 @@ def test_interjection_escape_requests_cancel():
         _INTERJECTION_HAS_TYPED = False
         _INTERJECTION_ESCAPE = False
         _INTERJECTION_ESCAPE_BUF = ""
+        _INTERJECTION_ESC_AT = 0.0
+        # pass 1: lone ESC parks (no tail within 50ms) — must NOT cancel
+        assert _interjection_poll() is None
+        assert not agent_cancel_requested()
+        # pass 2: window expired, still no tail → Escape action fires
+        _INTERJECTION_ESC_AT -= (_ESC_LONE_WINDOW + 0.5)
         assert _interjection_poll() is _INTERJECTION_CANCEL
         assert agent_cancel_requested()
         assert _INTERJECTION_RESULT is None
