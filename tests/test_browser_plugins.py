@@ -349,7 +349,13 @@ class FakeStdin:
 
 
 def test_prompt_which_browser_interactive(fox, monkeypatch):
+    # Interactive Q&A now requires BOTH ends: stdin tty (operator can
+    # answer) AND stdout tty (operator can see the question). A captured
+    # stdout defaults instead of blocking — see the captured-stdout
+    # tests below.
     monkeypatch.setattr(fox.sys, "stdin", FakeStdin(tty=True))
+    monkeypatch.setattr(fox.sys, "stdout", type("TtyOut", (io.StringIO,),
+                                                {"isatty": lambda self: True})())
     answers = iter(["2"])
     monkeypatch.setattr("builtins.input", lambda *a: next(answers))
     assert fox._prompt_which_browser() == "chrome"
@@ -367,6 +373,42 @@ def test_prompt_which_browser_non_tty_defaults_firefox(fox, monkeypatch, capsys)
     monkeypatch.setattr(fox.sys, "stdin", FakeStdin(tty=False))
     assert fox._prompt_which_browser() == "firefox"
     assert "None (skip)" in capsys.readouterr().out   # prompt is shown
+
+
+def test_prompt_which_browser_captured_stdout_defaults(fox, monkeypatch):
+    """Incident regression: stdin tty + captured stdout must NOT call
+    input() — it defaults with an honest message instead of hanging."""
+    monkeypatch.setattr(fox.sys, "stdin", FakeStdin(tty=True))
+    monkeypatch.setattr(fox.sys, "stdout", io.StringIO())
+    monkeypatch.setattr("builtins.input",
+                        lambda *a: pytest.fail("input() must not be called"))
+    assert fox._prompt_which_browser() == "firefox"
+
+
+def test_prompt_window_mode_captured_stdout_defaults(fox, monkeypatch):
+    monkeypatch.setattr(fox.sys, "stdin", FakeStdin(tty=True))
+    monkeypatch.setattr(fox.sys, "stdout", io.StringIO())
+    monkeypatch.setattr("builtins.input",
+                        lambda *a: pytest.fail("input() must not be called"))
+    assert fox._prompt_window_mode() == "separate"
+
+
+def test_chrome_prompt_window_mode_captured_stdout_defaults(chrome, monkeypatch):
+    monkeypatch.setattr(chrome.sys, "stdin", FakeStdin(tty=True))
+    monkeypatch.setattr(chrome.sys, "stdout", io.StringIO())
+    monkeypatch.setattr("builtins.input",
+                        lambda *a: pytest.fail("input() must not be called"))
+    assert chrome._prompt_window_mode() == "separate"
+
+
+def test_interactive_stdio_requires_both_ends(fox, monkeypatch):
+    monkeypatch.setattr(fox.sys, "stdin", FakeStdin(tty=True))
+    monkeypatch.setattr(fox.sys, "stdout", io.StringIO())
+    assert fox._interactive_stdio() is False
+    monkeypatch.setattr(fox.sys, "stdout", FakeStdin(tty=True))
+    assert fox._interactive_stdio() is True
+    monkeypatch.setattr(fox.sys, "stdin", FakeStdin(tty=False))
+    assert fox._interactive_stdio() is False
 
 
 def test_fox_enable_browser_none_skips_everything(fox, monkeypatch, capsys):
@@ -518,6 +560,8 @@ def test_switch_to_window_never_steals_focus(fox, chrome):
 
 def test_prompt_window_mode_interactive(fox, monkeypatch):
     monkeypatch.setattr(fox.sys, "stdin", FakeStdin(tty=True))
+    monkeypatch.setattr(fox.sys, "stdout", type("TtyOut", (io.StringIO,),
+                                                {"isatty": lambda self: True})())
     answers = iter(["1"])
     monkeypatch.setattr("builtins.input", lambda *a: next(answers))
     assert fox._prompt_window_mode() == "separate"

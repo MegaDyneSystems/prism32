@@ -72,3 +72,106 @@ def test_board_attribution_from_router():
     finally:
         prism32._ACTIVE_MISSION = None
         _mission_ws_expire(m)
+
+
+# ── Captured dispatch must never block on the keyboard ────────────────
+# Remote incident 2026-12: an agent's ```execute /fox enable``` parked
+# the whole session in input() — the prompt was captured (invisible),
+# the operator saw "no prompt, no output, no window", and Escape was
+# dead because the interjection reader was already stopped.
+
+def test_dispatch_capture_disables_input():
+    """A plugin that calls input() during a captured dispatch gets
+    EOFError (its documented non-interactive path) instead of hanging
+    the agent loop; builtins.input is restored afterwards."""
+    import builtins
+    from prism32 import registry
+
+    def fake_enable(args_str, history, cmd_log):
+        try:
+            input("answer: ")
+        except EOFError:
+            print("defaulted: EOF from captured dispatch")
+            return
+        print("SHOULD NOT GET HERE")
+
+    cmd = registry.register("tmpinputtest", fake_enable)
+    real_input = builtins.input
+    try:
+        out = registry.dispatch_capture("tmpinputtest", "")
+    finally:
+        registry._cmds.pop("tmpinputtest", None)
+        for alias in getattr(cmd, "aliases", []):
+            registry._cmds.pop(alias, None)
+    assert "defaulted: EOF from captured dispatch" in out
+    assert builtins.input is real_input
+
+
+def test_dispatch_capture_input_guard_is_scoped():
+    """The disabled input() applies only INSIDE the captured window —
+    before and after, builtins.input is the real one."""
+    import builtins
+    from prism32 import registry
+
+    seen = []
+
+    def probe(args_str, history, cmd_log):
+        seen.append(builtins.input.__name__ if hasattr(builtins.input, "__name__") else "?")
+
+    registry.register("tmpprobe", probe)
+    real_input = builtins.input
+    try:
+        before = builtins.input
+        registry.dispatch_capture("tmpprobe", "")
+        after = builtins.input
+    finally:
+        registry._cmds.pop("tmpprobe", None)
+    assert before is real_input and after is real_input
+    assert seen and seen[0] == "_no_input"
+
+
+# ── Compound lines: plugin commands chained with shell parts ──────────
+# Remote session 2026-12: `/fox status 2>/dev/null; /chrome status
+# 2>/dev/null; echo "---"; which firefox ...` was claimed WHOLE by the
+# /fox router — the echo/which parts never ran.
+
+def test_split_plugin_block_chains_on_later_plugin_segment():
+    from prism32 import _split_plugin_block, registry
+
+    def noop(args_str, history, cmd_log):
+        pass
+
+    cmd = registry.register("tmpchain", noop)
+    try:
+        block = ("/tmpchain status 2>/dev/null; /tmpchain status 2>/dev/null; "
+                 'echo "---"; which firefox 2>/dev/null')
+        segs = _split_plugin_block(block)
+        assert len(segs) == 4, f"compound not split: {segs}"
+        assert segs[0].startswith("/tmpchain status")
+        assert segs[2] == 'echo "---"'
+        # shell-first, plugin-second also chains
+        segs2 = _split_plugin_block("echo hi; /tmpchain status")
+        assert len(segs2) == 2 and segs2[1].startswith("/tmpchain")
+    finally:
+        registry._cmds.pop("tmpchain", None)
+        for alias in getattr(cmd, "aliases", []):
+            registry._cmds.pop(alias, None)
+
+
+def test_split_plugin_block_keeps_semicolons_in_plugin_args():
+    """First-segment plugin commands whose ARGS contain top-level `;`
+    stay whole — `/fox js alert(1); console.log(2)` must not be split
+    into a bogus shell segment."""
+    from prism32 import _split_plugin_block, registry
+
+    def noop(args_str, history, cmd_log):
+        pass
+
+    cmd = registry.register("tmpargs", noop)
+    try:
+        block = "/tmpargs js alert(1); console.log(2)"
+        assert _split_plugin_block(block) == [block]
+    finally:
+        registry._cmds.pop("tmpargs", None)
+        for alias in getattr(cmd, "aliases", []):
+            registry._cmds.pop(alias, None)

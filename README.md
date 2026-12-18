@@ -626,6 +626,30 @@ Fastest path — one command:
 
 `/setup` lists every built-in provider (plus custom URLs and any detected local servers), takes your key, tests the endpoint, offers the live model catalog, and switches you in one pass. The boot banner reminds you if nothing is configured yet.
 
+### One-command swarm
+
+`/swarm` builds the entire multi-provider swarm by itself — scan, providers, roles, fallbacks — and asks at most **one** question:
+
+```text
+/swarm                    scan local + LAN, add everything, pick main → rest = workers
+/swarm status             show the lineup: main, workers (color-coded), failover order
+/swarm main <name>        make <name> the main agent (the old main joins the pool)
+/swarm add <name>         add one more provider to the swarm
+/swarm remove <name>      drop a provider from the swarm (config kept)
+/swarm reset              back to a single provider
+```
+
+The bare `/swarm` flow:
+
+1. Scans local + LAN endpoints on every known OpenAI-compatible port (llama.cpp, ollama, vLLM, LM Studio, KoboldCpp, ...) and fetches each one's model list — never sending your session key to unknown hosts.
+2. Merges every already-configured provider (config.json entries and keyed registry rows — cloud providers you gave a key).
+3. If exactly one endpoint exists: it becomes the main agent, done, no questions.
+4. If several exist: one prompt — `Main agent? [1-N, Enter=1]` (default: the first local endpoint; with no scan hits, the current provider).
+5. Everything else becomes the subagent pool + fallback chain (`subagent_fallbacks`), saved to config.
+6. Prints the resulting lineup in a colored box — main, each worker with its color, and the failover order. Subagents and the main agent auto-route to the next worker on failure.
+
+Nothing found and nothing configured prints a `/setup` hint instead. The `/provider` menu offers the same thing as `[s]warm`, and `/sam` has a `pool` option that routes subagents across the whole provider pool.
+
 Manual equivalents:
 
 ```text
@@ -745,6 +769,9 @@ Core:
 /provider add|rm|api|key|test|list
                       Manage the provider registry (also: use <name>,
                       edit <name>, key <name> add <fallback-key>, autoscan)
+/swarm               One-command swarm: scan local+LAN + configured providers
+                      → pick main → rest = subagent pool + fallbacks
+                      (also: status | main <name> | add <name> | remove <name> | reset)
 /lan scan             Sweep the local subnet for OpenAI-compatible servers
                       (llama.cpp/ollama/vLLM/...; same as /provider autoscan)
 ```

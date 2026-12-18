@@ -134,6 +134,7 @@ class CommandRegistry:
         the handler (the /extend contract promises (args_str, history,
         cmd_log)); None keeps the old throwaway-empty-list behavior for
         external API callers."""
+        import builtins
         import io
         cmd = self.get(name)
         if not cmd:
@@ -150,11 +151,32 @@ class CommandRegistry:
             old_stdout = sys.stdout
             captured = io.StringIO()
             sys.stdout = captured
+            # A captured dispatch is non-interactive BY CONSTRUCTION: the
+            # prompt text lands in the StringIO (invisible to the
+            # operator) while input() blocks the calling loop forever.
+            # Remote incident 2026-12: an agent's ```execute /fox enable```
+            # parked the whole session in input() — "no prompt, no
+            # output, no window", Escape dead (reader stopped, terminal
+            # cooked), session log truncated mid-command. Disable input()
+            # for the window; plugins with EOFError handling (the
+            # browser prompts) degrade to their documented defaults, and
+            # a plugin that crashes is reported as a failed command
+            # instead of hanging the loop. The REPL dispatch path
+            # (registry.dispatch) is uncaptured, so operator-typed
+            # commands keep their real prompts.
+            real_input = builtins.input
+            def _no_input(prompt=""):
+                raise EOFError("input() is disabled during captured "
+                               "plugin dispatch — the operator cannot "
+                               "see the prompt (print instructions or "
+                               "accept an argument instead)")
+            builtins.input = _no_input
             try:
                 cmd.handler(args_str, history, cmd_log)
                 result = captured.getvalue()
             finally:
                 sys.stdout = old_stdout
+                builtins.input = real_input
         return result
 
 registry = CommandRegistry()
@@ -6016,6 +6038,381 @@ def cmd_provider_autoscan(input_fn=input, scan_fn=None, models_fn=None):
             return added
 
 
+# ──────────────────────────────────────────────────────────────────
+# /swarm — ONE command that sets up the entire provider swarm.
+# Auto-scans local + LAN endpoints, merges every already-configured
+# (or keyed) provider, asks at most ONE question (which endpoint is
+# the main agent), then wires the rest as the subagent pool +
+# fallback chain and prints the resulting lineup.
+# ──────────────────────────────────────────────────────────────────
+
+def _short_base(url):
+    """Short display form of an API base: host:port (scheme and /v1 stripped)."""
+    u = (url or "").strip()
+    for p in ("http://", "https://"):
+        if u.startswith(p):
+            u = u[len(p):]
+            break
+    u = u.rstrip('/')
+    if u.endswith('/v1'):
+        u = u[:-3]
+    return u
+
+
+def _swarm_scan_default():
+    """Local + LAN sweep across every known OpenAI-compatible port (the
+    /provider autoscan probe set; the LAN prober retries busy boxes)."""
+    probes = [(sug, label, f"http://127.0.0.1:{port}/v1")
+              for port, sug, label in AUTOSCAN_PORTS]
+    try:
+        out = detect_local_servers(timeout=0.35, probes=probes) or []
+    except Exception:
+        out = []
+    try:
+        out += detect_lan_servers(ports=AUTOSCAN_PORTS) or []
+    except Exception:
+        pass
+    return out
+
+
+def _swarm_models_default(api_base):
+    try:
+        # "" (not None): never send the session key to an unknown LAN host
+        return [m["id"] for m in fetch_models_from(api_base, "", timeout=6)]
+    except Exception:
+        return []
+
+
+def _swarm_usable_providers():
+    """Providers that can actually serve a swarm right now: the active
+    provider, every user-configured entry (config.json providers section
+    with a base plus a model or a key), and keyed registry rows (cloud
+    providers the user gave a key via /provider key). Factory built-ins
+    with no key and no config entry never auto-join — polling them would
+    only burn timeouts. Order: active first, then the rest sorted."""
+    out = []
+    _active = (Config.PROVIDER or "").strip()
+    if _active and _active in PROVIDER_REGISTRY \
+            and (PROVIDER_REGISTRY.get(_active) or {}).get("api_base"):
+        out.append(_active)
+    try:
+        with open(Config.CONFIG_FILE, 'r', encoding='utf-8') as f:
+            _cfg_provs = (json.load(f) or {}).get("providers") or {}
+    except Exception:
+        _cfg_provs = {}
+    for pname in sorted(_cfg_provs):
+        if pname in out or pname == _active:
+            continue
+        prow = _cfg_provs[pname] or {}
+        if not (prow.get("api_base") or "").strip():
+            continue
+        _mreg = PROVIDER_REGISTRY.get(pname) or {}
+        if (prow.get("model") or _mreg.get("model")
+                or prow.get("api_key") or _row_key_list(_mreg)):
+            out.append(pname)
+    for pname in sorted(PROVIDER_REGISTRY):
+        if pname in out or pname == _active:
+            continue
+        row = PROVIDER_REGISTRY.get(pname) or {}
+        if (row.get("api_base") or "").strip() and _row_key_list(row):
+            out.append(pname)
+    return out
+
+
+def _swarm_print_summary(members):
+    """One-glance swarm lineup (main + workers with their colors +
+    failover order), drawn in the standard result box."""
+    t = T()
+    _ansi = ansi_enabled()
+    main = members[0]
+    workers = members[1:]
+    reg = PROVIDER_REGISTRY.get(main) or {}
+    lines = [f"{t['accent']}● main{RST}      {t['bright']}{main}{RST}"
+             f" — {reg.get('model') or Config.MODEL or '(no model)'}"
+             f" @ {_short_base(reg.get('api_base') or '')}"]
+    if not workers:
+        lines.append(f"{t['dim']}● workers   none — single provider"
+                     f" (add more: /swarm add <name>){RST}")
+    for i, w in enumerate(workers):
+        c = _SUBAGENT_COLOR_PALETTE[i % len(_SUBAGENT_COLOR_PALETTE)] if _ansi else ""
+        cn = _SUBAGENT_COLOR_NAMES[i % len(_SUBAGENT_COLOR_NAMES)]
+        wreg = PROVIDER_REGISTRY.get(w) or {}
+        lines.append(f"{c}● worker {i + 1}{RST} {c}{w}{RST}"
+                     f" — {wreg.get('model') or '(no model)'}"
+                     f" @ {_short_base(wreg.get('api_base') or '')}"
+                     f" {t['dim']}({cn}){RST}")
+    if workers:
+        lines.append(f"{t['dim']}failover:  {' → '.join(members)}{RST}")
+        lines.append(f"{t['dim']}subagents + main auto-route to the next worker on failure{RST}")
+    box("SWARM", "\n".join(lines), "primary")
+
+
+def _swarm_usage():
+    t = T()
+    print(f"  {t['dim']}Usage:{RST}")
+    print(f"    {t['bright']}/swarm{RST}               scan + add everything; one main, rest = workers")
+    print(f"    {t['bright']}/swarm status{RST}        show the current lineup")
+    print(f"    {t['bright']}/swarm main <name>{RST}    make <name> the main agent")
+    print(f"    {t['bright']}/swarm add <name>{RST}     add a provider to the swarm")
+    print(f"    {t['bright']}/swarm remove <name>{RST}  drop a provider from the swarm")
+    print(f"    {t['bright']}/swarm reset{RST}         back to a single provider")
+
+
+def _swarm_status():
+    """/swarm status — current lineup: main provider+model, each worker
+    with its color, fallback order."""
+    t = T()
+    main = (Config.PROVIDER or "").strip()
+    if not main:
+        print(f"  {t['warn']}No provider active — run /setup or /swarm first.{RST}")
+        return []
+    workers = _fallback_chain(main)
+    _swarm_print_summary([main] + workers)
+    if not workers:
+        print(f"  {t['dim']}Single-provider mode. Run {t['bright']}/swarm{RST}"
+              f"{t['dim']} to build a swarm from every endpoint/provider you have.{RST}")
+    return [main] + workers
+
+
+def _swarm_set_main(name):
+    """Swap roles: `name` becomes the main agent, the old main joins the
+    worker pool."""
+    t = T()
+    if name not in PROVIDER_REGISTRY:
+        print(f"  {t['dim']}No provider f'{name}'. Existing: /provider list{RST}")
+        return []
+    _old = (Config.PROVIDER or "").strip()
+    if name == _old:
+        print(f"  {t['dim']}{name} is already the main agent.{RST}")
+        return [name] + _fallback_chain(name)
+    # Role swap: the new main leaves the pool, the old main joins it.
+    _fb = [n for n in (Config.SUBAGENT_FALLBACKS or []) if n != name]
+    if _old and _old in PROVIDER_REGISTRY and _old not in _fb:
+        _fb.append(_old)
+    _switch_main_provider(name)
+    try:
+        Config.SUBAGENT_FALLBACKS = _fb
+        Config.save_config()
+    except Exception:
+        pass
+    _swarm_print_summary([name] + _fb)
+    return [name] + _fb
+
+
+def _swarm_add(name):
+    t = T()
+    if name not in PROVIDER_REGISTRY:
+        print(f"  {t['dim']}No provider f'{name}'. Add one first: /provider add"
+              f" <name> <base>, then /swarm add {name}.{RST}")
+        return []
+    main = (Config.PROVIDER or "").strip()
+    if name == main:
+        print(f"  {t['dim']}{name} IS the main agent — swarm workers are the other"
+              f" providers. Change roles with /swarm main <name>.{RST}")
+        return [main] + _fallback_chain(main)
+    if name in (Config.SUBAGENT_FALLBACKS or []):
+        print(f"  {t['dim']}{name} is already in the swarm. Lineup: /swarm status{RST}")
+        return [main] + _fallback_chain(main)
+    try:
+        Config.SUBAGENT_FALLBACKS = list(Config.SUBAGENT_FALLBACKS or []) + [name]
+        Config.save_config()
+    except Exception:
+        pass
+    print(f"  {t['bright']}+ {name} joined the swarm (subagent pool + fallback chain){RST}")
+    members = [main] + _fallback_chain(main)
+    _swarm_print_summary(members)
+    return members
+
+
+def _swarm_remove(name):
+    t = T()
+    if name == (Config.PROVIDER or "").strip():
+        print(f"  {t['warn']}f'{name}' is the MAIN agent — pick a new main first:"
+              f" {t['bright']}/swarm main <other>{RST}")
+        return []
+    _fb = [n for n in (Config.SUBAGENT_FALLBACKS or []) if n != name]
+    if len(_fb) == len(Config.SUBAGENT_FALLBACKS or []):
+        print(f"  {t['dim']}f'{name}' is not in the swarm. Lineup: /swarm status{RST}")
+        return []
+    Config.SUBAGENT_FALLBACKS = _fb
+    Config.save_config()
+    print(f"  {t['bright']}- {name} left the swarm (provider config kept){RST}")
+    main = (Config.PROVIDER or "").strip()
+    _swarm_print_summary([main] + _fb)
+    return [main] + _fb
+
+
+def _swarm_reset():
+    t = T()
+    main = (Config.PROVIDER or "").strip()
+    Config.SUBAGENT_FALLBACKS = []
+    Config.save_config()
+    print(f"  {t['bright']}* Swarm cleared — single provider: {main or 'none'}{RST}")
+    print(f"  {t['dim']}Providers keep their config; rebuild anytime with /swarm{RST}")
+    return [main] if main else []
+
+
+def cmd_swarm(args_str="", input_fn=input, scan_fn=None, models_fn=None):
+    """/swarm — one command that sets up the entire provider swarm.
+
+    Auto-scans local + LAN endpoints, merges every already-configured
+    (or keyed) provider, asks AT MOST ONE question — which endpoint is
+    the main agent — then wires the rest as the subagent pool +
+    fallback chain and prints the resulting lineup with colors.
+
+        /swarm                    full auto: scan → add all → pick main
+        /swarm status             show the current lineup
+        /swarm main <name>        change which provider is the main agent
+        /swarm add <name>         add one more provider to the swarm
+        /swarm remove <name>      drop a provider from the swarm
+        /swarm reset              back to a single provider
+
+    Returns the swarm member names, main first ([] when nothing usable).
+    """
+    t = T()
+    parts = (args_str or "").split()
+    sub = parts[0].lower() if parts else ""
+
+    # ── subcommands ──
+    if sub in ("status", "show"):
+        return _swarm_status()
+    if sub in ("help", "?", "usage"):
+        _swarm_usage()
+        return []
+    if sub == "main":
+        if len(parts) < 2:
+            print(f"  {t['dim']}Usage: /swarm main <provider>{RST}")
+            return []
+        return _swarm_set_main(parts[1])
+    if sub == "add":
+        if len(parts) < 2:
+            print(f"  {t['dim']}Usage: /swarm add <provider>{RST}")
+            return []
+        return _swarm_add(parts[1])
+    if sub in ("remove", "rm", "delete", "del"):
+        if len(parts) < 2:
+            print(f"  {t['dim']}Usage: /swarm remove <provider>{RST}")
+            return []
+        return _swarm_remove(parts[1])
+    if sub == "reset":
+        return _swarm_reset()
+    if sub:
+        print(f"  {t['dim']}Unknown subcommand f'{sub}'.{RST}")
+        _swarm_usage()
+        return []
+
+    # ── bare /swarm: full auto setup ──
+    scan = scan_fn or _swarm_scan_default
+    models_of = models_fn or _swarm_models_default
+
+    print(f"\n  {t['bright']}Swarm setup{RST} {t['dim']}— scanning local + LAN endpoints,"
+          f" then merging configured providers...{RST}")
+    try:
+        found = scan() or []
+    except Exception as e:
+        found = []
+        print(f"  {t['warn']}Scan failed: {e}{RST}")
+    found = _dedupe_detected(found)
+
+    # Candidate rows: scanned endpoints first (locals ahead of LAN hits),
+    # then every usable configured provider not already covered by a scan.
+    rows = []          # {"name","base","model","label","scanned"}
+    seen_ep = set()
+    scanned_any = False
+    for d in found:
+        base = (d.get("api_base") or "").strip()
+        if not base:
+            continue
+        ep = _base_endpoint(base)
+        if ep in seen_ep:
+            continue
+        seen_ep.add(ep)
+        scanned_any = True
+        # Reuse the provider name when this endpoint is already configured
+        # (one box = one provider; never list llamacpp AND llamacpp2).
+        name = None
+        for pn, prow in PROVIDER_REGISTRY.items():
+            if _base_endpoint(prow.get("api_base") or "") == ep:
+                name = pn
+                break
+        if name:
+            model = ((PROVIDER_REGISTRY.get(name) or {}).get("model") or "").strip()
+        else:
+            name = _dedupe_provider_name(d.get("suggest") or "server")
+            try:
+                ms = list(models_of(base) or [])
+            except Exception:
+                ms = []
+            model = ms[0] if ms else ""
+        Config.set_provider_entry(name, api_base=base, model=model or None)
+        rows.append({"name": name, "base": base, "model": model,
+                     "label": d.get("label") or base, "scanned": True})
+    for pname in _swarm_usable_providers():
+        reg = PROVIDER_REGISTRY.get(pname) or {}
+        base = (reg.get("api_base") or "").strip()
+        if not base or _base_endpoint(base) in seen_ep:
+            continue
+        seen_ep.add(_base_endpoint(base))
+        rows.append({"name": pname, "base": base,
+                     "model": (reg.get("model") or "").strip(),
+                     "label": pname, "scanned": False})
+
+    if not rows:
+        print(f"  {t['warn']}No endpoints found and no usable providers configured.{RST}")
+        print(f"  {t['dim']}Start a local server (llama.cpp/ollama), connect LAN boxes,"
+              f" or run {t['bright']}/setup{RST}{t['dim']} for a cloud provider — then /swarm again.{RST}")
+        return []
+
+    # ONE question at most: which endpoint is the main agent.
+    if len(rows) == 1:
+        pick = 0
+    else:
+        print(f"\n  {t['bright']}Swarm candidates:{RST}")
+        for i, r in enumerate(rows, 1):
+            _src = "scanned" if r["scanned"] else "configured"
+            _m = f"  {t['dim']}model: {r['model']}{RST}" if r["model"] else ""
+            print(f"   {t['primary']}{i}.{RST} {t['bright']}{r['name']}{RST}"
+                  f" {t['dim']}({_src}) {_short_base(r['base'])}{_m}{RST}")
+        # Default: the first scanned endpoint (locals come first); with no
+        # scan hits, keep the current provider if it is on the list.
+        _default = 1
+        if not scanned_any:
+            for i, r in enumerate(rows, 1):
+                if r["name"] == (Config.PROVIDER or "").strip():
+                    _default = i
+                    break
+        try:
+            _sel = input_fn(rl_prompt(
+                f"  Main agent? [1-{len(rows)}, Enter={_default}]: ")).strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return []
+        if _sel.isdigit() and 1 <= int(_sel) <= len(rows):
+            pick = int(_sel) - 1
+        else:
+            pick = _default - 1
+
+    main_row = rows[pick]
+    workers = [r for i, r in enumerate(rows) if i != pick]
+
+    # Wire the main agent through the same machinery /model and
+    # /provider use share (base + key + model in one call).
+    if main_row["name"] != (Config.PROVIDER or "").strip() or not (Config.MODEL or "").strip():
+        _switch_main_provider(main_row["name"])
+
+    # Everything else: subagent pool + fallback chain, saved in one pass.
+    for r in workers:
+        Config.set_provider_entry(r["name"], api_base=r["base"], model=r["model"] or None)
+    members = [main_row["name"]] + [r["name"] for r in workers]
+    try:
+        Config.SUBAGENT_FALLBACKS = [r["name"] for r in workers]
+        Config.save_config()
+    except Exception:
+        pass
+    _swarm_print_summary(members)
+    return members
+
+
 _T_CACHE = {}
 def T():
     if not ansi_enabled():
@@ -8463,7 +8860,14 @@ def _split_plugin_block(block):
     Single-line compounds are split on top-level `;` when at least one
     segment is a Prism32 agent command (`sleep 480; /subagents` used to
     run as pure shell: the sleep burned 8 minutes, the /subagents part
-    failed with 'No such file', and the agent polled nothing)."""
+    failed with 'No such file', and the agent polled nothing), or when a
+    segment BEYOND THE FIRST leads with a registered plugin command
+    (`/fox status 2>/dev/null; /chrome status; echo ---; which firefox`
+    used to be claimed whole by the /fox router — the shell segments
+    never ran and the agent saw only the fox line; remote session
+    2026-12). First-segment-only plugin matches stay whole so plugin
+    arguments may legitimately contain top-level `;` (`/fox js
+    alert(1); console.log(2)`)."""
     lines = [ln.strip() for ln in (block or '').splitlines() if ln.strip()]
     if len(lines) > 1 and all(ln.startswith('/') for ln in lines):
         return lines
@@ -8476,6 +8880,14 @@ def _split_plugin_block(block):
                         for s in segs)
         if has_agent:
             return segs
+        try:
+            plugin_names = {n.lower() for n in registry.names()}
+        except Exception:
+            plugin_names = set()
+        for s in segs[1:]:
+            m = _RE_AGENT_SEGMENT.match(s.strip())
+            if m and m.group(1).lower() in plugin_names:
+                return segs
     return [block] if (block or '').strip() else []
 
 # ── Subagent completion notification ─────────────────────────────
@@ -12327,6 +12739,10 @@ def get_cmd_help():
 
  {bold}Configuration{reset}
     /setup               One-command first-run: provider → key → model → live
+    /swarm               One-command swarm: scan local+LAN + configured
+                        providers → pick main → rest = subagent pool
+    /swarm status        Show the swarm lineup (main, workers, failover)
+    /swarm main <name>   Make <name> the main agent (old main joins pool)
     /version            Version, Python, platform, and runtime dir
     /agentname <name>    Set the name shown before assistant responses
     /model [search]      Browse & assign models (main/subagent slots, pricing)
@@ -13625,6 +14041,15 @@ def main():
                     print(f"  {t['dim']}  provider autoscan (or /lan scan) — find OpenAI-compatible servers{RST}")
             else:
                 cmd_provider_menu()
+            print()
+            continue
+
+
+        if cmd == 'swarm':
+            # /swarm — ONE command that builds the whole provider swarm:
+            # scan local + LAN, add everything, pick a main (one question),
+            # wire the rest as the subagent pool + fallback chain.
+            cmd_swarm(args_str)
             print()
             continue
 
@@ -14950,7 +15375,7 @@ def main():
                         print(f"  {t['primary']}{start + i:>3}.{RST} {m['id'][:44]}"
                               f" {t['accent']}[{m['provider']}]{RST}{pricing}{t['bright']}{is_sub}{RST}")
                     print(f" {t['dim']}{'─' * 72}{RST}")
-                    print(f"  {t['dim']}n next  p prev  /text{RST}{t['bright']} search  q{RST}{t['dim']}uit{RST}{t['bright']}  <number>{RST}{t['dim']} select  clear{RST}{t['dim']} (use main){RST}")
+                    print(f"  {t['dim']}n next  p prev  /text{RST}{t['bright']} search  q{RST}{t['dim']}uit{RST}{t['bright']}  <number>{RST}{t['dim']} select  clear{RST}{t['dim']} (use main){RST}{t['bright']}  pool{RST}{t['dim']} (all providers){RST}")
                     try:
                         sel = input(rl_prompt(f" {t['bright']}sam{RST} {t['primary']}>{RST} ")).strip().lower()
                     except (EOFError, KeyboardInterrupt):
@@ -14967,6 +15392,24 @@ def main():
                         Config.SUBAGENT_MODEL = ""
                         Config.save_config()
                         print("  Subagent model cleared (will use main model).")
+                        break
+                    if sel == 'pool':
+                        # Whole-pool routing: drop the single subagent slot
+                        # (subagents start on the main provider) and
+                        # register every OTHER usable provider as the
+                        # subagent pool — runs auto-route across it.
+                        Config.SUBAGENT_MODEL = ""
+                        Config.SUBAGENT_PROVIDER = ""
+                        _pool = [p for p in _swarm_usable_providers()
+                                 if p != (Config.PROVIDER or "").strip()]
+                        if not _pool:
+                            print(f"  {t['warn']}No other providers configured —"
+                                  f" run {t['bright']}/swarm{RST}{t['warn']} to build a pool first.{RST}")
+                            break
+                        Config.SUBAGENT_FALLBACKS = _pool
+                        Config.save_config()
+                        print(f"  {t['bright']}+ Subagents use the whole pool: {', '.join(_pool)}{RST}")
+                        print(f"  {t['dim']}Each run starts on the main provider and auto-routes across the pool.{RST}")
                         break
                     if sel.startswith('/'):
                         search_term = sel[1:]
@@ -16876,7 +17319,7 @@ def cmd_provider_menu(input_fn=input, detect_fn=detect_local_servers):
         print(f" {'─' * 62}")
         try:
             c = input_fn(rl_prompt(
-                f"  Select 1-{len(rows)}, [a]dd, [l]an scan, [r]escan, [q]uit: ")).strip().lower()
+                f"  Select 1-{len(rows)}, [a]dd, [s]warm, [l]an scan, [r]escan, [q]uit: ")).strip().lower()
         except (EOFError, KeyboardInterrupt):
             print()
             return
@@ -16884,6 +17327,11 @@ def cmd_provider_menu(input_fn=input, detect_fn=detect_local_servers):
             return
         if c == "a":
             cmd_provider_add_interactive(input_fn=input_fn)
+            continue
+        if c in ("s", "swarm"):
+            # [s]warm: set up the whole swarm from all providers in one
+            # pass (scan + configured → main + subagent pool).
+            cmd_swarm("", input_fn=input_fn)
             continue
         if c in ("l", "lan"):
             print(f"  {t['dim']}Scanning {_local_subnet_prefix() or 'the local'}.0/24 for servers...{RST}")
@@ -16900,7 +17348,7 @@ def cmd_provider_menu(input_fn=input, detect_fn=detect_local_servers):
         if c == "r":
             continue  # loop re-probes
         if not c.isdigit() or not (1 <= int(c) <= len(rows)):
-            print(f"  {t['dim']}Choose a number 1-{len(rows)}, a, r, or q.{RST}")
+            print(f"  {t['dim']}Choose a number 1-{len(rows)}, a, s, r, or q.{RST}")
             continue
         row = rows[int(c) - 1]
         if row.get("detected_new"):

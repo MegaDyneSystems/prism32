@@ -1631,6 +1631,23 @@ def _parse_browser_choice(text):
     return _BROWSER_CHOICES.get((text or "").strip().lower())
 
 
+def _interactive_stdio():
+    """True only when BOTH ends are interactive: stdin a tty (the
+    operator can answer) AND stdout a tty (the operator can SEE the
+    question). Dispatch contexts capture stdout (Prism32's
+    dispatch_capture swaps in a StringIO so the calling agent receives
+    the output) — a prompt printed there is invisible, and blocking on
+    input() parks the whole agent loop forever with no way for the
+    operator to know why (remote-session report 2026-12: '/fox enable
+    did nothing — no prompt, no output, no window'; the REPL path runs
+    plugins uncaptured, so operator-typed commands still get real
+    prompts)."""
+    try:
+        return sys.stdin.isatty() and sys.stdout.isatty()
+    except Exception:
+        return False
+
+
 def _prompt_which_browser():
     """The enable-flow question. Interactive stdin reads an answer
     (re-asking on garbage); non-interactive contexts show the prompt
@@ -1640,9 +1657,9 @@ def _prompt_which_browser():
     print("  2. Chrome")
     print("  3. Both")
     print("  4. None (skip)")
-    if not sys.stdin.isatty():
-        print("  (stdin is not interactive — defaulting to 1. Firefox; "
-              "pass browser=chrome|both|none to choose otherwise)")
+    if not _interactive_stdio():
+        print("  (context is not interactive — defaulting to 1. Firefox; "
+              "pass browser=firefox|chrome|both|none to choose otherwise)")
         return "firefox"
     while True:
         try:
@@ -1682,8 +1699,8 @@ def _prompt_window_mode():
     print(WINDOW_MODE_PROMPT)
     print("  1. Separate automation window (recommended)")
     print("  2. Current browser")
-    if not sys.stdin.isatty():
-        print("  (stdin is not interactive — defaulting to 1. Separate "
+    if not _interactive_stdio():
+        print("  (context is not interactive — defaulting to 1. Separate "
               "automation window (recommended); pass "
               "window=separate|current to choose otherwise)")
         return "separate"
@@ -1771,8 +1788,8 @@ def _browser_ask():
     print("Which browser should handle this?")
     print("  1. Firefox")
     print("  2. Chrome")
-    if not sys.stdin.isatty():
-        print("  (stdin is not interactive — defaulting to 1. Firefox)")
+    if not _interactive_stdio():
+        print("  (context is not interactive — defaulting to 1. Firefox)")
         return "firefox"
     while True:
         try:
@@ -2111,10 +2128,10 @@ def _fox_enable(rest):
         running = _firefox_running()
 
     if running and not now:
-        if not sys.stdin.isatty():
+        if not _interactive_stdio():
             # Non-interactive context: NEVER kill anything. Instruct.
             print(f"firefox: {ENABLE_NOTICE}")
-            print("  (stdin is not interactive, so Firefox was NOT "
+            print("  (context is not interactive, so Firefox was NOT "
                   "closed — re-run /fox enable in your terminal to "
                   "confirm the one-time restart, or use '/fox enable "
                   "now' to skip the confirmation)")

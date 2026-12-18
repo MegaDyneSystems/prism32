@@ -1387,6 +1387,19 @@ def _parse_window_choice(text):
     return _WINDOW_CHOICES.get((text or "").strip().lower())
 
 
+def _interactive_stdio():
+    """True only when BOTH ends are interactive: stdin a tty (the
+    operator can answer) AND stdout a tty (the operator can SEE the
+    question). Dispatch contexts capture stdout (Prism32's
+    dispatch_capture swaps in a StringIO) — a prompt printed there is
+    invisible and input() hangs the agent loop forever (see the
+    firefox plugin's twin helper for the 2026-12 incident)."""
+    try:
+        return sys.stdin.isatty() and sys.stdout.isatty()
+    except Exception:
+        return False
+
+
 def _prompt_window_mode():
     """The enable-flow question: separate automation window (recommended)
     or the operator's current browser?  Interactive stdin reads an
@@ -1396,8 +1409,8 @@ def _prompt_window_mode():
     print(WINDOW_MODE_PROMPT)
     print("  1. Separate automation window (recommended)")
     print("  2. Current browser")
-    if not sys.stdin.isatty():
-        print("  (stdin is not interactive — defaulting to 1. Separate "
+    if not _interactive_stdio():
+        print("  (context is not interactive — defaulting to 1. Separate "
               "automation window (recommended); pass "
               "window=separate|current to choose otherwise)")
         return "separate"
@@ -1692,9 +1705,9 @@ def _chrome_enable(rest):
         running = _chrome_running()
 
     if running and not now:
-        if not sys.stdin.isatty():
+        if not _interactive_stdio():
             print(f"chrome: {ENABLE_NOTICE}")
-            print("  (stdin is not interactive, so Chrome was NOT "
+            print("  (context is not interactive, so Chrome was NOT "
                   "closed — re-run /chrome enable in your terminal to "
                   "confirm the one-time restart, or use '/chrome enable "
                   "now' to skip the confirmation)")
