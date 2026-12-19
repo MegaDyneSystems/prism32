@@ -194,6 +194,58 @@ def test_subagent_rotates_after_budget_on_slow_failure(monkeypatch):
         (Config.PROVIDER, Config.MODEL, Config.API_KEY, Config.API_BASE) = orig
 
 
+def test_subagent_empty_ladder_exhaustion_rotates(monkeypatch):
+    """ollama-163 compat incident 2026-12-18: an endpoint that answers
+    HTTP 200 with an empty body ('' — /v1/models fine, completions {})
+    burned the 3-retry 'empty' ladder in ~6s, far under the 30s elapsed
+    failover budget, and the run DIED with [SUBAGENT ERROR] No response
+    without ever rotating to the healthy fallback. Ladder exhaustion must
+    be a failover trigger when fallback providers remain."""
+    snapshot = {k: dict(v) for k, v in PROVIDER_REGISTRY.items()}
+    orig = (Config.PROVIDER, Config.MODEL, Config.API_KEY, Config.API_BASE)
+    try:
+        PROVIDER_REGISTRY.clear()
+        PROVIDER_REGISTRY["p1"] = {"api_base": "http://p1.example/v1", "model": "m",
+                                   "default_key": "sk-1", "name": "P1"}
+        PROVIDER_REGISTRY["p2"] = {"api_base": "http://p2.example/v1", "model": "m",
+                                   "default_key": "sk-2", "name": "P2"}
+        Config.PROVIDER = "p1"
+        Config.MODEL = "m"
+        Config.API_KEY = "sk-1"
+        Config.API_BASE = "http://p1.example/v1"
+
+        calls = {"bases": []}
+
+        def fake_ask_ai(messages, stream=None, api_base=None, **k):
+            calls["bases"].append(api_base)
+            # p1 answers empty 200s forever; p2 works
+            if "p1.example" in str(api_base):
+                return ""
+            return "task complete: fixed"
+
+        monkeypatch.setattr(prism32, "ask_ai", fake_ask_ai)
+        monkeypatch.setattr(prism32, "check_endpoint_reachable", lambda *a, **k: (True, ""))
+        monkeypatch.setattr(prism32, "_SA_EMPTY_RETRY_DELAY", 0)
+        # Realistic budget: elapsed-time branch must NOT fire (~6s of
+        # zero-delay retries < 30) — only ladder exhaustion rotates.
+        monkeypatch.setattr(prism32, "_FAILOVER_PROVIDER_BUDGET", 30)
+
+        sa = SubAgent("t", max_steps=8, provider="p1", fallback_providers=["p2"])
+        sa._run_loop()
+        assert sa.used_providers == ["p1", "p2"], (
+            "empty-200 endpoint must rotate to the fallback, got %r" % (sa.used_providers,))
+        assert sa.resolved_provider == "p2"
+        assert not str(sa.result or "").startswith("[SUBAGENT ERROR]")
+        assert sa.result == "task complete: fixed"
+        # p1 was tried, retried, then abandoned for p2 — never re-visited
+        assert calls["bases"].count("http://p1.example/v1") >= 3
+        assert calls["bases"].count("http://p2.example/v1") >= 1
+    finally:
+        PROVIDER_REGISTRY.clear()
+        PROVIDER_REGISTRY.update(snapshot)
+        (Config.PROVIDER, Config.MODEL, Config.API_KEY, Config.API_BASE) = orig
+
+
 def test_subagent_preflight_fails_over_to_fallback(monkeypatch):
     """A disappeared local endpoint must route the run to the fallback
     pool at the pre-flight instead of dying with 'unreachable'."""

@@ -520,3 +520,37 @@ def test_stream_response_never_tears_down_outer_reader():
     finally:
         _INTERJECTION_ACTIVE = False
         clear_agent_cancel()
+
+
+def test_raw_swarm_prompt_consumes_result_once():
+    """Live swarm session 2026-12-18: a line typed at the raw swarm prompt
+    (subagents running) was echoed 'You: ...' TWICE and appended to history
+    twice — _interjection_poll stores the submitted line in
+    _INTERJECTION_RESULT on Enter, and the prompt's return value is the
+    REPL line itself. The stale global then re-delivered the same text at
+    the next pause-gate / post-stream interjection check. The prompt must
+    clear the channel it consumed."""
+    global _INTERJECTION_RESULT, _VIEWED_SESSION, _interjection_poll
+    _real_poll = _interjection_poll
+
+    def _fake_poll():
+        # Behave like the Enter branch: set the global, return the line.
+        _set_interjection_result("typed at the swarm prompt")
+        return "typed at the swarm prompt"
+
+    def _set_interjection_result(val):
+        global _INTERJECTION_RESULT
+        _INTERJECTION_RESULT = val
+
+    _VIEWED_SESSION = "main"
+    try:
+        _interjection_poll = _fake_poll
+        out = _read_input_raw_while_swarm()
+        assert out == "typed at the swarm prompt"
+        assert _INTERJECTION_RESULT is None, (
+            "raw swarm prompt left the stale _INTERJECTION_RESULT — the "
+            "same line gets delivered (and echoed) a second time")
+    finally:
+        _interjection_poll = _real_poll
+        _INTERJECTION_RESULT = None
+        _VIEWED_SESSION = "main"

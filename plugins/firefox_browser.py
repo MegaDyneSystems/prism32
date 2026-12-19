@@ -172,6 +172,18 @@ from urllib.parse import quote_plus
 # Prism32 plugin API (set by register()).
 api = None
 
+
+def _spawn_env():
+    """Child env with desktop DISPLAY/XAUTHORITY discovery — /fox over
+    SSH on a machine with a live desktop session used to die with 'no
+    DISPLAY environment variable specified' (remote session 2026-12-18)."""
+    try:
+        if api is not None and hasattr(api, 'spawn_env'):
+            return api.spawn_env()
+    except Exception:
+        pass
+    return None
+
 # ── Locations (all plugin files live under ~/.prism32/firefox/) ──
 FOX_DIR = os.path.join(os.path.expanduser("~"), ".prism32", "firefox")
 STATE_FILE = os.path.join(FOX_DIR, "state.json")
@@ -1056,7 +1068,8 @@ def _spawn_firefox(argv):
     try:
         return subprocess.Popen(
             argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL, start_new_session=True)
+            stdin=subprocess.DEVNULL, start_new_session=True,
+            env=_spawn_env())
     except OSError as exc:
         print(f"firefox: failed to launch Firefox: {exc}")
         return None

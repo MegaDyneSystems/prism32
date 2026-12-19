@@ -207,6 +207,39 @@ def test_multiline_all_slash_blocks_still_split():
     assert got == ["/quantum k:v", "/remember hello"]
 
 
+def test_first_segment_agent_command_keeps_semicolons_whole():
+    """Live swarm 2026-12-18: '/quantum netshare_audit_verdict:FAIL - owned
+    by labuser; service enabled+active' split at the VALUE's semicolon —
+    the second half ran as a shell command ('service: command not found')
+    and half the agent's verdict was lost. A first-segment agent command
+    keeps the line whole; only a command BEYOND the first triggers the
+    split."""
+    line = ("/quantum netshare_audit_verdict:FAIL - /opt/netshare owned by "
+            "labcomputer21; service enabled+active but runs as user with "
+            "plaintext password in unit")
+    assert _split_plugin_block(line) == [line]
+    # The full value (with the semicolon) round-trips through the router.
+    out = prism32._try_plugin_cmd(line)
+    assert out is not None and "service enabled+active" in out
+
+
+def test_first_segment_agent_command_with_later_shell_stays_whole():
+    # '/subagents; sleep 480' no longer splits — but must still dispatch
+    # as the agent command, not die as '/subagents: command not found'.
+    segs = _split_plugin_block("/subagents; sleep 480")
+    assert segs == ["/subagents; sleep 480"]
+    out = prism32._try_plugin_cmd("/subagents; sleep 480")
+    assert out is not None, "glued-separator compound must dispatch as agent cmd"
+
+
+def test_shell_first_compound_still_splits():
+    # The documented poll pattern keeps splitting.
+    assert _split_plugin_block("sleep 480; /subagents") == \
+        ["sleep 480", "/subagents"]
+    got = _split_plugin_block('git add -A; git commit -m "x"; /remember "done"')
+    assert got == ['git add -A', 'git commit -m "x"', '/remember "done"']
+
+
 # ── RepeatGuard normalization ────────────────────────────────────
 
 def test_repeat_guard_catches_numeric_variants():

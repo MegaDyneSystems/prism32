@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Prism32 v7.9.1 - MegaDyne Systems Terminal Agent
+Prism32 v7.9.6 - MegaDyne Systems Terminal Agent
 Orange phosphor vibes. Pure terminal energy.
 """
 import urllib.request
@@ -316,6 +316,23 @@ class PluginAPI:
             t.daemon = True
             self._timers = [t]
             t.start()
+
+    def spawn_env(self):
+        """Full child-process environment for plugin subprocess launches
+        (browser binaries, GUI tools): os.environ + $ROOT_PASS (when
+        configured) + desktop DISPLAY/XAUTHORITY discovery so /fox and
+        /chrome work over SSH on machines with a live desktop session
+        (remote incident 2026-12-18: 'no DISPLAY environment variable
+        specified')."""
+        env = dict(os.environ)
+        if not Platform.WINDOWS:
+            if Config.ROOT_PASS:
+                env['ROOT_PASS'] = Config.ROOT_PASS
+            try:
+                env.update(_discover_display_env())
+            except Exception:
+                pass
+        return env
 
     def http_get(self, url, headers=None, timeout=10):
         import urllib.request
@@ -1480,6 +1497,7 @@ def _default_config_snapshot():
         "max_response_tokens": 8192,
         "cmd_timeout": 600,
         "ai_timeout": 3600,
+        "sse_first_token_timeout": 600,
         "max_memory_ctx": 1024,
         "subagent_model": "",
         "agent_name": "MDS",
@@ -4637,6 +4655,15 @@ class Config:
     # (3600s, for queued flex tiers) let one pathological subagent step
     # stall for hours; subagents get a tight bound instead.
     SUBAGENT_AI_TIMEOUT = 300
+    # First-token watchdog for streaming responses: seconds a stream may
+    # stay silent BEFORE its first line before the request is aborted as a
+    # network error (retry / swarm failover then engage). Big llama.cpp
+    # prompt evals legitimately run minutes, so 600s; 0 disables. Without
+    # this the only bound was the raw socket timeout (AI_TIMEOUT = 3600s
+    # for the main agent) — a wedged endpoint meant a full hour of dead
+    # air with no failover (remote incident 2026-12-18: 22-minute silent
+    # prompt eval on a busy box, no status, no rotation).
+    SSE_FIRST_TOKEN_TIMEOUT = 600
     # Per-todo mission shard budget. Default 25; raise with
     # /maxsteps mission <n> when device-automation shards legitimately
     # need more steps (the old hardcoded ceiling marked them failed).
@@ -4749,6 +4776,7 @@ class Config:
                 "auto_compact_tokens": cls.AUTO_COMPACT_TOKENS,
                 "auto_compact_pct": cls.AUTO_COMPACT_PCT,
                 "subagent_ai_timeout": cls.SUBAGENT_AI_TIMEOUT,
+                "sse_first_token_timeout": cls.SSE_FIRST_TOKEN_TIMEOUT,
                 "mission_max_steps": cls.MISSION_MAX_STEPS,
                 "auto_save_interval": cls.AUTO_SAVE_INTERVAL,
                 "stream": cls.STREAM,
@@ -5056,6 +5084,8 @@ class Config:
                 cls.AUTO_COMPACT_PCT = max(10, min(100, _tolerant_int(data["auto_compact_pct"], cls.AUTO_COMPACT_PCT)))
             if "subagent_ai_timeout" in data:
                 cls.SUBAGENT_AI_TIMEOUT = max(30, _tolerant_int(data["subagent_ai_timeout"], cls.SUBAGENT_AI_TIMEOUT))
+            if "sse_first_token_timeout" in data:
+                cls.SSE_FIRST_TOKEN_TIMEOUT = max(0, _tolerant_int(data["sse_first_token_timeout"], cls.SSE_FIRST_TOKEN_TIMEOUT))
             if "mission_max_steps" in data:
                 cls.MISSION_MAX_STEPS = max(1, _tolerant_int(data["mission_max_steps"], cls.MISSION_MAX_STEPS))
             if "root_pass" in data: cls.ROOT_PASS = data["root_pass"]
@@ -6989,7 +7019,7 @@ def _read_input_raw_while_swarm():
     the REPL exactly like a normal prompt line; Escape aborts the line
     (and is never a lingering agent-cancel here — nothing is executing
     on this thread)."""
-    global _INTERJECTION_BUF, _INTERJECTION_CURSOR, _INTERJECTION_HAS_TYPED
+    global _INTERJECTION_BUF, _INTERJECTION_CURSOR, _INTERJECTION_HAS_TYPED, _INTERJECTION_RESULT
     _interjection_start()
     try:
         with stdout_lock:
@@ -7002,6 +7032,14 @@ def _read_input_raw_while_swarm():
         while True:
             inj = _interjection_poll()
             if isinstance(inj, str):
+                # Consumed as the REPL's own prompt line — it must NOT
+                # also ride the interjection channel. _interjection_poll
+                # sets _INTERJECTION_RESULT on Enter; left stale, the
+                # next pause-gate / post-stream delivery re-appended the
+                # SAME text to history a second time (double "You:"
+                # echo + duplicate user turn sent to the model — live
+                # swarm session 2026-12-18).
+                _INTERJECTION_RESULT = None
                 return inj
             if inj is _INTERJECTION_CANCEL:
                 clear_agent_cancel()
@@ -7134,6 +7172,9 @@ _AI_AUTO_RETRIES = 6  # transient-failure resends before giving the turn back
 # Base for the subagent retry-backoff ladder (5s, 10s, ... capped at 60s).
 # Tests drop it to 0 to run the failover ladder instantly.
 _SA_RETRY_DELAY_BASE = 5
+# Retry delay for 'empty' failures (HTTP 200, no content — gateway hiccup
+# or a compat-broken endpoint): quick pokes, not the exponential ladder.
+_SA_EMPTY_RETRY_DELAY = 2
 # Per-provider failover budget (seconds). When fallback providers are
 # configured, a dead/rate-limited endpoint gets at most this much retry
 # time before the run rotates to the next provider (UX fix: the main loop
@@ -8799,7 +8840,7 @@ def banner():
     c = t['bright']
     d = t['dim']
     if _LOW_RAM:
-        print(f"\n{c}Prism32 v7.9.1 — MegaDyne Systems{RST}")
+        print(f"\n{c}Prism32 v7.9.6 — MegaDyne Systems{RST}")
         return
     art = [
         " ____  ____  ___ ____  __  __ _________  ",
@@ -8810,12 +8851,12 @@ def banner():
         "                                         ",
     ]
     print(c + "\n".join(f"  {line}" for line in art) + RST)
-    print(f"{d}  v7.9.1 - MegaDyne Systems MDS{RST}")
+    print(f"{d}  v7.9.6 - MegaDyne Systems MDS{RST}")
     print(f"{d}  {'='*80}{RST}")
 def boot_sequence():
     t = T()
     if _LOW_RAM:
-        print(f"\n {t['dim']}Prism32 v7.9.1 — MegaDyne Systems (low-RAM mode){RST}")
+        print(f"\n {t['dim']}Prism32 v7.9.6 — MegaDyne Systems (low-RAM mode){RST}")
         return
     model_str = str(Config.MODEL or "")
     subagent_str = str(Config.SUBAGENT_MODEL or "")
@@ -9114,9 +9155,18 @@ def _split_plugin_block(block):
         return []
     segs = _split_top_level_semicolons(block.strip())
     if segs and len(segs) > 1:
+        # First-segment agent commands keep the line WHOLE: their argument
+        # may legitimately contain a top-level `;` as DATA (live swarm
+        # 2026-12-18: "/quantum verdict:FAIL - owned by labuser; service
+        # enabled+active..." split at the value's semicolon — the second
+        # half ran as a shell command ("service: command not found") and
+        # half the agent's verdict was lost). Only a command BEYOND the
+        # first triggers the split — the documented 'sleep 480;
+        # /subagents' poll pattern — mirroring the first-segment
+        # protection plugin commands already get below.
         has_agent = any(_RE_AGENT_SEGMENT.match(s) and
                         _RE_AGENT_SEGMENT.match(s).group(1) in _AGENT_CMD_NAMES
-                        for s in segs)
+                        for s in segs[1:])
         if has_agent:
             return segs
         try:
@@ -9426,7 +9476,7 @@ def _interject_subagent(cmd_args):
     return (f"[Steering message queued for the viewed main agent: \"{message[:120]}\"]\n"
             f"It is delivered on the captain's next turn.")
 
-def _wait_for_work(cmd_args):
+def _wait_for_work(cmd_args, who=None):
     """/wait [ids...] [--timeout sec] — block until subagents AND
     background jobs finish.
 
@@ -9435,11 +9485,22 @@ def _wait_for_work(cmd_args):
     always terminates; Escape cancels. The old 600s default made the
     model re-issue the identical wait every 10 minutes until the LOOP
     GUARD killed the turn and orphaned running subagents (live incident
-    2026-11-15: user stared at an idle prompt for a day)."""
+    2026-11-15: user stared at an idle prompt for a day).
+
+    Self-wait guard (live deadlock 2026-12-18): a subagent that ran
+    `/wait <itself>` parked FOREVER — its own `done` flag can never flip
+    while it is the one waiting, there is no timeout by default, and
+    subagent threads get no Escape. The caller (identified via `who`,
+    e.g. 'shard_sa_0') is excluded from its own wait targets."""
     args = (cmd_args or '').split()
     timeout = None  # None = indefinite
     ids = []
     i = 0
+    _self_id = None
+    if who and isinstance(who, str):
+        _m = re.search(r'(sa_\d+)\s*$', who.strip())
+        if _m:
+            _self_id = _m.group(1)
     while i < len(args):
         a = args[i]
         if a in ('--timeout', '--timeout='):
@@ -9492,8 +9553,18 @@ def _wait_for_work(cmd_args):
                 targets = dict(_SUBAGENTS)
             with _bg_lock:
                 targets.update(dict(_BG_JOBS))
+            # Self-wait guard: drop the CALLER itself — its own `done`
+            # can never flip while it is parked here.
+            if _self_id:
+                targets.pop(_self_id, None)
             if idset:
-                targets = {tid: t for tid, t in targets.items() if tid in idset}
+                _idset = ({t for t in idset if t != _self_id}
+                          if _self_id else idset)
+                targets = {tid: t for tid, t in targets.items() if tid in _idset}
+                if _self_id and _self_id in idset and not targets:
+                    return (f"No subagents or background jobs matching: {_self_id}"
+                            f" (that is YOU — a subagent cannot wait for itself."
+                            f" Reply with your final answer instead of waiting.)")
             if not targets:
                 if idset:
                     return ("No subagents or background jobs matching: " + ", ".join(sorted(idset)) +
@@ -9540,7 +9611,12 @@ def _try_plugin_cmd(c, history=None, who=None):
     if not c_stripped:
         return None
     parts_split = c_stripped.split(None, 1)
-    cmd_name = parts_split[0].lower()
+    # A first-segment agent command whose compound line stayed whole
+    # ("/subagents; sleep 480" — see _split_plugin_block) arrives with
+    # the separator glued to the command word; strip it so the command
+    # still dispatches instead of dying in the shell as
+    # "/subagents: command not found".
+    cmd_name = parts_split[0].lower().rstrip(';')
     cmd_args = parts_split[1] if len(parts_split) > 1 else ""
     # Handle /quantum from execute blocks (subagents use this)
     if cmd_name == '/quantum' or cmd_name == 'quantum':
@@ -9830,7 +9906,7 @@ def _try_plugin_cmd(c, history=None, who=None):
                 f"Wait for it with /wait {sa.id} — do NOT use `sleep` to wait. "
                 f"Use /collect {sa.id} to get results; you will be notified when it completes.]")
     if cmd_name in ('/wait', 'wait'):
-        return _wait_for_work(cmd_args)
+        return _wait_for_work(cmd_args, who=who)
     if cmd_name in ('/interject', 'interject'):
         return _interject_subagent(cmd_args)
     if cmd_name in ('/bg', 'bg'):
@@ -9969,16 +10045,79 @@ def _can_cancel_foreground_input():
     except Exception:
         return False
 
+def _discover_display_env(environ=None, x_socket_dir='/tmp/.X11-unix',
+                          runtime_dir=None):
+    """Best-effort DISPLAY/XAUTHORITY discovery for headless SSH contexts.
+
+    When prism32 runs over SSH while the machine's own desktop session is
+    up (remote session 2026-12-18), every GUI launch — /fox, chromium,
+    screenshot tools — died with 'no DISPLAY environment variable
+    specified' and the agent had to hand-discover DISPLAY=:1 and
+    XAUTHORITY=/run/user/1000/xauth_* to get Firefox Marionette working.
+    Probe the standard sockets/paths and fill the gaps; never override
+    values the operator already has."""
+    if os.name != 'posix':
+        return {}
+    environ = os.environ if environ is None else environ
+    if runtime_dir is None:
+        runtime_dir = '/run/user/%d' % os.getuid()
+    found = {}
+    if not environ.get('DISPLAY'):
+        try:
+            xs = [f for f in os.listdir(x_socket_dir)
+                  if f.startswith('X') and f[1:].isdigit()]
+            if xs:
+                # Highest display number: X0 is often the greeter/DM or
+                # a leftover Xvfb; user desktop sessions land higher.
+                found['DISPLAY'] = ':' + max(xs, key=lambda f: int(f[1:]))[1:]
+        except OSError:
+            pass
+    if not environ.get('XAUTHORITY'):
+        cands = []
+        try:
+            import glob as _glob
+            cands.extend(sorted(_glob.glob(
+                os.path.join(runtime_dir, 'xauth_*'))))
+        except Exception:
+            pass
+        home_x = os.path.join(os.path.expanduser('~'), '.Xauthority')
+        if os.path.isfile(home_x):
+            cands.append(home_x)
+        for c in cands:
+            try:
+                if os.access(c, os.R_OK):
+                    found['XAUTHORITY'] = c
+                    break
+            except OSError:
+                continue
+    return found
+
+
 def _child_env():
-    """Child-process environment with $ROOT_PASS injected when configured.
+    """Child-process environment with $ROOT_PASS injected when configured,
+    plus desktop DISPLAY/XAUTHORITY discovery when running headless (SSH)
+    on a machine with a live desktop session (see _discover_display_env).
 
     The system prompt promises $ROOT_PASS to execute blocks; without this
     injection it was an undefined shell variable and every su/sudo the
     agent ran got an empty password."""
-    if not Config.ROOT_PASS or Platform.WINDOWS:
+    if Platform.WINDOWS:
+        if not Config.ROOT_PASS:
+            return None
+        env = dict(os.environ)
+        env['ROOT_PASS'] = Config.ROOT_PASS
+        return env
+    extra = {}
+    if Config.ROOT_PASS:
+        extra['ROOT_PASS'] = Config.ROOT_PASS
+    try:
+        extra.update(_discover_display_env())
+    except Exception:
+        pass
+    if not extra:
         return None
     env = dict(os.environ)
-    env['ROOT_PASS'] = Config.ROOT_PASS
+    env.update(extra)
     return env
 
 _ROOT_PASS_PIPE_RE = re.compile(
@@ -10705,11 +10844,19 @@ class SubAgent:
                         # dead endpoint must not hold the run for the whole
                         # ladder while fallbacks sit idle.
                         _fb_avail = bool(self.fallback_providers or self._fallback_auto)
+                        # Ladder exhaustion is a failover trigger too: an
+                        # endpoint answering empty 200s (ollama-163 compat
+                        # incident 2026-12-18: /v1/models fine, completions
+                        # return {}) burns the 3-retry 'empty' ladder in ~6s —
+                        # far under the 30s elapsed budget — and the run used
+                        # to die with [SUBAGENT ERROR] No response while
+                        # healthy swarm workers sat idle.
                         if ((_fail == 'retry' and ai_retries > 2
-                                and _resp_rate_limited(resp))
+                                 and _resp_rate_limited(resp))
                             or (_fb_avail
-                                and time.time() - _sa_fail_t0
-                                    > _FAILOVER_PROVIDER_BUDGET)):
+                                and (ai_retries > _max_r
+                                     or time.time() - _sa_fail_t0
+                                         > _FAILOVER_PROVIDER_BUDGET))):
                             if self._fallback_auto and not self.fallback_providers:
                                 self.fallback_providers = _seed_subagent_fallbacks(_prov)
                             _nxt = None
@@ -10731,7 +10878,7 @@ class SubAgent:
                                 _sa_fail_t0 = None
                                 continue
                         if ai_retries <= _max_r:
-                            _delay = 2 if _fail == 'empty' else min(60, _SA_RETRY_DELAY_BASE * (2 ** (ai_retries - 1)))
+                            _delay = _SA_EMPTY_RETRY_DELAY if _fail == 'empty' else min(60, _SA_RETRY_DELAY_BASE * (2 ** (ai_retries - 1)))
                             _summary = ("No response" if _fail == 'empty'
                                         else (resp or '').splitlines()[0][:70])
                             viz.status(f"[{self.id}] {_summary} — retrying in {_delay}s "
@@ -11511,7 +11658,12 @@ def _ask_anthropic_native(message_list, stream, retry, base_delay, cancel_event,
             if "127.0.0.1" in _lb or "localhost" in _lb:
                 _local_hint = " — no local server running. Configure a provider: /model or /provider add (wizard)"
             _reason = getattr(e, 'reason', None) or e
-            if 'timed out' in str(_reason).lower() or isinstance(e, TimeoutError):
+            _ft_b = getattr(e, 'first_token_budget', None)
+            if _ft_b:
+                _local_hint = (f" — the model sent no first token for {_ft_b}s "
+                               f"(sse_first_token_timeout; busy boxes can take minutes on big "
+                               f"prompts). Raise it: /aitimeout first <seconds>")
+            elif 'timed out' in str(_reason).lower() or isinstance(e, TimeoutError):
                 _local_hint = (f" — the model did not send a byte within the {_timeout}s wait "
                                f"(flex/priority-tier models queue for a long time). Raise it: /aitimeout <seconds>")
             last_error = f"[NETWORK ERROR] {e}{_local_hint}"
@@ -11931,7 +12083,12 @@ def ask_ai(messages, stream=None, retry=2, base_delay=2, cancel_event=None,
             if "127.0.0.1" in _lb or "localhost" in _lb:
                 _local_hint = " — no local server running. Configure a provider: /model or /provider add (wizard)"
             _reason = getattr(e, 'reason', None) or e
-            if 'timed out' in str(_reason).lower() or isinstance(e, TimeoutError):
+            _ft_b = getattr(e, 'first_token_budget', None)
+            if _ft_b:
+                _local_hint = (f" — the model sent no first token for {_ft_b}s "
+                               f"(sse_first_token_timeout; busy boxes can take minutes on big "
+                               f"prompts). Raise it: /aitimeout first <seconds>")
+            elif 'timed out' in str(_reason).lower() or isinstance(e, TimeoutError):
                 _local_hint = (f" — the model did not send a byte within the {_timeout}s wait "
                                f"(flex/priority-tier models queue for a long time). Raise it: /aitimeout <seconds>")
             last_error = f"[NETWORK ERROR] {e}{_local_hint}"
@@ -11981,6 +12138,17 @@ def _shutdown_resp_socket(resp):
     return False
 
 
+def _sse_first_token_budget():
+    """Seconds a streaming response may stay silent before its FIRST line
+    (first-token watchdog). None when disabled (0 / bad value → off).
+    Tests drop this to ~1s to exercise the watchdog quickly."""
+    try:
+        v = int(Config.SSE_FIRST_TOKEN_TIMEOUT)
+    except Exception:
+        return None
+    return v if v > 0 else None
+
+
 def _iter_resp_lines_cancelable(resp, cancel_event=None):
     """Yield response lines while keeping the keyboard alive.
 
@@ -12004,6 +12172,19 @@ def _iter_resp_lines_cancelable(resp, cancel_event=None):
     `with resp:` close) never deadlock on a wedged connection. Network
     exceptions are re-raised on the consuming thread so ask_ai's retry
     logic keeps seeing them.
+
+    First-token watchdog (remote incident 2026-12-18, "network issue"):
+    before the FIRST line arrives the only bound was the raw socket
+    timeout (AI_TIMEOUT = 3600s for the main agent) — a wedged or
+    queue-swamped endpoint meant up to an hour of dead air with no
+    status, no retry, no swarm failover. A live session sat 22 minutes
+    silently in prompt eval behind other tenants. Now: silence before
+    the first line gets a visible heartbeat every 2 minutes and trips
+    TimeoutError at Config.SSE_FIRST_TOKEN_TIMEOUT (default 600s, 0
+    disables) — ask_ai classifies it as a network error, so the normal
+    retry → fallback-provider ladder engages in minutes instead of an
+    hour. Gaps AFTER the first token are left to the socket timeout:
+    thinking models legitimately pause mid-stream.
     """
     q = queue.Queue()
     _EOF = object()
@@ -12019,6 +12200,12 @@ def _iter_resp_lines_cancelable(resp, cancel_event=None):
 
     threading.Thread(target=_reader, daemon=True,
                      name="prism32-stream-reader").start()
+    # First-token watchdog state (see docstring).
+    _ft_budget = _sse_first_token_budget()
+    _ft_t0 = time.monotonic()
+    _ft_deadline = (_ft_t0 + _ft_budget) if _ft_budget else None
+    _ft_next_heartbeat = _ft_t0 + 120.0
+    _got_line = False
     try:
         while True:
             try:
@@ -12033,11 +12220,31 @@ def _iter_resp_lines_cancelable(resp, cancel_event=None):
                         pass
                 if agent_cancel_requested(cancel_event):
                     return
+                if not _got_line and _ft_deadline is not None:
+                    _now = time.monotonic()
+                    if _now >= _ft_next_heartbeat:
+                        _ft_next_heartbeat = _now + 120.0
+                        try:
+                            viz.status(
+                                f"waiting for first token from the model "
+                                f"({int(_now - _ft_t0)}s — big prompt evals can take "
+                                f"minutes on busy boxes; giving up in "
+                                f"{int(_ft_deadline - _now)}s)", "info")
+                        except Exception:
+                            pass
+                    if _now > _ft_deadline:
+                        _te = TimeoutError(
+                            "stream first-token timeout: no data for "
+                            f"{int(_now - _ft_t0)}s before the first token "
+                            f"(sse_first_token_timeout={_ft_budget}s)")
+                        _te.first_token_budget = _ft_budget
+                        raise _te
                 continue
             if item is _EOF:
                 return
             if isinstance(item, BaseException):
                 raise item
+            _got_line = True
             yield item
     finally:
         # Reader still parked on a wedged socket (cancel / early return)?
@@ -13697,6 +13904,19 @@ def cmd_extend(args_str, history, cmd_log):
 
 def main():
     global _shutdown_flag, _LAST_INTERJECT, _INTERJECTION_RESULT, _CURRENT_SESSION_ID, _MAIN_REPEAT_GUARD, _MAIN_HISTORY_REF
+    # Piped stdout (tee/nohup/systemd logs) is block-buffered by Python:
+    # tool-call boxes and status lines sat in the 8KB buffer for minutes
+    # while a long command ran — the log looked frozen even though the
+    # agent was working (live-monitor session 2026-12-18: the CDP-script
+    # tool box appeared only after the command finished). Terminals are
+    # line-buffered already; make pipes behave the same. Python 3.7+.
+    try:
+        if hasattr(sys.stdout, 'reconfigure'):
+            sys.stdout.reconfigure(line_buffering=True)
+        if hasattr(sys.stderr, 'reconfigure'):
+            sys.stderr.reconfigure(line_buffering=True)
+    except Exception:
+        pass
     # Mission workspaces (board.md/goals.md) expire with their mission;
     # orphaned dirs from crashed runs are gone by definition — missions
     # do not survive process death. Clean slate every start.
@@ -13754,7 +13974,7 @@ def main():
     _check_stale_pyc()
 
     if args.version:
-        print("Prism32 v7.9.1 — MegaDyne Systems")
+        print("Prism32 v7.9.6 — MegaDyne Systems")
         sys.exit(0)
 
     # Auto-load saved config, then CLI args override
@@ -14065,7 +14285,7 @@ def main():
 
         if cmd == 'version':
             box("VERSION", "\n".join([
-                f"{t['bright']}Prism32 v7.9.1 — MegaDyne Systems{RST}",
+                f"{t['bright']}Prism32 v7.9.6 — MegaDyne Systems{RST}",
                 f"Python {sys.version.split()[0]} on {platform.system()} {platform.release()} ({platform.machine()})",
                 f"{t['dim']}Runtime dir: {_PRISM32_HOME}{RST}",
                 f"{t['dim']}Config: {os.path.join(_PRISM32_HOME, 'config.json')}{RST}",
@@ -14985,6 +15205,33 @@ def main():
 
         if cmd == 'aitimeout':
             parts_a = args_str.split()
+            if parts_a and parts_a[0].lower() in ('first', 'firsttoken', 'first-token'):
+                # First-token watchdog for streaming responses: seconds a
+                # stream may stay silent BEFORE its first line before the
+                # request aborts as a network error (retry/swarm failover
+                # then engage). 0 disables.
+                if len(parts_a) > 1:
+                    try:
+                        val = int(parts_a[1])
+                        if val == 0 or val >= 30:
+                            Config.SSE_FIRST_TOKEN_TIMEOUT = val
+                            Config.save_config()
+                            if val:
+                                print(f"  {t['bright']}+ First-token timeout set to: {val}s{RST}")
+                            else:
+                                print(f"  {t['bright']}+ First-token watchdog disabled{RST}")
+                        else:
+                            print(f"  {t['dim']}Must be 0 (off) or >= 30 seconds{RST}")
+                    except ValueError:
+                        print(f"  {t['dim']}Usage: aitimeout first <seconds|0>{RST}")
+                else:
+                    _v = Config.SSE_FIRST_TOKEN_TIMEOUT
+                    print(f"  First-token timeout: {t['bright']}{_v}s{RST}" if _v
+                          else f"  First-token timeout: {t['bright']}disabled{RST}")
+                    print(f"  {t['dim']}How long a stream may stay silent before its first token.{RST}")
+                    print(f"  {t['dim']}Big prompt evals can take minutes; 0 disables the watchdog.{RST}")
+                print()
+                continue
             if parts_a and parts_a[0].lower() in ('sub', 'subagents', 'subagent'):
                 # Per-request timeout for /spawn & /delegate model calls.
                 # Flex-tier subagent models automatically inherit the main
@@ -15021,6 +15268,7 @@ def main():
                 print(f"  AI request timeout: {t['bright']}{Config.AI_TIMEOUT}s{RST}")
                 print(f"  {t['dim']}How long to wait for a model response before giving up.{RST}")
                 print(f"  {t['dim']}Raise it for flex/priority-tier models that queue (default 3600s).{RST}")
+                print(f"  {t['dim']}First-token watchdog: aitimeout first <seconds|0> (default 600s){RST}")
                 print(f"  {t['dim']}Subagent calls: aitimeout sub <seconds> (flex subagents inherit the main timeout){RST}")
             print()
             continue
