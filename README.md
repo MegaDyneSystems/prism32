@@ -1,4 +1,4 @@
-# Prism32 v7.10.0
+# Prism32 v7.10.1
 The Easiest agent to use, You never have to learn how to use prism32
 Prism32 is a self-extending, self-repairing, self-evolving hivemind program with a AI super-agent from MegaDyne Systems. One Python file, stdlib-only. A real Jarvis. It auto-detects its platform, absorbs external AI harnesses, generates plugins on the fly for missing capabilities, delegates to subagents running different models, synchronizes state through quantum context, persists everything it learns, and becomes more powerful every time you use it. There is no fixed feature ceiling — every task expands what the agent can do. it can turn any PC or low end hardware SBC or laptop etc into a robotic assistant that can control external peripherals and can also run on robots and IOT devices with shell and python on bare metal. Prism32 is the first polymorphic AI assistant and coding harness
 Prism32 uses MegadyneSystem's Tesseract hivemind technology to maximize intelligence and efficiency removing bloated A2A communication and addressing the issues with multi agent systems
@@ -170,7 +170,7 @@ wget -qO- https://raw.githubusercontent.com/MegaDyneSystems/prism32/main/bootstr
 | Synology/QNAP/WD NAS | N/A (no package manager) | Direct download via `curl`/`wget` (no git needed) |
 | Unknown | N/A | Direct download of `prism32.py` via `wget`/`curl`/`python3` |
 
-If Python 3 is not installed, the bootstrap script installs it via the system's package manager automatically. If no recognized package manager exists (e.g. Synology DSM, QNAP QTS), it falls back to downloading `prism32.py` + `install.sh` directly via `curl`/`wget`/`python3 urllib` — no git required. If `$HOME` doesn't exist (common on Synology NAS), it probes persistent locations (`/volume1/prism32` on Synology) and only then falls back to `/tmp` as HOME.
+If Python 3 is not installed, the bootstrap script installs it via the system's package manager automatically. If no recognized package manager exists (e.g. Synology DSM, QNAP QTS), it falls back to downloading `prism32.py` + `install.sh` directly via `curl`/`wget`/`python3 urllib` — no git required. If `$HOME` doesn't exist (common on Synology NAS), it probes persistent locations — the real DSM home (`/volume1/homes/<user>`) first, then `/volume1/prism32` — and only then falls back to `/tmp` as HOME. A failed `git clone` (e.g. Synology's git lacks the https helper) falls back to the same direct download instead of aborting.
 
 ### NAS (Synology / QNAP / WD My Cloud)
 
@@ -872,7 +872,10 @@ Sessions:
 
 ```text
 /save [title]         Save current session
-/resume               Browse saved sessions with previews
+/resume              Session manager: open (1-9), delete, archive —
+                      interrupted sessions surface first and resume
+                      with full context
+/resume --archived    Browse archived sessions (u to unarchive)
 /sessions             List sessions
 /load <id>            Load a session
 /session <id>         Show session details
@@ -947,7 +950,7 @@ Automation, skills, promptshards, and evolution:
 /evolve on            Enable evolve context
 /evolve docs          Show generated evolve docs
 /evolve diff          Diff current prism32.py against the baseline
-/update [dir]         Git pull and reinstall from a local Prism32 repo
+/update [dir]         Git pull and reinstall (or direct download when git is unavailable)
 ```
 
 ## Block Architecture
@@ -1221,7 +1224,61 @@ EOF
                          #   (never a broad pkill), mark cancelled
 ```
 
-Op states: `running → done | failed | cancelled`. Cancelling kills mid-run, so the cancelled op's result gets the *uncertain-effect* marker (below) — inspect before retrying.
+Op states: `running → done | failed | cancelled`. Cancelling kills mid-run, so the cancelled op's result gets the *uncertain-effect* marker (below) — inspect before retrying. Ops that died with an interrupted session's process are re-registered as `uncertain` when that session resumes (see *Sessions* below).
+
+## Sessions
+
+**Sessions run until you stop them.** A conversation never auto-expires and never auto-deletes: it is saved every turn and persists across restarts, crashes, and power loss until *you* delete or archive it. Sessions live as JSON files in `~/.prism32/sessions/`.
+
+Every session has a lifecycle status:
+
+| Status | Icon | Meaning |
+|---|---|---|
+| `active` | ● | Attached to a running Prism32 process (a `<id>.live` lock file in the sessions dir holds the owning pid) |
+| `interrupted` | ◔ | The process died without a clean exit — crash, kill, power loss. Detected on the next startup: a stale `.live` lock (dead pid) plus a recent `last_seen` heartbeat means the session was never closed. |
+| `closed` | ○ | You ended it: `/exit`, `q`, EOF, or `/clear`. It stays listed until deleted or archived. |
+
+Clean exits (`/exit`, `q`, Ctrl+D) mark the session `closed` and drop its lock. A crash can't run any code — so the *next* startup does the detection: every stale lock is matched against its session's heartbeat, and a recently-alive one is marked `interrupted` (persisted into the session JSON). A stale lock on a session last seen more than 24h ago is treated as closed-stale, not interrupted.
+
+### The /resume screen
+
+`/resume` (and the picker offered at startup, when a terminal is attached) is a managed list of every session — not just a file picker:
+
+```text
+ Sessions (interrupted first, then newest)
+ ┌─────────────────────────────────────────────────────────────────┐
+ │  1  ◔ interrupted  netshare cloud build          371 msg   3h ago │
+ │  2  ● active       RGB lights controller          260 msg   2m ago │
+ │  3  ○ closed       firefox cookie sync             52 msg   2d ago │
+ │  4  ○ closed       swarm bugtest                   18 msg   5d ago │
+ └─────────────────────────────────────────────────────────────────┘
+ ● active   ◔ interrupted   ○ closed
+ [1-9] open  [n] new  [d] delete  [a] archive  [r] refresh  [q] quit
+```
+
+Columns: index, status icon and label, topic (derived from the first user message, or the title given to `/save <title>`), message count, and age. Interrupted sessions sort **first** — they surface so you restore them — then everything else newest-first.
+
+Keys:
+
+- **`1-9`** — resume that session. Mid-session, `/resume` saves the current one first and switches (history, working directory, and token metrics all come back). At startup, the picked session boots straight into the REPL with its conversation replayed.
+- **`n`** — new session (leave the picker; at startup this starts fresh).
+- **`d`** — delete (`d 3` or bare `d` then the number; asks for confirmation). Deleting is the only way a session disappears.
+- **`a`** — archive: moves the session into `~/.prism32/sessions/archive/` — out of the default list, but not gone. View with `/resume --archived`.
+- **`r`** — refresh (re-scans statuses).
+- **`q`** — quit the picker.
+- In the archived view (`/resume --archived`): **`u`** unarchives, and opening a session brings it back to the live list automatically. Lists longer than nine rows paginate with `[m]` more / `[b]` back.
+
+### Crash recovery (resuming an interrupted session)
+
+Resuming an `◔ interrupted` session restores the **full working context** and prints a `RECOVERING FROM INTERRUPTION` banner listing exactly what came back:
+
+- **Conversation history** — the whole transcript, replayed so it feels like the session never closed.
+- **Working directory** — the agent's `/cwd` is restored.
+- **Token speed metrics** — the per-turn metrics history continues.
+- **Mission link** — if a mission state file exists for that session (`~/.prism32/missions/<session-stem>.json`), the banner prompts: `mission '<goal>' has uncertain steps — /mission resume`. The mission itself resumes with its mid-run-death steps marked uncertain (see *Mission Persistence* below).
+- **Background operations** — ops that were still running when the process died are re-registered as `uncertain` records in `/ops list`, with the uncertain-effect marker. They did not survive the crash; inspect their effects before re-running anything.
+
+Nothing is auto-discarded: an interrupted session stays interrupted (listed first) until you resume, delete, or archive it.
 
 ## Mission Persistence
 
@@ -1354,7 +1411,7 @@ Prism32 memory is file-based and inspectable:
 - `~/.prism32/startup_memory.md`: human-editable machine notes injected into context. This is the best place for hardware quirks, shell differences, package manager notes, and recurring fixes.
 - `~/.prism32/soul.md`: persistent custom instructions and operator rules.
 - `~/.prism32/longterm/`: long-term memory files created with `/remember`, searched with `/recall`, and capped by the runtime.
-- `~/.prism32/sessions/`: saved conversations.
+- `~/.prism32/sessions/`: saved conversations (one JSON per session, plus `<id>.live` lock files while attached and an `archive/` subdirectory for archived sessions).
 - `~/.prism32/harnesses.json`: detected external AI harness tools.
 
 Examples:
@@ -1399,7 +1456,7 @@ What self-editable means in Prism32:
 - `/extend <goal>` lets Prism32 generate, validate, write, load, and immediately use a task-specific plugin.
 - `/evolve diff` shows how the current `prism32.py` differs from the saved baseline.
 - `/evolve plugin ...` creates plugin templates instead of requiring core edits for every new feature.
-- `/update [dir]` performs `git pull` plus reinstall from a local git checkout that contains `install.sh`.
+- `/update [dir]` performs `git pull` plus reinstall from a local git checkout that contains `install.sh`. When git is missing or cannot reach GitHub (e.g. Synology DSM's git lacks the https helper), it falls back to fetching `prism32.py` + plugins directly from `raw.githubusercontent.com` and swapping them in atomically — config, sessions, and skills are never touched. Either path prints the old → new version and hot-reloads the running session.
 
 What it does not mean:
 
@@ -1517,17 +1574,29 @@ Drives your REAL Firefox session — logged-in sites, cookies, no re-login — s
 /fox enable [now]       ONE-TIME setup: if Firefox is already controllable it
                         just attaches; otherwise it asks for ONE graceful
                         restart (session restore brings your tabs back) and
-                        relaunches Firefox with Marionette, then patches your
-                        launcher (.desktop) so every future start is
-                        controllable. 'now' skips the Enter confirmation.
-                        Non-interactive contexts never close Firefox.
-                        No other /fox command ever closes Firefox or tabs.
+                        relaunches Firefox with Marionette. 'now' skips the
+                        Enter confirmation. Non-interactive contexts never
+                        close Firefox. No other /fox command ever closes
+                        Firefox or tabs.
 /fox start default      Attach, or launch Firefox with Marionette enabled on
                         your default profile. If Firefox is already running
                         without control, it just says to run /fox enable.
 /fox open <url>         Navigate and report title
 /fox read [max_chars]   Page text for the agent to reason over
-/fox find <css> / click <css> [n] / type <css> <text> / key <Enter>
+/fox find <css> / click <css>|<N> [n] / type <css>|<N> <text> / key <Enter>
+/fox elements [filter]  Number the page's interactive elements 1..N (links,
+                        buttons, inputs, selects, textareas, [onclick],
+                        [role=button]) — click/type/describe/options/select
+                        then work BY INDEX
+/fox describe <N>       Element N's tag/text/value/box/attrs/html
+/fox options <N>        List dropdown N's options (text/value/selected)
+/fox select <N> <val>   Set dropdown N (value, text, or 1-based number),
+                        firing input+change events
+/fox downloads          List ~/.prism32/firefox_downloads (files+sizes+mtimes;
+                        POLL-based — Marionette has no download events)
+/fox clip get|set <t>   Clipboard via navigator.clipboard (needs the
+                        automation profile's asyncClipboard pref; the
+                        everyday profile refuses — honestly reported)
 /fox js <script>        Run sync JavaScript in the page
 /fox shot [name]        Screenshot to ~/.prism32/firefox/
 /fox tabs | tab <n> | closetab <n>
@@ -1536,6 +1605,61 @@ Drives your REAL Firefox session — logged-in sites, cookies, no re-login — s
 ```
 
 Every command prints its result (the agent sees it in the conversation); errors are reported inline and never crash the session. Marionette listens on localhost only, with no auth — while it is enabled, any local process can drive the browser; run `/fox stop` and close Firefox to end that. Undo the launcher patch by deleting the patched file it names (~/.local/share/applications/firefox.desktop).
+
+The automation profile is created with download prefs (`browser.download.dir` → `~/.prism32/firefox_downloads`, never-ask) and clipboard prefs (`dom.events.testing.asyncClipboard`), so `/fox downloads` and `/fox clip` work there; your everyday profile is never modified.
+
+## Chrome Web Browsing (chrome_browser plugin)
+
+Drives Chrome/Chromium over the DevTools Protocol (CDP) with a hand-rolled RFC 6455 WebSocket client — pure stdlib (`socket`/`base64`/`hashlib`/`struct`): handshake with Sec-WebSocket-Key verification, client masking, fragmentation for large frames, ping/pong, close. A daemon reader thread drains the socket, matching responses by JSON-RPC id and routing events (download tracking) to a table. Browsing runs in the separate automation window by default (`chrome --remote-debugging-port=9222 --user-data-dir=~/.prism32/chrome_automation --new-window`); `/chrome start` attaches to a running debug port when one is live.
+
+```text
+/chrome start | enable  Launch/attach (same separate-window safety as /fox)
+/chrome open <url> | back | forward | reload/refresh | stop
+/chrome read [max] | find <css> [mode] | text [css] | url | title
+/chrome elements [f]    Number interactive elements 1..N (same selector set
+                        as /fox elements)
+/chrome click <N>       Click element N: getBoundingClientRect → real
+                        Input.dispatchMouseEvent (mousePressed/Released)
+/chrome type <N> <t>    Focus+clear element N, then Input.insertText
+/chrome describe <N>    Element N's tag/text/value/box/attrs/html
+/chrome options <N>     List dropdown N's options (text/value/selected)
+/chrome select <N> <v>  Set dropdown N with input+change events
+/chrome findtext <t>    Find visible text, scrollIntoView the best match,
+                        report count+context
+/chrome downloads       Live download tracking: Browser.setDownloadBehavior →
+                        ~/.prism32/chrome_downloads; downloadWillBegin/
+                        Progress events collected on the socket
+/chrome clip get|set    Clipboard via navigator.clipboard after
+                        Browser.grantPermissions (clipboardRead/Write)
+/chrome tabs | tab <n>  Tab list (*current, +automation-created) and
+                        connection-level activate (no focus stealing)
+/chrome tab new <url>   Open OUR tab (Target.createTarget — tracked)
+/chrome tab close <n> [--force]
+                        Close tab n — only automation-created tabs close
+                        without --force; YOUR tabs need the explicit opt-in
+/chrome js | shot | key | scroll | hover | wait | search | status | stop
+```
+
+`/chrome back`/`forward` walk `Page.getNavigationHistory` → `Page.navigateToHistoryEntry` (exact entry ids); `/chrome status` reports `Browser.getVersion`. Screenshots land in `~/.prism32/chrome/`, downloads in `~/.prism32/chrome_downloads/`.
+
+## Browser capability matrix (Marionette vs CDP)
+
+| Capability | /fox (Marionette) | /chrome (CDP) |
+| --- | --- | --- |
+| Navigate / read / find / js / shot / tabs | yes | yes |
+| click / type by CSS selector | yes (ElementClick/SendKeys) | yes (Input.dispatchMouseEvent/insertText) |
+| Indexed elements (`elements`/`click <N>`/`type <N>`/`describe`) | yes (ExecuteScript collector + FindElement) | yes (same collector; real mouse events at resolved coords) |
+| Dropdowns (`options`/`select`) | yes (JS value + change events) | yes (JS value + change events) |
+| Clipboard (`clip get|set`) | yes, needs automation-profile pref; everyday profile refuses (honest error) | yes, via Browser.grantPermissions + navigator.clipboard |
+| Downloads | POLL-based: prefs set the dir, `/fox downloads` lists files+sizes+mtimes at call time | EVENT-based: downloadWillBegin/Progress arrive live on the socket |
+| findtext | — (use `/fox find <css>`) | yes (scrollIntoView + match report) |
+| back/forward | WebDriver:Back/Forward | Page.getNavigationHistory → navigateToHistoryEntry |
+| New tab | — (open in current tab) | Target.createTarget (tracked as ours) |
+| Close tab | CloseWindow (current window) | guarded: automation tabs free, yours need --force |
+| Focus safety | SwitchToWindow focus:false | connection-level activate, no window raise |
+| Version probe | capabilities at NewSession | Browser.getVersion |
+
+The unified `/browser` command auto-detects which browser is live and forwards any of these subcommands to the right plugin.
 
 ## Desktop Control (/desktop)
 

@@ -216,6 +216,15 @@ AUTOMATION_PROFILE = (os.path.join(_PRISM32_HOME, "firefox_automation")
                       else os.path.join(tempfile.gettempdir(),
                                         "prism32_browser"))
 
+# Where the automation profile's download prefs point (never the user's
+# real download folder). Marionette has NO download events — /fox
+# downloads POLLS this directory (files+sizes+mtimes), unlike /chrome
+# downloads which reads live CDP downloadWillBegin/Progress events.
+FOX_DOWNLOAD_DIR = (os.path.join(_PRISM32_HOME, "firefox_downloads")
+                    if os.path.isdir(_PRISM32_HOME)
+                    else os.path.join(tempfile.gettempdir(),
+                                     "prism32_fox_downloads"))
+
 
 def _user_default_firefox_profile():
     """The operator's everyday Firefox profile dir (parsed from
@@ -1216,10 +1225,12 @@ def _fox_start(rest):
             print("firefox: synced your login cookies into the "
                   "automation window (same sites, signed in)")
         argv += ["--profile", AUTOMATION_PROFILE, "--new-instance"]
-        # Explicit port ALWAYS (even 2828): user.js persists across
-        # launches, and a stale marionette.port line from an earlier
-        # launch must never override the port we attach to.
-        _write_port_pref(AUTOMATION_PROFILE, launch_port)
+        # Full pref bundle ALWAYS (even on 2828): user.js persists
+        # across launches, and a stale marionette.port line from an
+        # earlier launch must never override the port we attach to.
+        # Also carries the download dir + clipboard prefs (/fox
+        # downloads, /fox clip).
+        _write_automation_prefs(AUTOMATION_PROFILE, launch_port)
         if gui is None:
             gui = True
     elif is_default:
@@ -1275,32 +1286,66 @@ def _fox_start(rest):
     _print_real_session_hint()
 
 
-def _write_port_pref(profile_path, port):
-    """Set marionette.port via the profile's user.js — ONLY for explicit
-    throwaway profile paths (never for the operator's real profile).
-    The --marionette-port CLI flag is ignored by Firefox 158 (verified),
-    so this pref is the only way to pick a non-default port. Any stale
-    marionette.port line from an earlier launch is REPLACED — Firefox
-    applies the LAST line in user.js, so leftovers would otherwise win
-    and the browser would listen on a port nobody attaches to."""
+def _write_profile_prefs(profile_path, prefs):
+    """Set user.js prefs — ONLY for explicit throwaway/automation
+    profile paths (never for the operator's real profile). Values are
+    JSON-encoded (valid JS literals: strings, numbers, booleans).
+    Firefox applies the LAST line for a given pref, so any existing
+    line for one of these keys is REPLACED, never appended beside —
+    otherwise a stale value would win and the browser would listen on
+    a port nobody attaches to / download to the wrong dir."""
     try:
         os.makedirs(profile_path, exist_ok=True)
         userjs = os.path.join(profile_path, "user.js")
-        line = f'user_pref("marionette.port", {int(port)});'
+        wanted = [f'user_pref("{key}", {json.dumps(value)});'
+                  for key, value in prefs.items()]
         existing = ""
         if os.path.exists(userjs):
             with open(userjs, "r", encoding="utf-8") as fh:
                 existing = fh.read()
-        if existing.strip() == line:
-            return
+        if existing.strip() == "\n".join(wanted):
+            return                      # already exactly right
+        keys = [f'user_pref("{key}"' for key in prefs]
         kept = [ln for ln in existing.splitlines()
-                if ln.strip() and "marionette.port" not in ln]
-        kept.append(line)
+                if ln.strip() and not any(ln.strip().startswith(k)
+                                           for k in keys)]
         with open(userjs, "w", encoding="utf-8") as fh:
-            fh.write("\n".join(kept) + "\n")
+            if kept:
+                fh.write("\n".join(kept) + "\n")
+            fh.write("\n".join(wanted) + "\n")
     except OSError as exc:
-        print(f"firefox: could not write marionette.port pref into "
+        print(f"firefox: could not write prefs into "
               f"{profile_path}: {exc}")
+
+
+def _write_port_pref(profile_path, port):
+    """marionette.port via user.js (kept as its own function — the port
+    pref is REPLACED, never appended: Firefox applies the LAST line)."""
+    _write_profile_prefs(profile_path, {"marionette.port": int(port)})
+
+
+def _write_automation_prefs(profile_path, port):
+    """The full automation-profile bundle, written at profile launch:
+      - marionette.port (the attach port; the --marionette-port CLI
+        flag is ignored by Firefox 158, verified)
+      - downloads: browser.download.dir -> ~/.prism32/firefox_downloads,
+        folderList 2 (use that dir), useDownloadDir true (never ask),
+        always_ask_before_handling_new_types false
+      - clipboard: dom.events.testing.asyncClipboard +
+        dom.events.asyncClipboard.clipboardData — without these
+        navigator.clipboard.readText/writeText refuse outside a user
+        gesture and /fox clip degrades honestly
+    Only ever called for the AUTOMATION profile (the operator's real
+    profiles are never modified)."""
+    _write_port_pref(profile_path, port)
+    _write_profile_prefs(profile_path, {
+        "browser.download.dir": FOX_DOWNLOAD_DIR,
+        "browser.download.folderList": 2,
+        "browser.download.useDownloadDir": True,
+        "browser.download.always_ask_before_handling_new_types": False,
+        "dom.events.testing.asyncClipboard": True,
+        "dom.events.asyncClipboard.clipboardData": True,
+    })
 
 
 # ── Desktop-entry patch (make --marionette PERMANENT, one-time) ──────
@@ -1829,9 +1874,10 @@ _BROWSER_USAGE = """browser commands (/browser) — unified Firefox/Chrome contr
   Subcommands are the SAME as /fox and /chrome:
     open <url>, back|forward|reload|stop, url, title, text [css],
     read [max_chars], find <css> [text|count|href|value],
-    click <css> [n], type <css> <text>, key <...>, scroll <...>,
-    js <script>, shot [name], tabs, tab <n>, closetab <n>,
-    wait <css> [sec], search <engine> <query>, status, stop
+    click <css|N> [n], type <css|N> <text>, key <...>, scroll <...>,
+    elements [filter], describe <N>, options <N>, select <N> <value>,
+    downloads, clip get|set, js <script>, shot [name], tabs, tab <n>,
+    closetab <n>, wait <css> [sec], search <engine> <query>, status, stop
   One-time setup per browser: /fox enable / /chrome enable (both ask
   'Which browser to control?' first — answer 3 = Both enables both)."""
 
@@ -1922,9 +1968,11 @@ def _fox_enable_separate(port=None, gui=None):
                 return
 
     launch_port = port if port is not None else _free_port_near(DEFAULT_PORT)
-    # Explicit port ALWAYS (even 2828): a stale marionette.port line in
-    # the automation profile's user.js must never override it.
-    _write_port_pref(profile, launch_port)
+    # Full pref bundle ALWAYS (even 2828): a stale marionette.port line
+    # in the automation profile's user.js must never override it — and
+    # the download dir + clipboard prefs ride along (/fox downloads,
+    # /fox clip).
+    _write_automation_prefs(profile, launch_port)
     # Cookie sync: carry the operator's logins (Reddit etc.) into the
     # automation profile so agents act with their session.
     if _sync_cookies_to_automation():
@@ -2489,8 +2537,398 @@ def _fox_find(rest):
               f"narrower selector]")
 
 
+# ── Indexed page state (/fox elements, click/type/describe <N>) ─────
+# Session-scoped index tables, exactly like /chrome elements: the SAME
+# selector set (links, buttons, inputs, selects, textareas, [onclick],
+# [role=button]) collected via ExecuteScript; every element gets a
+# data-prism32-idx="N" attribute in the live DOM so click/type/
+# describe/options/select can re-resolve index N. Marionette scripts
+# are function bodies (arguments[0]... for parameters).
+
+_FOX_ELEMENTS_JS = r"""
+var sel = 'a[href], button, input, select, textarea, [onclick], [role="button"]';
+var els = document.querySelectorAll(sel);
+var out = [];
+var idx = 0;
+for (var i = 0; i < els.length; i++) {
+  var el = els[i];
+  var r = el.getBoundingClientRect();
+  var st = window.getComputedStyle(el);
+  if ((r.width <= 0 && r.height <= 0) || st.display === 'none'
+      || st.visibility === 'hidden') { continue; }
+  idx++;
+  el.setAttribute('data-prism32-idx', String(idx));
+  var txt = (el.innerText || el.value || el.getAttribute('aria-label')
+             || el.getAttribute('title') || '')
+            .replace(/\s+/g, ' ').trim();
+  out.push({idx: idx, tag: el.tagName.toLowerCase(),
+            text: txt.slice(0, 80),
+            role: el.getAttribute('role') || '',
+            type: (el.getAttribute('type') || '').toLowerCase(),
+            value: (el.tagName === 'INPUT'
+                    && (el.type || '').toLowerCase() === 'password')
+                   ? '***' : (el.value || ''),
+            id: el.id || '', name: el.getAttribute('name') || '',
+            href: el.href || ''});
+}
+return [location.href, out];
+"""
+
+_FOX_ELEMENT_INDEX = {"url": None, "items": []}
+
+
+def _fox_elements_refresh():
+    """Run the collector, store the session-scoped table, return items."""
+    res = _js(_FOX_ELEMENTS_JS)
+    if not (isinstance(res, list) and len(res) == 2
+            and isinstance(res[1], list)):
+        raise MarionetteError("could not collect page elements")
+    _FOX_ELEMENT_INDEX["url"] = res[0]
+    _FOX_ELEMENT_INDEX["items"] = res[1]
+    return res[1]
+
+
+def _fox_idx_selector(n):
+    return '[data-prism32-idx="' + str(int(n)) + '"]'
+
+
+def _fox_find_index_element(n):
+    """Bare element uuid for indexed element N (FindElement by the
+    data attribute), or None when the index is gone from the page."""
+    ref = _call("WebDriver:FindElement",
+                {"using": "css selector",
+                 "value": _fox_idx_selector(n)})
+    if isinstance(ref, dict) and W3C_ELEM_KEY in ref:
+        return ref[W3C_ELEM_KEY]
+    return None
+
+
+def _fox_elements(rest):
+    _require_conn()
+    filt = (rest or "").strip().lower()
+    try:
+        items = _fox_elements_refresh()
+    except MarionetteError as exc:
+        print(f"firefox: {exc}")
+        return
+    if not items:
+        print("firefox: no interactive elements on this page")
+        return
+    shown = items
+    if filt:
+        shown = [it for it in items
+                 if filt in " ".join([
+                     str(it.get("text") or ""), str(it.get("tag") or ""),
+                     str(it.get("role") or ""), str(it.get("id") or ""),
+                     str(it.get("value") or ""), str(it.get("name") or ""),
+                 ]).lower()]
+    label = f" matching '{filt}'" if filt else ""
+    print(f"firefox: {len(items)} interactive element(s){label} — "
+          "click/type/describe/options/select take the index")
+    if filt and len(shown) < len(items):
+        print(f"  ({len(shown)} of {len(items)} match the filter)")
+    for it in shown[:200]:
+        tag = str(it.get("tag") or "?")
+        typ = str(it.get("type") or "")
+        tagdisp = tag + (f"[{typ}]" if typ and tag in ("input", "button")
+                         else "")
+        role = str(it.get("role") or "")
+        extra = f" role={role}" if role else ""
+        print(f"  {it.get('idx', '?'):>4}. <{tagdisp}>{extra} "
+              f"{_trim(str(it.get('text') or ''), 60)}")
+    if len(shown) > 200:
+        print(f"  [... {len(shown) - 200} more — /fox elements <filter> "
+              "to narrow]")
+
+
+def _fox_click_index(n):
+    """Click indexed element N via native WebDriver:ElementClick on the
+    element re-resolved from the data attribute."""
+    items = _FOX_ELEMENT_INDEX["items"]
+    if not items:
+        print("firefox: no element index yet — run /fox elements first")
+        return
+    if not (1 <= n <= len(items)):
+        print(f"firefox: index {n} out of range — /fox elements lists "
+              f"1..{len(items)}")
+        return
+    uuid = _fox_find_index_element(n)
+    if not uuid:
+        print(f"firefox: element {n} is gone from the page — run /fox "
+              "elements again (a navigation cleared the index)")
+        return
+    _call("WebDriver:ElementClick", {"id": uuid})
+    time.sleep(0.4)
+    it = items[n - 1]
+    print(f"firefox: clicked element {n} (<{it.get('tag')}>) — "
+          f"{_trim(str(it.get('text') or it.get('role') or ''), 60)}")
+    try:
+        print(f"  now at: {_page_title()}")
+        print(f"  url:    {_page_url()}")
+    except MarionetteError:
+        pass          # the click may have torn the page down (nav)
+
+
+def _fox_type_index(n, text):
+    """Type into indexed element N: native ElementClear + ElementSendKeys
+    (with the JS value-set fallback for odd widgets)."""
+    items = _FOX_ELEMENT_INDEX["items"]
+    if not items:
+        print("firefox: no element index yet — run /fox elements first")
+        return
+    if not (1 <= n <= len(items)):
+        print(f"firefox: index {n} out of range — /fox elements lists "
+              f"1..{len(items)}")
+        return
+    uuid = _fox_find_index_element(n)
+    if not uuid:
+        print(f"firefox: element {n} is gone from the page — run /fox "
+              "elements again (a navigation cleared the index)")
+        return
+    _call("WebDriver:ElementClear", {"id": uuid})
+    try:
+        _call("WebDriver:ElementSendKeys", {"id": uuid, "text": text})
+    except MarionetteError:
+        sel = _fox_idx_selector(n)
+        _js(
+            "var el = document.querySelector(arguments[0]);"
+            "var proto = el instanceof HTMLTextAreaElement"
+            "  ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;"
+            "var d = Object.getOwnPropertyDescriptor(proto, 'value');"
+            "if (d && d.set) d.set.call(el, arguments[1]);"
+            "else el.value = arguments[1];"
+            "el.dispatchEvent(new Event('input', {bubbles: true}));"
+            "el.dispatchEvent(new Event('change', {bubbles: true}));"
+            "return true;", [sel, text])
+    value = _js("var el = document.querySelector(arguments[0]); "
+                "return el ? (el.value !== undefined ? el.value : "
+                "el.textContent) : null;", [_fox_idx_selector(n)])
+    print(f"firefox: typed into element {n} — value now: "
+          f"{_trim(str(value), 300)}")
+
+
+def _fox_describe(rest):
+    _require_conn()
+    arg = (rest or "").strip()
+    if not arg.isdigit():
+        print("firefox: usage: /fox describe <n>  (1-based; see "
+              "/fox elements)")
+        return
+    info = _js(
+        "var el = document.querySelector("
+        "  '[data-prism32-idx=\"' + arguments[0] + '\"]');"
+        "if (!el) return null;"
+        "var r = el.getBoundingClientRect();"
+        "var attrs = {};"
+        "for (var i = 0; i < el.attributes.length; i++) {"
+        "  attrs[el.attributes[i].name] = el.attributes[i].value;"
+        "}"
+        "return {tag: el.tagName.toLowerCase(), id: el.id || '',"
+        "  text: (el.innerText || '').replace(/\\s+/g, ' ').trim()"
+        "    .slice(0, 300),"
+        "  value: (el.value !== undefined ? String(el.value) : null),"
+        "  attrs: attrs,"
+        "  rect: [Math.round(r.left), Math.round(r.top),"
+        "         Math.round(r.width), Math.round(r.height)],"
+        "  html: el.outerHTML.slice(0, 500)};", [arg])
+    if info is None:
+        print(f"firefox: element {arg} is gone from the page — run /fox "
+              "elements again (a navigation clears the index)")
+        return
+    print(f"firefox: element {arg} — <{info.get('tag')}>")
+    print(f"  text:  {_trim(str(info.get('text') or ''), 200)}")
+    if info.get("value") is not None:
+        print(f"  value: {_trim(str(info.get('value')), 200)}")
+    rect = info.get("rect") or []
+    if len(rect) == 4:
+        print(f"  box:   x={rect[0]} y={rect[1]} "
+              f"w={rect[2]} h={rect[3]} (viewport px)")
+    attrs = info.get("attrs") or {}
+    if attrs:
+        keys = sorted(attrs)
+        shown = ", ".join(f"{k}={_trim(str(attrs[k]), 40)}"
+                          for k in keys[:12])
+        print(f"  attrs: {shown}")
+        if len(keys) > 12:
+            print(f"         [... {len(keys) - 12} more]")
+    html = (info.get("html") or "").strip()
+    if html:
+        print(f"  html:  {_trim(html, 240)}")
+
+
+def _fox_options(rest):
+    """List the <option>s of indexed element N (text/value/selected)."""
+    _require_conn()
+    arg = (rest or "").strip()
+    if not arg.isdigit():
+        print("firefox: usage: /fox options <n>  (1-based; see "
+              "/fox elements)")
+        return
+    res = _js(
+        "var el = document.querySelector("
+        "  '[data-prism32-idx=\"' + arguments[0] + '\"]');"
+        "if (!el) return null;"
+        "if ((el.tagName || '').toUpperCase() !== 'SELECT')"
+        "  return {error: 'not-select',"
+        "           tag: el.tagName.toLowerCase()};"
+        "var out = [];"
+        "for (var i = 0; i < el.options.length; i++) {"
+        "  out.push({text: el.options[i].text,"
+        "            value: el.options[i].value,"
+        "            selected: el.options[i].selected});"
+        "}"
+        "return out;", [arg])
+    if res is None:
+        print(f"firefox: element {arg} is gone from the page — run /fox "
+              "elements again (a navigation clears the index)")
+        return
+    if isinstance(res, dict) and res.get("error") == "not-select":
+        print(f"firefox: element {arg} is a <{res.get('tag', '?')}> — "
+              "/fox options needs a <select> dropdown "
+              "(/fox elements shows one)")
+        return
+    if not isinstance(res, list):
+        print("firefox: could not read the dropdown's options")
+        return
+    print(f"firefox: {len(res)} option(s) for element {arg} "
+          "(* = selected):")
+    for i, opt in enumerate(res, 1):
+        mark = "*" if opt.get("selected") else " "
+        print(f" {mark} {i}. {_trim(str(opt.get('text') or ''), 60)}"
+              f"   [value: {_trim(str(opt.get('value') or ''), 40)}]")
+    print(f"  set one with: /fox select {arg} <value-or-text-or-number>")
+
+
+def _fox_select(rest):
+    """Set indexed <select> N to a value (value, then text, then 1-based
+    option number) with real input+change events."""
+    _require_conn()
+    words = (rest or "").split(None, 1)
+    if len(words) < 2 or not words[0].isdigit():
+        print("firefox: usage: /fox select <n> <value>  "
+              "(value = option value, text, or 1-based number)")
+        return
+    n = words[0]
+    value = words[1].strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        value = value[1:-1]
+    res = _js(
+        "var el = document.querySelector("
+        "  '[data-prism32-idx=\"' + arguments[0] + '\"]');"
+        "if (!el) return null;"
+        "if ((el.tagName || '').toUpperCase() !== 'SELECT')"
+        "  return {error: 'not-select',"
+        "           tag: el.tagName.toLowerCase()};"
+        "var want = String(arguments[1]);"
+        "var hit = null;"
+        "for (var i = 0; i < el.options.length; i++) {"
+        "  if (el.options[i].value === want"
+        "      || el.options[i].text === want) {"
+        "    hit = el.options[i]; break;"
+        "  }"
+        "}"
+        "if (!hit && /^\\d+$/.test(want)) {"
+        "  var k = parseInt(want, 10);"
+        "  if (k >= 1 && k <= el.options.length)"
+        "    hit = el.options[k - 1];"
+        "}"
+        "if (!hit) return {error: 'no-match'};"
+        "el.value = hit.value;"
+        "el.dispatchEvent(new Event('input', {bubbles: true}));"
+        "el.dispatchEvent(new Event('change', {bubbles: true}));"
+        "return hit.text;", [n, value])
+    if res is None:
+        print(f"firefox: element {n} is gone from the page — run /fox "
+              "elements again (a navigation clears the index)")
+        return
+    if isinstance(res, dict) and res.get("error") == "not-select":
+        print(f"firefox: element {n} is a <{res.get('tag', '?')}> — "
+              "/fox select needs a <select> dropdown")
+        return
+    if isinstance(res, dict) and res.get("error") == "no-match":
+        print(f"firefox: no option of element {n} matches {value!r} — "
+              f"/fox options {n} lists them")
+        return
+    print(f"firefox: selected element {n} -> {_trim(str(res), 120)}")
+
+
+# ── Downloads (poll-based) + clipboard ────────────────────────────────
+
+def _fox_downloads(rest):
+    """List the automation profile's downloads dir. Marionette — unlike
+    Chrome's CDP — has NO download events, so this is a filesystem POLL:
+    names, sizes and mtimes as of the moment you run it (a file still
+    downloading shows up as a .part)."""
+    d = FOX_DOWNLOAD_DIR
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError:
+        pass
+    print(f"firefox: downloads dir: {d}")
+    print("  (Marionette has no download events — this is a filesystem "
+          "poll, unlike /chrome downloads' live CDP events)")
+    try:
+        names = os.listdir(d)
+    except OSError:
+        print("  (cannot list the dir)")
+        return
+    rows = []
+    for nm in names:
+        p = os.path.join(d, nm)
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        rows.append((st.st_mtime, st.st_size, nm))
+    rows.sort(reverse=True)          # newest first
+    if not rows:
+        print("  (no files yet)")
+        return
+    for mtime, size, nm in rows[:100]:
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime))
+        print(f"  {size:>12,d}  {when}  {nm}")
+        if nm.endswith(".part"):
+            print(f"  {'':>12}  (still downloading)")
+
+
+def _fox_clip(rest):
+    """Clipboard via navigator.clipboard (ExecuteScript resolves the
+    returned Promise). READ needs the automation profile's
+    dom.events.testing.asyncClipboard pref — the operator's everyday
+    profile refuses outside a user gesture, and we degrade honestly
+    instead of pretending."""
+    _require_conn()
+    words = (rest or "").split(None, 1)
+    mode = words[0].lower() if words else ""
+    if mode == "get":
+        try:
+            text = _js("return navigator.clipboard.readText();")
+        except MarionetteError as exc:
+            print(f"firefox: clipboard read refused: {exc}")
+            print("  (needs the automation profile's "
+                  "dom.events.testing.asyncClipboard pref — set at "
+                  "profile creation; your everyday profile refuses by "
+                  "design, that is Firefox's security model)")
+            return
+        print(text if text else "(clipboard is empty)")
+    elif mode == "set":
+        text = words[1] if len(words) > 1 else ""
+        try:
+            _js("return navigator.clipboard.writeText(arguments[0]);",
+                [text])
+        except MarionetteError as exc:
+            print(f"firefox: clipboard write failed: {exc}")
+            return
+        print(f"firefox: clipboard set ({len(text)} chars)")
+    else:
+        print("firefox: usage: /fox clip get | /fox clip set <text>")
+
+
 def _fox_click(rest):
     _require_conn()
+    if (rest or "").strip().isdigit():
+        _fox_click_index(int(rest.strip()))
+        return
     quoted, tail = _split_quoted(rest)
     n = 1
     words = tail.split()
@@ -2552,6 +2990,15 @@ def _fox_click(rest):
 def _fox_type(rest):
     _require_conn()
     rest = rest or ""
+    words = rest.split(None, 1)
+    if words and words[0].isdigit():
+        # '/fox type <N> <text...>' — indexed element from /fox elements.
+        if len(words) < 2:
+            print("firefox: usage: /fox type <n> <text...>  (n from "
+                  "/fox elements)")
+            return
+        _fox_type_index(int(words[0]), words[1])
+        return
     # 1) Quoted selector first: everything after the closing quote is
     #    the text (an optional '--' may still separate them).
     # 2) Unquoted: a standalone '--' splits selector (all tokens before)
@@ -2910,7 +3357,25 @@ _USAGE = """firefox browser commands (/fox or /firefox):
   text [css]                  page (or element) innerText, ~3000 char cap
   read [max_chars]            page text with a smart head+tail cap
   find <css> [text|count|href|value]
-                              count + first matches
+                               count + first matches
+  elements [filter]            number the page's interactive elements
+                               (links, buttons, inputs, selects,
+                               textareas, [onclick], [role=button]) 1..N
+  click <N> | click <css> [n]  click by ELEMENT INDEX (FindElement on the
+                               indexed element -> ElementClick) or by css
+  type <N> <text...>           type into element N (ElementClear +
+                               ElementSendKeys) — or /fox type <css> <text>
+  describe <N>                 element N's tag/text/value/box/attrs/html
+  options <N>                  list dropdown options (text/value/selected)
+  select <N> <value>           set dropdown N (value, text, or 1-based
+                               number) with input+change events
+  downloads                    list ~/.prism32/firefox_downloads
+                               (files+sizes+mtimes — POLL-based: Marionette
+                               has no download events, unlike /chrome's
+                               live CDP events)
+  clip get | clip set <text>   clipboard via navigator.clipboard (needs
+                               the automation profile's asyncClipboard
+                               pref; everyday profiles refuse honestly)
   click <css> [n]             click nth match (1-based); waits for it
   type <css> [--] <text...>   clear the field, then type ('--' separates
                               a multi-token selector from the text)
@@ -2950,6 +3415,12 @@ _SUBCOMMANDS = {
     "text": _fox_text,
     "read": _fox_read,
     "find": _fox_find,
+    "elements": _fox_elements,
+    "describe": _fox_describe,
+    "options": _fox_options,
+    "select": _fox_select,
+    "downloads": _fox_downloads,
+    "clip": _fox_clip,
     "click": _fox_click,
     "type": _fox_type,
     "key": _fox_key,
@@ -3018,9 +3489,14 @@ ADVERTISEMENT = (
     "/fox scroll <down|up|top|bottom|px>, /fox js <script>, "
     "/fox shot [name], /fox tabs, /fox tab <n>, /fox closetab <n>, "
     "/fox wait <css> [sec], /fox search <ddg|lite|google|startpage|"
-    "marginalia|mojeek|wiby> <query>, /fox stop. Output is printed by the "
-    "handler; failures print 'firefox: <error>' and never break the "
-    "session. Screenshots land in ~/.prism32/firefox/."
+    "marginalia|mojeek|wiby> <query>, /fox stop. Indexed page state: "
+    "/fox elements numbers the page's interactive elements 1..N; "
+    "/fox click <N>, /fox type <N> <text>, /fox describe <N>, /fox "
+    "options <N>, /fox select <N> <value> work by index. Also /fox "
+    "downloads (poll ~/.prism32/firefox_downloads) and /fox clip "
+    "get|set (clipboard). Output is printed by the handler; failures "
+    "print 'firefox: <error>' and never break the session. Screenshots "
+    "land in ~/.prism32/firefox/."
 )
 
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ═══════════════════════════════════════════════════════════════
-#  Prism32 — MegaDyne Systems Installer v7.9
+#  Prism32 — MegaDyne Systems Installer v7.10.1
 #  Idempotent, validated, user-friendly
 # ═══════════════════════════════════════════════════════════════
 set -euo pipefail
@@ -182,7 +182,7 @@ EP_MODELS_FALLBACK=(
 # ═══════════════════════════════════════════════════════════════
 echo ""
 emit "  ${CY}${BLD}══════════════════════════════════════════════════════════${RST}"
-emit "  ${CY}${BLD}                    Prism32 Installer v7.9${RST}"
+emit "  ${CY}${BLD}                    Prism32 Installer v7.10.1${RST}"
 emit "  ${CY}${BLD}                MegaDyne Systems (MDS) Edition${RST}"
 emit "  ${CY}${BLD}══════════════════════════════════════════════════════════${RST}"
 echo ""
@@ -379,6 +379,23 @@ if [ "$AUTO" = "1" ] && [ "$NEED_ROOT" = "1" ]; then
     # Current-shell hint (export above only affects this process)
     echo ""
     warn "To use 'prism32' in THIS terminal, run:  source ~/.zshrc   (or ~/.bashrc, or open a new terminal)"
+    # A login shell resets HOME from /etc/passwd — if that path is
+    # dangling (Synology DSM with the user-home service off), NO user rc
+    # file is ever read and the PATH lines above cannot take effect for
+    # interactive logins. Say so instead of silently "persisting" a PATH
+    # nothing will source.
+    _passwd_home="$(grep "^$(whoami):" /etc/passwd 2>/dev/null | head -1 | cut -d: -f6 || true)"
+    if [ -n "$_passwd_home" ] && [ "$_passwd_home" != "$HOME" ] && [ ! -d "$_passwd_home" ]; then
+      warn "Your account's home directory (from /etc/passwd) does not exist:"
+      sub "$_passwd_home"
+      sub "Login shells reset HOME to it, so ~/.profile PATH lines never load."
+      if [ -d /volume1 ]; then
+        sub "Synology DSM: enable the user home service (Control Panel ->"
+        sub "User & Group -> Advanced) or always start via the full path above."
+      else
+        sub "Fix the account home, or always start via the full path above."
+      fi
+    fi
   else
     _install_wrapper_runonly=1
     mkdir -p "$RUNTIME_DIR"
@@ -417,13 +434,18 @@ hash -r 2>/dev/null || true
 mkdir -p "$RUNTIME_DIR" "$SESSIONS_DIR" "$SKILLS_DIR" "$PLUGINS_DIR" "$EVOLVE_DIR" && ok "Directories created"
 touch "$LOG_FILE"
 
-# Copy bundled default plugins from repo into runtime plugin dir
+# Copy bundled default plugins from repo into runtime plugin dir.
+# Overwrite: a re-run of the installer (update path) must refresh
+# plugins in place too — the old only-if-missing guard left plugins
+# frozen at their first-install version while prism32.py moved on.
 if [ -d "$SRC_DIR/plugins" ]; then
   for p in "$SRC_DIR/plugins/"*.py; do
     [ -f "$p" ] || continue
     bn=$(basename "$p")
     [ "$bn" = "__init__.py" ] && continue
-    if [ ! -f "$PLUGINS_DIR/$bn" ]; then
+    if [ -f "$PLUGINS_DIR/$bn" ]; then
+      cp "$p" "$PLUGINS_DIR/$bn" && ok "Plugin updated: $bn"
+    else
       cp "$p" "$PLUGINS_DIR/$bn" && ok "Plugin copied: $bn"
     fi
   done
@@ -1160,7 +1182,7 @@ if [ "$LOW_RAM" = "1" ]; then
   echo ""
 fi
 
-echo -e "${DIM}  MegaDyne Systems (MDS) — Prism32 v7.9${RST}"
+echo -e "${DIM}  MegaDyne Systems (MDS) — Prism32 v7.10.1${RST}"
 echo ""
 
 # vim: set ts=2 sw=2 et:

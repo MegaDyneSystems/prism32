@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Prism32 v7.10.0 - MegaDyne Systems Terminal Agent
+Prism32 v7.10.1 - MegaDyne Systems Terminal Agent
 Orange phosphor vibes. Pure terminal energy.
 """
 import urllib.request
@@ -2962,6 +2962,114 @@ def _pshell_atexit():
 atexit.register(_pshell_atexit)
 
 _shutdown_flag = False
+# ── Self-update (no-git path) ─────────────────────────────────
+# Machines without git — or with a git that cannot speak https (Synology
+# DSM ships git without the remote-https helper) still deserve /update:
+# fetch the runtime straight from raw.githubusercontent (the same source
+# the bootstrap installer's direct-download fallback uses), swap files
+# atomically, keep config/sessions.
+RAW_BASE = "https://raw.githubusercontent.com/MegaDyneSystems/prism32/main"
+BUNDLED_PLUGIN_FILES = [
+    "chrome_browser.py", "desktop_control.py", "firefox_browser.py",
+    "mcp_client.py", "social_agent.py", "web_scraper.py",
+]
+
+def _parse_prism32_version(text):
+    """Extract the vX.Y.Z version from prism32.py source (docstring or
+    banner). Returns '' when not recognizable."""
+    m = re.search(r"Prism32 v(\d+\.\d+\.\d+)", text or "")
+    return m.group(1) if m else ""
+
+def _current_runtime_version():
+    """Version string of the installed runtime (~/.prism32/prism32.py)."""
+    try:
+        with open(os.path.join(_resolve_prism32_home(), "prism32.py"), "r",
+                  encoding="utf-8", errors="replace") as f:
+            return _parse_prism32_version(f.read())
+    except OSError:
+        return ""
+
+def _fetch_url(url, timeout=20):
+    """Stdlib-only fetch (urllib). Returns bytes; raises on any failure."""
+    req = urllib.request.Request(url, headers={"User-Agent": "Prism32-SelfUpdate"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+def _atomic_replace(dest_path, data):
+    """Write data to dest_path atomically: temp file in the same directory,
+    then os.replace (atomic on POSIX and Windows). A crash mid-update can
+    never leave a truncated runtime behind. Preserves the old file mode."""
+    d = os.path.dirname(dest_path) or "."
+    tmp = os.path.join(d, ".%s.tmp.%d" % (os.path.basename(dest_path), os.getpid()))
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    if os.path.exists(dest_path):
+        try:
+            os.chmod(tmp, os.stat(dest_path).st_mode & 0o7777)
+        except OSError:
+            pass
+    os.replace(tmp, dest_path)
+
+def _do_raw_update():
+    """No-git self-update: fetch the latest prism32.py + bundled plugins
+    from raw.githubusercontent.com, replace them atomically (tmp+rename),
+    keep config.json / sessions / skills / memory untouched.
+    Returns "updated" when the runtime changed, "latest" when it already
+    matches upstream, "error" when the update could not be completed
+    (the runtime is never touched in that case)."""
+    t = T()
+    home = _resolve_prism32_home()
+    runtime_py = os.path.join(home, "prism32.py")
+    old_data = b""
+    try:
+        with open(runtime_py, "rb") as f:
+            old_data = f.read()
+    except OSError:
+        pass
+    old_ver = _parse_prism32_version(old_data.decode("utf-8", "replace"))
+
+    print(f"  {t['bright']}Fetching latest Prism32 from GitHub (no git)...{RST}")
+    try:
+        new_data = _fetch_url(RAW_BASE + "/prism32.py")
+    except Exception as e:
+        print(f"  {t['err']}Download failed: {e}{RST}")
+        return "error"
+    # A 404/proxy page must never replace the runtime: validate the shape.
+    if (not new_data or b"Prism32 v" not in new_data
+            or b"MegaDyne Systems" not in new_data or b"def " not in new_data):
+        print(f"  {t['err']}Downloaded file is not a valid prism32.py — runtime left untouched{RST}")
+        return "error"
+
+    if new_data == old_data:
+        print(f"  {t['ok']}Already up to date (v{old_ver or '?'}){RST}")
+        return "latest"
+
+    new_ver = _parse_prism32_version(new_data.decode("utf-8", "replace"))
+    # Plugins first — a failed plugin fetch must not block the core file,
+    # and the core replace must be the LAST mutation (see _atomic_replace).
+    try:
+        os.makedirs(os.path.join(home, "plugins"), exist_ok=True)
+    except OSError:
+        pass
+    plug_ok = 0
+    for name in BUNDLED_PLUGIN_FILES:
+        try:
+            pdata = _fetch_url(RAW_BASE + "/plugins/" + name)
+            if pdata and b"def " in pdata:
+                _atomic_replace(os.path.join(home, "plugins", name), pdata)
+                plug_ok += 1
+        except Exception:
+            pass  # one missing plugin never blocks the update
+    _atomic_replace(runtime_py, new_data)
+    print(f"  {t['ok']}Updated prism32.py: v{old_ver or '?'} -> v{new_ver or '?'}{RST}")
+    if plug_ok:
+        print(f"  {t['ok']}Plugins refreshed: {plug_ok}/{len(BUNDLED_PLUGIN_FILES)}{RST}")
+    else:
+        print(f"  {t['dim']}(no plugins refreshed — check {os.path.join(home, 'plugins')}){RST}")
+    return "updated"
+
 def _do_git_update(project_dir=None):
     t = T()
     home = os.path.expanduser("~")
@@ -2970,8 +3078,11 @@ def _do_git_update(project_dir=None):
     # Check that git is available
     git_bin = shutil.which("git") if hasattr(shutil, 'which') else None
     if not git_bin:
+        # "error" (not False): the caller then tries the no-git direct
+        # download fallback — git-less NAS boxes still get updates.
         print(f"  {t['err']}git not found. Install: apt install git / brew install git / pkg install git{RST}")
-        return False
+        print(f"  {t['dim']}Trying direct download instead...{RST}")
+        return "error"
 
     if project_dir and not os.path.isdir(project_dir):
         # A typo'd /update <dir> used to raise FileNotFoundError from
@@ -2999,23 +3110,24 @@ def _do_git_update(project_dir=None):
                     shutil.rmtree(clone_dir)
                 except Exception:
                     print(f"  {t['err']}Cannot remove stale {clone_dir}. Remove manually.{RST}")
-                    return False
+                    return "error"
             clone = subprocess.run(
                 [git_bin, "clone", "https://github.com/MegaDyneSystems/prism32.git", clone_dir],
                 capture_output=True, text=True
             )
             if clone.returncode != 0:
                 print(f"  {t['err']}Clone failed:{RST}\n  {clone.stderr[:300]}")
-                return False
+                return "error"
             project_dir = clone_dir
 
     print(f"  {t['bright']}Updating Prism32...{RST}")
+    head_before = subprocess.run([git_bin, "rev-parse", "HEAD"], capture_output=True, text=True, cwd=project_dir).stdout.strip()
     fetch = subprocess.run([git_bin, "fetch", "origin"], capture_output=True, text=True, cwd=project_dir)
     if fetch.returncode != 0:
         # Offline: a plain reset --hard origin/main would "succeed" against
         # the stale local ref and report an update at the old version.
         print(f"  {t['err']}git fetch failed (offline?):{RST}\n  {fetch.stderr[:300]}")
-        return False
+        return "error"
 
     status = subprocess.run([git_bin, "status", "--porcelain"], capture_output=True, text=True, cwd=project_dir)
     has_local_changes = bool(status.stdout.strip())
@@ -3029,13 +3141,25 @@ def _do_git_update(project_dir=None):
         pull = subprocess.run([git_bin, "pull", "origin", "main"], capture_output=True, text=True, cwd=project_dir)
         if pull.returncode != 0:
             print(f"  {t['err']}Update failed:{RST}\n  {pull.stderr[:300]}")
-            return
+            # (return False, not a bare return: the caller checks this
+            # to decide whether the no-git fallback should run.)
+            return "error"
+
+    # Same commit before and after the fetch+reset = nothing new upstream.
+    # Still rerun the installer below (repairs local runtime drift, refreshes
+    # plugins) but report "latest" so the user is not told to expect changes.
+    head_after = subprocess.run([git_bin, "rev-parse", "HEAD"], capture_output=True, text=True, cwd=project_dir).stdout.strip()
+    already_latest = (head_after == head_before)
 
     log = subprocess.run([git_bin, "log", "--oneline", "-3"], capture_output=True, text=True, cwd=project_dir)
     if log.stdout.strip():
         print(f"  {t['dim']}Latest commits:{RST}")
         for line in log.stdout.strip().split('\n')[:3]:
             print(f"  {t['dim']}  {line}{RST}")
+
+    # Runtime version BEFORE the reinstall — the old→new print needs it
+    # (capturing after the installer would always compare new==new).
+    old_ver = _current_runtime_version()
 
     # Run the appropriate installer for this platform
     install_sh = os.path.join(project_dir, "install.sh")
@@ -3081,8 +3205,15 @@ def _do_git_update(project_dir=None):
                 ver = "updated"
         else:
             ver = "updated"
-        print(f"\n  {t['ok']}Update complete! Version: {ver}{RST}")
-        return True
+        new_ver = _parse_prism32_version(ver)
+        if already_latest and old_ver == new_ver:
+            print(f"\n  {t['ok']}Already up to date (v{old_ver or '?'}){RST}")
+            return "latest"
+        if old_ver and new_ver and old_ver != new_ver:
+            print(f"\n  {t['ok']}Update complete! v{old_ver} -> v{new_ver}{RST}")
+        else:
+            print(f"\n  {t['ok']}Update complete! Version: {ver}{RST}")
+        return "updated"
     else:
         # install.sh prints its diagnostics to stdout — stderr alone was
         # always empty, so failures showed as a bare "Install failed:".
@@ -3093,7 +3224,7 @@ def _do_git_update(project_dir=None):
             print(f"  {t['dim']}{_out}{RST}")
         if _diag:
             print(f"  {t['dim']}{_diag}{RST}")
-        return False
+        return "error"
 
 def _hot_reload_argv(runtime_py, session_id, passthrough):
     """Build the re-exec argv for a hot update: interpreter, fresh runtime,
@@ -9326,6 +9457,238 @@ def get_session_path(session_id):
         raise ValueError(f"Invalid session id: {session_id!r}")
     return os.path.join(Config.SESSION_DIR, f"{sid}.json")
 
+# ── Session lifecycle (sessions run until you stop them) ─────────
+# A session is a durable thing: it never auto-expires and never
+# auto-deletes. Its lifecycle is:
+#   active      — attached to a living process (a <id>.live lock in
+#                 the sessions dir holds the owning pid)
+#   interrupted — the process died without a clean exit (crash, kill,
+#                 power loss). Detected by the NEXT startup: a stale
+#                 .live lock (dead pid) plus a recent last_seen
+#                 heartbeat ⇒ interrupted; persisted into the JSON.
+#   closed      — the operator ended it (/exit, q, EOF, /clear).
+# Closed and interrupted sessions stay listed in /resume until the
+# user deletes or archives them.
+SESSION_STATUS_ACTIVE = "active"
+SESSION_STATUS_CLOSED = "closed"
+SESSION_STATUS_INTERRUPTED = "interrupted"
+
+# A stale lock whose session was last seen older than this is treated
+# as closed-stale, not interrupted (an abandoned auto-save from long
+# ago should not nag as a crash). 24h.
+SESSION_INTERRUPT_GRACE = 86400.0
+
+SESSION_STATUS_ICONS = {
+    SESSION_STATUS_ACTIVE: "●",
+    SESSION_STATUS_INTERRUPTED: "◔",
+    SESSION_STATUS_CLOSED: "○",
+}
+
+def _session_status_icon(status):
+    """Lifecycle icon for the session list: ● active ◔ interrupted ○ closed."""
+    return SESSION_STATUS_ICONS.get(status or SESSION_STATUS_CLOSED,
+                                    SESSION_STATUS_ICONS[SESSION_STATUS_CLOSED])
+
+def _session_lock_path(session_id):
+    """The <stem>.live marker written while a process is attached."""
+    return os.path.join(Config.SESSION_DIR, "%s.live" % (session_id or ""))
+
+def _write_session_lock(session_id):
+    """Record the owning pid — the attachment marker. While this file
+    exists with a LIVE pid, the session is active; a stale one (dead
+    pid) is what the next startup reads as an interruption."""
+    if not session_id:
+        return False
+    try:
+        _atomic_write(_session_lock_path(session_id),
+                      lambda f: f.write("%d\n" % os.getpid()))
+        return True
+    except Exception:
+        return False
+
+def _release_session_lock(session_id):
+    """Drop the .live lock — clean exit, archive, or delete."""
+    if not session_id:
+        return
+    try:
+        if os.path.exists(_session_lock_path(session_id)):
+            os.remove(_session_lock_path(session_id))
+    except OSError:
+        pass
+
+def _pid_alive(pid):
+    """Cross-platform process-liveness check (signal 0 on POSIX,
+    OpenProcess on Windows). Never raises."""
+    try:
+        pid = int(pid or 0)
+        if pid <= 0:
+            return False
+        if os.name == "nt":
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+            if handle:
+                kernel32.CloseHandle(handle)
+                return True
+            return False
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True   # exists, owned by someone else
+    except (OSError, ValueError, TypeError):
+        return False
+
+def _session_lock_is_live(session_id):
+    """True when the session's .live lock names a living process."""
+    try:
+        with open(_session_lock_path(session_id), "r", encoding="utf-8") as f:
+            pid = int((f.read().strip() or "0"))
+    except (OSError, ValueError):
+        return False
+    return _pid_alive(pid)
+
+def _parse_session_ts(value):
+    """ISO timestamp string → epoch seconds (or None)."""
+    try:
+        return datetime.fromisoformat(str(value)).timestamp()
+    except (ValueError, TypeError, OSError, OverflowError):
+        return None
+
+def _format_session_age(iso_ts, now=None):
+    """'2m ago' / '3h ago' / '2d ago' / date — for the session list."""
+    ts = _parse_session_ts(iso_ts)
+    if ts is None:
+        return "?"
+    now = now if now is not None else time.time()
+    secs = max(0.0, now - ts)
+    if secs < 60:
+        return "%ds ago" % int(secs)
+    if secs < 3600:
+        return "%dm ago" % int(secs // 60)
+    if secs < 86400:
+        return "%dh ago" % int(secs // 3600)
+    days = int(secs // 86400)
+    if days < 30:
+        return "%dd ago" % days
+    try:
+        return datetime.fromisoformat(str(iso_ts)).strftime("%Y-%m-%d")
+    except (ValueError, TypeError):
+        return "old"
+
+def _snapshot_bg_ops():
+    """Snapshot of live (not-yet-finished) background operations, saved
+    into the session file. If the process dies, these died mid-run —
+    resuming the interrupted session re-registers them as uncertain."""
+    try:
+        with _bg_lock:
+            jobs = [j for j in _BG_JOBS.values() if not getattr(j, "done", True)]
+        return [{"id": j.id, "cmd": (j.cmd or "")[:200]} for j in jobs]
+    except Exception:
+        return []
+
+def _register_interrupted_bg_ops(ops):
+    """Re-register background ops that died with an interrupted process
+    as UNCERTAIN records so /ops list shows what was mid-flight."""
+    for op in (ops or []):
+        if not isinstance(op, dict):
+            continue
+        try:
+            job = BackgroundJob((op.get("cmd") or "(unknown command)"))
+            oid = str(op.get("id") or job.id)
+            with _bg_lock:
+                if oid in _BG_JOBS:
+                    oid = oid + "_i"
+                job.id = oid
+                job.done = True
+                job.state = "uncertain"
+                job._finished = time.time()
+                job.result = _mark_uncertain(
+                    "(op died with the process — effect unknown)")
+                _BG_JOBS[oid] = job
+        except Exception:
+            pass
+
+def _resolve_stale_locks():
+    """Crash detection, run on the next startup (or any session list):
+    every .live lock whose owning pid is dead marks a session that was
+    never cleanly closed. Recent last_seen ⇒ interrupted; old ⇒
+    closed-stale. The verdict is persisted into the session JSON and
+    the lock is removed (the JSON is now the record)."""
+    ensure_session_dir()
+    try:
+        names = os.listdir(Config.SESSION_DIR)
+    except OSError:
+        return
+    for name in names:
+        if not name.endswith(".live"):
+            continue
+        stem = name[:-5]
+        lock = os.path.join(Config.SESSION_DIR, name)
+        try:
+            with open(lock, "r", encoding="utf-8") as f:
+                pid = int((f.read().strip() or "0"))
+        except (OSError, ValueError):
+            pid = 0
+        if pid and _pid_alive(pid):
+            continue   # owned by a living process — genuinely active
+        jpath = os.path.join(Config.SESSION_DIR, "%s.json" % stem)
+        data = load_session(stem) if os.path.isfile(jpath) else None
+        if data is None:
+            try:
+                os.remove(lock)   # orphaned lock — nothing to manage
+            except OSError:
+                pass
+            continue
+        status = data.get("status")
+        if status == SESSION_STATUS_ACTIVE:
+            last_seen = _parse_session_ts(
+                data.get("last_seen") or data.get("timestamp"))
+            age = (time.time() - last_seen) if last_seen else None
+            if age is not None and age <= SESSION_INTERRUPT_GRACE:
+                data["status"] = SESSION_STATUS_INTERRUPTED
+            else:
+                data["status"] = SESSION_STATUS_CLOSED   # closed-stale
+            try:
+                _atomic_write(jpath, lambda f: json.dump(data, f, indent=2))
+            except Exception:
+                pass
+        try:
+            os.remove(lock)   # verdict persisted — lock has done its job
+        except OSError:
+            pass
+
+def _set_session_status(session_id, status):
+    """Rewrite just the lifecycle status of a saved session."""
+    if status not in (SESSION_STATUS_ACTIVE, SESSION_STATUS_CLOSED,
+                      SESSION_STATUS_INTERRUPTED):
+        return False
+    try:
+        path = get_session_path(session_id)
+    except ValueError:
+        return False
+    data = load_session(session_id)
+    if not data:
+        return False
+    data["status"] = status
+    if status == SESSION_STATUS_ACTIVE:
+        data["last_seen"] = datetime.now().isoformat()
+        data["attached_pid"] = os.getpid()
+    try:
+        _atomic_write(path, lambda f: json.dump(data, f, indent=2))
+        return True
+    except Exception:
+        return False
+
+def _close_session_quietly(session_id):
+    """Mark a saved session closed and drop its lock without a full
+    re-save (used when switching away: /clear, archive)."""
+    if not session_id:
+        return
+    _set_session_status(session_id, SESSION_STATUS_CLOSED)
+    _release_session_lock(session_id)
+
 def generate_session_id(name=None):
     """Generate a unique session ID."""
     if name:
@@ -9368,14 +9731,28 @@ def _extract_title(history, metadata=None):
             return content[:60].replace('\n', ' ')
     return "untitled"
 
-def save_session(session_id, history, cmd_log, metadata=None):
-    """Save session to file."""
+def save_session(session_id, history, cmd_log, metadata=None, status=None):
+    """Save session to file.
+
+    Lifecycle (sessions run until you stop them): a save defaults to
+    status "active" — attached to THIS process — and writes the
+    <id>.live lock plus the last_seen/attached_pid heartbeat. The
+    clean-exit paths save with status "closed" and drop the lock. If
+    the process dies attached, the next startup's stale-lock scan
+    marks the session interrupted."""
     ensure_session_dir()
     title = _extract_title(history, metadata)
+    eff_status = status if status in (SESSION_STATUS_ACTIVE,
+                                      SESSION_STATUS_CLOSED) else SESSION_STATUS_ACTIVE
     session_data = {
         "id": session_id,
         "title": title,
         "timestamp": datetime.now().isoformat(),
+        # Lifecycle header — kept in the first bytes of the file so the
+        # quick-scan (list_sessions) sees them without parsing history.
+        "status": eff_status,
+        "last_seen": datetime.now().isoformat(),
+        "attached_pid": os.getpid(),
         "model": Config.MODEL,
         "api_base": Config.API_BASE,
         "theme": Config.THEME,
@@ -9390,6 +9767,9 @@ def save_session(session_id, history, cmd_log, metadata=None):
         # Per-turn metrics (tokens, elapsed, tok/s, ctx) so resumed sessions
         # keep the speed history (user request 2026-12).
         "turn_metrics": list(_TURN_METRICS_LOG),
+        # Live background ops — if the process dies, these died mid-run
+        # and surface as UNCERTAIN when the session resumes.
+        "bg_ops": _snapshot_bg_ops(),
         # Agent working directory (/cwd set) — restored on session resume
         # so the agent continues where it left off.
         "cwd": os.getcwd(),
@@ -9401,6 +9781,8 @@ def save_session(session_id, history, cmd_log, metadata=None):
     except ValueError:
         path = get_session_path(generate_session_id())
     _atomic_write(path, lambda f: json.dump(session_data, f, indent=2))
+    if eff_status == SESSION_STATUS_ACTIVE:
+        _write_session_lock(session_id)
     return path
 
 def load_session(session_id):
@@ -9419,7 +9801,8 @@ def load_session(session_id):
 
 def _quick_scan_session(path, sid):
     '''Read metadata from a session file without full JSON parse.
-    Reads first 4KB which covers the header fields (id, title, timestamp, model, stats).'''
+    Reads first 8KB which covers the header fields (id, title, timestamp,
+    status, last_seen, model, stats).'''
     try:
         with open(path, 'r', encoding='utf-8') as f:
             chunk = f.read(8192)
@@ -9430,10 +9813,17 @@ def _quick_scan_session(path, sid):
         def _grab_int(key, fallback=0):
             m = _re.search(r'\"' + key + r'\":\s*(\d+)', chunk)
             return int(m.group(1)) if m else fallback
+        # Old-format files (pre-lifecycle) have no status/last_seen: they
+        # were written by a process long gone → closed, aged by timestamp.
+        last_seen = _grab("last_seen", "")
+        if not last_seen:
+            last_seen = _grab("timestamp", "")
         return {
             "id": sid,
             "title": _grab("title"),
             "timestamp": _grab("timestamp", "unknown"),
+            "status": _grab("status", SESSION_STATUS_CLOSED),
+            "last_seen": last_seen,
             "model": _grab("model", "unknown"),
             "messages": _grab_int("messages"),
             "commands": _grab_int("commands"),
@@ -9442,8 +9832,14 @@ def _quick_scan_session(path, sid):
         return None
 
 def list_sessions():
-    '''List all saved sessions (fast -- header-only scan).'''
+    '''List all saved sessions (fast -- header-only scan).
+
+    Lifecycle-aware: stale .live locks are resolved first (crash
+    detection), an "active" status with no live lock is shown as
+    closed, and interrupted sessions sort FIRST so they surface for
+    restoring, then everything else newest-first.'''
     ensure_session_dir()
+    _resolve_stale_locks()
     sessions = []
     for filename in os.listdir(Config.SESSION_DIR):
         if filename.endswith('.json'):
@@ -9452,19 +9848,98 @@ def list_sessions():
             data = _quick_scan_session(path, sid)
             if data:
                 sessions.append(data)
-    sessions.sort(key=lambda x: x.get("timestamp", ""), reverse=True)
+    for s in sessions:
+        # "active" requires a live owner: no lock (or dead pid) means
+        # nothing is attached → present it as closed.
+        if s.get("status") == SESSION_STATUS_ACTIVE and not _session_lock_is_live(s["id"]):
+            s["status"] = SESSION_STATUS_CLOSED
+    # newest first, then interrupted-first on top (stable sort keeps
+    # the recency order within each group).
+    sessions.sort(key=lambda x: (x.get("last_seen") or x.get("timestamp") or ""),
+                  reverse=True)
+    sessions.sort(key=lambda x: 0 if x.get("status") == SESSION_STATUS_INTERRUPTED else 1)
     return sessions
 
 def delete_session(session_id):
-    """Delete a session file."""
+    """Delete a session file (and its .live lock). Explicit deletes are
+    the ONLY way a session disappears — nothing auto-expires."""
     try:
         path = get_session_path(session_id)
     except ValueError:
         return False
+    removed = False
     if os.path.exists(path):
         os.remove(path)
+        removed = True
+    _release_session_lock(session_id)
+    return removed
+
+# ── Session archive ─────────────────────────────────────────────
+# /resume's [a]rchive moves a session into ~/.prism32/sessions/archive/
+# — out of the default list (it is done, but not deleted). View it
+# with /resume --archived; [u]narchive (or opening it from the archived
+# view) brings it back.
+
+def session_archive_dir():
+    return os.path.join(Config.SESSION_DIR, "archive")
+
+def _archived_session_path(session_id):
+    sid = str(session_id or "").strip()
+    if not sid or sid.startswith('.') or '/' in sid or '\\' in sid or '..' in sid:
+        raise ValueError(f"Invalid session id: {session_id!r}")
+    return os.path.join(session_archive_dir(), "%s.json" % sid)
+
+def archive_session(session_id):
+    """Archive: move a session (json + lock) into sessions/archive/."""
+    try:
+        path = get_session_path(session_id)
+    except ValueError:
+        return False
+    if not os.path.exists(path):
+        return False
+    try:
+        os.makedirs(session_archive_dir(), exist_ok=True)
+        os.replace(path, os.path.join(session_archive_dir(), os.path.basename(path)))
+        _release_session_lock(session_id)
         return True
-    return False
+    except OSError:
+        return False
+
+def unarchive_session(session_id):
+    """Move an archived session back into the live sessions dir."""
+    try:
+        src = _archived_session_path(session_id)
+    except ValueError:
+        return False
+    if not os.path.exists(src):
+        return False
+    try:
+        ensure_session_dir()
+        os.replace(src, os.path.join(Config.SESSION_DIR, os.path.basename(src)))
+        return True
+    except OSError:
+        return False
+
+def list_archived_sessions():
+    """Archived sessions, newest first (header-only scan, like
+    list_sessions but over the archive dir — no locks live there)."""
+    try:
+        names = os.listdir(session_archive_dir())
+    except OSError:
+        return []
+    sessions = []
+    for filename in names:
+        if not filename.endswith('.json'):
+            continue
+        sid = filename[:-5]
+        data = _quick_scan_session(os.path.join(session_archive_dir(), filename), sid)
+        if data:
+            if data.get("status") == SESSION_STATUS_ACTIVE:
+                data["status"] = SESSION_STATUS_CLOSED
+            sessions.append(data)
+    sessions.sort(key=lambda x: (x.get("last_seen") or x.get("timestamp") or ""),
+                  reverse=True)
+    return sessions
 
 def get_session_stats(session_data):
     """Calculate session statistics."""
@@ -9762,13 +10237,17 @@ def cmd_session_save(session_id, history, cmd_log, name=None):
     print(f"   {t['dim']}{path}{RST}")
     return session_id
 
-def save_current_session(history, cmd_log):
+def save_current_session(history, cmd_log, closing=False):
     """Silently save current session state without showing status.
 
     Empty sessions (history holds nothing but the system prompt) are
     NOT saved — every REPL start + /quit or stray slash command used to
     mint a ~15KB auto_*.json file with zero messages (user request
-    2026-11: "only save sessions where you do things")."""
+    2026-11: "only save sessions where you do things").
+
+    closing=True is the lifecycle transition to CLOSED (the clean-exit
+    paths: /exit, q, EOF) — the .live lock is dropped so the next
+    startup does not mistake it for an interruption."""
     global _CURRENT_SESSION_ID
     if not any(isinstance(m, dict) and m.get("role") != "system"
                for m in (history or [])):
@@ -9776,7 +10255,10 @@ def save_current_session(history, cmd_log):
     if not _CURRENT_SESSION_ID:
         _CURRENT_SESSION_ID = generate_session_id("auto")
     try:
-        save_session(_CURRENT_SESSION_ID, history, cmd_log)
+        save_session(_CURRENT_SESSION_ID, history, cmd_log,
+                     status=SESSION_STATUS_CLOSED if closing else None)
+        if closing:
+            _release_session_lock(_CURRENT_SESSION_ID)
     except Exception:
         pass
 
@@ -9801,6 +10283,81 @@ def _session_autosave_loop():
         except Exception:
             pass
 
+def _restore_session_state(session_data):
+    """Restore cwd + per-turn metrics from a loaded session — shared by
+    /load, /resume, and the startup picker (the resume path used to
+    skip both; only /load restored them)."""
+    _scwd = session_data.get("cwd")
+    if _scwd and isinstance(_scwd, str) and os.path.isdir(_scwd):
+        try:
+            os.chdir(_scwd)
+            viz.status(f"CWD restored: {_scwd}", "load")
+        except OSError:
+            pass
+    _tm = session_data.get("turn_metrics")
+    if isinstance(_tm, list) and _tm:
+        with _turn_metrics_lock:
+            _TURN_METRICS_LOG[:] = [e for e in _tm if isinstance(e, dict)][-500:]
+
+def _session_stem_sanitize(sid):
+    """Session id → mission state-file stem (same sanitization the
+    mission autosave uses for its <session-stem>.json)."""
+    return re.sub(r'[^A-Za-z0-9_.-]', '_', str(sid or ""))
+
+def _session_apply_recovery(session_data):
+    """Interrupted-session recovery — "sessions run until you stop
+    them", so a crash only ever PAUSES one.
+
+    Called whenever a saved session becomes the live one (startup
+    pick, /resume, /load). Re-attaches it (heartbeat + lock + status
+    back to active) and, for a session that was INTERRUPTED, prints
+    the recovery banner: what was restored (history, cwd, metrics),
+    the linked mission's uncertain steps, and the background ops that
+    died with the process (re-registered as uncertain)."""
+    if not isinstance(session_data, dict) or not session_data.get("id"):
+        return False
+    sid = session_data["id"]
+    was_interrupted = session_data.get("status") == SESSION_STATUS_INTERRUPTED
+    # Re-attach: the session is running again from this process.
+    _set_session_status(sid, SESSION_STATUS_ACTIVE)
+    _write_session_lock(sid)
+    if not was_interrupted:
+        return False
+    t = T()
+    lines = []
+    hist = [m for m in (session_data.get("history") or [])
+            if isinstance(m, dict) and m.get("role") != "system"]
+    lines.append("Conversation restored: %d messages" % len(hist))
+    if session_data.get("cwd"):
+        lines.append("Working directory: %s" % session_data["cwd"])
+    if session_data.get("turn_metrics"):
+        lines.append("Token speed metrics restored")
+    # Linked mission: its state file lives under the session's stem.
+    mission_hint = None
+    try:
+        mpath = _mission_state_path(_session_stem_sanitize(sid))
+        if os.path.isfile(mpath):
+            with open(mpath, "r", encoding="utf-8") as f:
+                mdata = json.load(f)
+            goal = (mdata.get("goal") or "")[:60]
+            mission_hint = ("mission '%s' has uncertain steps — /mission resume"
+                            % goal)
+    except Exception:
+        mission_hint = None
+    if mission_hint:
+        lines.append(mission_hint)
+    # Background ops that died mid-run with the process.
+    ops = [o for o in (session_data.get("bg_ops") or []) if isinstance(o, dict)]
+    if ops:
+        lines.append("%d background op(s) died with the process — marked "
+                     "UNCERTAIN:" % len(ops))
+        for o in ops[:8]:
+            lines.append("  ? %s  %s" % (o.get("id", "?"), (o.get("cmd") or "")[:60]))
+        lines.append("Inspect their effects before re-running (see /ops list).")
+        _register_interrupted_bg_ops(ops)
+    box("RECOVERING FROM INTERRUPTION", "\n".join(lines), "warn")
+    return True
+
 def cmd_session_load(session_id):
     t = T()
     session_data = load_session(session_id)
@@ -9819,24 +10376,15 @@ def cmd_session_load(session_id):
         return None, None
     history = session_data.get("history", [])
     cmd_log = session_data.get("cmd_log", [])
-    # Restore the agent working directory (/cwd set) so the session
-    # continues in the directory it was left in.
-    _scwd = session_data.get("cwd")
-    if _scwd and isinstance(_scwd, str) and os.path.isdir(_scwd):
-        try:
-            os.chdir(_scwd)
-            viz.status(f"CWD restored: {_scwd}", "load")
-        except OSError:
-            pass
-    # Restore the per-turn metrics history (Bug 5) so the resumed session
-    # keeps its token-speed context.
-    _tm = session_data.get("turn_metrics")
-    if isinstance(_tm, list) and _tm:
-        with _turn_metrics_lock:
-            _TURN_METRICS_LOG[:] = [e for e in _tm if isinstance(e, dict)][-500:]
+    # Restore the agent working directory (/cwd set) and the per-turn
+    # metrics history (Bug 5) so the session continues where it was
+    # left — directory, token-speed context, everything.
+    _restore_session_state(session_data)
     stats = get_session_stats(session_data)
     viz.status(f"Loaded session: {session_id}", "load")
     print(f"   {t['dim']}Messages: {stats.get('total_messages', 0)}, Commands: {stats.get('total_commands', 0)}{RST}")
+    # Interrupted sessions recover their full working context.
+    _session_apply_recovery(session_data)
     return history, cmd_log
 
 def replay_session(history):
@@ -9905,6 +10453,7 @@ def cmd_session_list():
         viz.status("No saved sessions", "info")
         return
     lines = []
+    interrupted = sum(1 for s in sessions if s.get("status") == SESSION_STATUS_INTERRUPTED)
     for s in sessions[:10]:
         sid = s['id']
         title = s.get('title', sid)[:50]
@@ -9912,9 +10461,13 @@ def cmd_session_list():
         msgs = s.get('messages', 0)
         cmds = s.get('commands', 0)
         model = s.get('model', 'unknown')[:20]
-        lines.append(f"{t['primary']}{title}{RST}")
-        lines.append(f"{t['dim']}{sid}  |  {ts}  |  {msgs} msgs  |  {cmds} cmds  |  {model}{RST}")
-    lines.append(f"{t['dim']}Total: {len(sessions)} sessions{RST}")
+        icon = _session_status_icon(s.get('status'))
+        lines.append(f"{icon} {t['primary']}{title}{RST}")
+        lines.append(f"{t['dim']}  {sid}  |  {ts}  |  {msgs} msgs  |  {cmds} cmds  |  {model}{RST}")
+    total_line = f"Total: {len(sessions)} sessions (● active ◔ interrupted ○ closed)"
+    if interrupted:
+        total_line += f" — {interrupted} interrupted, /resume to restore"
+    lines.append(f"{t['dim']}{total_line}{RST}")
     box("SAVED SESSIONS", "\n".join(lines), "primary")
 
 def cmd_session_delete(session_id):
@@ -9924,83 +10477,216 @@ def cmd_session_delete(session_id):
     else:
         viz.status(f"Session not found: {session_id}", "error")
 
-def cmd_session_resume():
-    """Interactive session browser -- pick a session by number to load."""
+# ── The session manager screen (/resume + startup picker) ────────
+# Sessions run until you stop them: this screen MANAGES them instead
+# of just listing files. Interrupted sessions (crash/kill/power loss)
+# surface first so they get restored with full context; closed ones
+# stay listed until explicitly deleted or archived.
+
+def _session_picker_input(prompt):
+    """Every interactive read in the session picker goes through here
+    (single seam for tests to script)."""
+    return input(rl_prompt(prompt))
+
+def render_session_table(sessions, page=0, per_page=9, archived=False):
+    """Render the managed session list. Pure function — no input, no
+    side effects; returns the printed lines (ANSI-themed)."""
     t = T()
-    sessions = list_sessions()
-    if not sessions:
-        viz.status("No saved sessions", "info")
-        return None
-
-    page = 0
-    per_page = 10
     total = len(sessions)
+    pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, pages - 1))
+    batch = sessions[page * per_page:page * per_page + per_page]
 
+    lines = []
+    head = ("Archived sessions (newest first)" if archived
+            else "Sessions (interrupted first, then newest)")
+    if pages > 1:
+        head += "  — page %d/%d" % (page + 1, pages)
+    lines.append(f" {t['bright']}{head}{RST}")
+
+    rows = []
+    for i, s in enumerate(batch, page * per_page + 1):
+        icon = _session_status_icon(s.get("status"))
+        label = (s.get("status") or SESSION_STATUS_CLOSED)[:12]
+        title = (s.get("title") or s.get("id") or "untitled")
+        title = str(title).replace("\n", " ")[:26]
+        msgs = min(int(s.get("messages", 0) or 0), 9999)
+        age = _format_session_age(s.get("last_seen") or s.get("timestamp"))
+        rows.append(" %2d  %s %-12s %-26s %4d msg %8s "
+                    % (i, icon, label, title, msgs, age))
+
+    width = max([len(strip_ansi(r)) for r in rows] + [56])
+    lines.append(f" {t['dim']}┌{'─' * width}┐{RST}")
+    for r in rows:
+        pad = " " * max(0, width - len(strip_ansi(r)))
+        lines.append(f" {t['dim']}│{RST}{r}{pad}{t['dim']}│{RST}")
+    lines.append(f" {t['dim']}└{'─' * width}┘{RST}")
+    lines.append(f" {t['dim']}● active   ◔ interrupted   ○ closed{RST}")
+
+    if archived:
+        keys = "[1-9] open (unarchives)  [d] delete  [u] unarchive  [r] refresh  [q] quit"
+    else:
+        keys = "[1-9] open  [n] new  [d] delete  [a] archive  [r] refresh  [q] quit"
+    if total > per_page:
+        keys += "  [m] more  [b] back"
+    lines.append(f" {t['dim']}{keys}{RST}")
+    return lines
+
+def session_manager_ui(archived=False):
+    """The managed session screen — /resume and the startup picker.
+
+    Lists every saved session with its lifecycle status and manages
+    them: open by number, delete (with confirm), archive, refresh.
+    Returns the picked session's full data dict, or None (quit / new /
+    nothing picked)."""
+    t = T()
+    page = 0
     while True:
-        start = page * per_page
-        end = min(start + per_page, total)
-        batch = sessions[start:end]
+        try:
+            sessions = (list_archived_sessions() if archived else list_sessions())
+        except Exception:
+            sessions = []
+        if not sessions:
+            viz.status("No archived sessions" if archived else "No saved sessions",
+                       "info")
+            return None
+        total = len(sessions)
+        per_page = 9
+        pages = max(1, (total + per_page - 1) // per_page)
+        page = max(0, min(page, pages - 1))
 
-        print(f"\n {t['bright']}RESUME SESSION{RST}  {t['dim']}(page {page + 1}/{(total - 1) // per_page + 1} | {total} total){RST}")
-        print(f" {t['dim']}{'─' * 60}{RST}")
-        for i, s in enumerate(batch, start + 1):
-            sid = s['id']
-            title = s.get('title', sid)[:50]
-            ts = s['timestamp'][:19] if s['timestamp'] else 'unknown'
-            msgs = s.get('messages', 0)
-            cmds = s.get('commands', 0)
-            model = s.get('model', 'unknown')[:20]
-            label = "goal" if sid.startswith("goal") else "session" if sid.startswith("auto") else "manual"
-            print(f" {t['bright']}{i:3d}.{RST} {t['primary']}{title}{RST}  {t['dim']}{label}{RST}")
-            print(f"      {t['dim']}{ts}  |  {msgs} msgs  |  {cmds} cmds  |  {model}{RST}")
-        print(f" {t['dim']}{'─' * 60}{RST}")
-        print(f" {t['dim']}n next  p prev  <number> load  q quit{RST}")
+        print()
+        for ln in render_session_table(sessions, page=page, per_page=per_page,
+                                       archived=archived):
+            print(ln)
 
         try:
-            inp = input(rl_prompt(f" {t['bright']}resume{RST} {t['primary']}>{RST} ")).strip().lower()
+            inp = _session_picker_input(
+                f" {t['bright']}sessions{RST} {t['primary']}>{RST} ").strip()
         except (EOFError, KeyboardInterrupt):
-            break
+            print()
+            return None
+        low = inp.lower()
 
-        if inp == 'q':
-            break
-        elif inp == 'n':
-            if end < total:
+        if low in ("q", "quit"):
+            return None
+        if low == "n" and not archived:
+            # new session — leave the picker, the caller proceeds fresh
+            return None
+        if low == "r":
+            page = 0
+            continue
+        if total > per_page and low in ("m", "more", ">"):
+            if page + 1 < pages:
                 page += 1
-        elif inp == 'p':
+            continue
+        if total > per_page and low in ("b", "back", "<"):
             if page > 0:
                 page -= 1
-        elif inp.isdigit():
-            idx = int(inp) - 1
-            if 0 <= idx < total:
-                s = sessions[idx]
-                data = load_session(s['id'])
-                if data:
-                    msgs = data.get("history", [])
-                    print(f"\n  {t['warn']}⤻ loading: {s['id']}{RST}")
-                    print(f"  {t['dim']}{'─' * 60}{RST}")
-                    for m in msgs[-8:]:
-                        role = m.get("role", "?")
-                        content = m.get("content", "")
-                        if role == "system":
-                            continue
-                        preview = content[:120].replace('\n', ' ')
-                        print(f"  {t['bright'] if role == 'user' else t['primary']}{'you' if role == 'user' else 'ai'}:{RST} {preview}")
-                    print(f"  {t['dim']}{'─' * 60}{RST}")
-                    try:
-                        confirm = input(rl_prompt(f"  {t['warn']}Load?{RST} {t['primary']}(Y/n){RST} ")).strip().lower()
-                    except (EOFError, KeyboardInterrupt):
-                        break
-                    if confirm in ('', 'y', 'yes'):
-                        print(f"  {t['bright']}+ Session loaded{RST}\n")
-                        return data
-                    else:
-                        print(f"  {t['dim']}Cancelled{RST}")
-                else:
-                    print(f"  {t['err']}Failed to load session{RST}")
-        else:
-            print(f"  {t['dim']}n=next  p=prev  <number>=load  q=quit{RST}")
+            continue
 
-    return None
+        act, num = None, None
+        if low.isdigit():
+            act, num = "open", int(low)
+        else:
+            m = re.match(r"^([dau])\s*(\d{1,3})$", low)
+            if m:
+                act, num = m.group(1), int(m.group(2))
+            elif low in ("d", "a", "u"):
+                act, num = low, None
+
+        if act == "open" and num is not None:
+            idx = page * per_page + num - 1
+            if not (0 <= idx < total):
+                print(f"  {t['err']}No session {num} on this page.{RST}")
+                continue
+            s = sessions[idx]
+            if archived and unarchive_session(s["id"]):
+                # bring it back to the live dir FIRST — load_session
+                # reads there — then it runs again from this process.
+                viz.status(f"Unarchived: {s['id']}", "success")
+            data = load_session(s["id"])
+            if not data:
+                print(f"  {t['err']}Failed to load session {s['id']}.{RST}")
+                continue
+            print(f"\n  {t['warn']}⤻ loading: {s['id']}{RST}")
+            return data
+
+        if act in ("d", "a", "u"):
+            if num is None:
+                try:
+                    sub = _session_picker_input(
+                        f" {act} which? [1-{per_page}] ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    return None
+                if not sub.isdigit() or not (1 <= int(sub) <= per_page):
+                    continue
+                num = int(sub)
+            idx = page * per_page + num - 1
+            if not (0 <= idx < total):
+                print(f"  {t['err']}No session {num} on this page.{RST}")
+                continue
+            s = sessions[idx]
+            if act == "d":
+                try:
+                    confirm = _session_picker_input(
+                        f"  {t['warn']}Delete '{(s.get('title') or s['id'])[:40]}'?{RST}"
+                        f" {t['primary']}(y/N){RST} ").strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    return None
+                if confirm in ("y", "yes"):
+                    if delete_session(s["id"]):
+                        viz.status(f"Deleted session: {s['id']}", "success")
+                    else:
+                        viz.status(f"Session not found: {s['id']}", "error")
+                else:
+                    print(f"  {t['dim']}Cancelled.{RST}")
+            elif act == "a":
+                if archived:
+                    print(f"  {t['dim']}Already archived — [u] unarchives.{RST}")
+                    continue
+                if archive_session(s["id"]):
+                    viz.status(f"Archived: {s['id']} — view with /resume --archived",
+                               "success")
+                else:
+                    viz.status(f"Session not found: {s['id']}", "error")
+            elif act == "u":
+                if not archived:
+                    print(f"  {t['dim']}Unarchive lives in the archived view"
+                          f" (/resume --archived).{RST}")
+                    continue
+                if unarchive_session(s["id"]):
+                    viz.status(f"Unarchived: {s['id']}", "success")
+                else:
+                    viz.status(f"Session not found: {s['id']}", "error")
+            continue
+
+        if low:
+            print(f"  {t['dim']}Keys: 1-9 open | n new | d<N> delete |"
+                  f" a<N> archive | r refresh | q quit{RST}")
+
+def cmd_session_resume(archived=False):
+    """Interactive session manager -- the redesigned /resume screen
+    (active / interrupted / closed sessions; open, delete, archive)."""
+    return session_manager_ui(archived=archived)
+
+def session_startup_pick():
+    """Offer the session manager at boot, before the REPL starts.
+
+    Sessions run until you stop them — a crash or kill leaves the
+    session interrupted and it surfaces here, first, for a full-context
+    restore. Returns the picked session's data dict, or None (start a
+    new session)."""
+    try:
+        sessions = list_sessions()
+    except Exception:
+        return None
+    if not sessions:
+        return None
+    try:
+        return session_manager_ui()
+    except Exception:
+        return None
 
 # ── History & Export ────────────────────────────────────────
 def cmd_session_info(session_id):
@@ -10013,6 +10699,9 @@ def cmd_session_info(session_id):
     print(f"\n {t['bright']}SESSION INFO{RST}")
     print(f" {t['dim']}{'─' * 60}{RST}")
     print(f" {t['primary']}ID:{RST} {session_id}")
+    print(f" {t['primary']}Status:{RST} {_session_status_icon(session_data.get('status'))} "
+          f"{session_data.get('status', 'closed')}  "
+          f"{t['dim']}(last seen {session_data.get('last_seen', 'unknown')}){RST}")
     print(f" {t['primary']}Created:{RST} {session_data.get('timestamp', 'unknown')}")
     print(f" {t['primary']}Model:{RST} {session_data.get('model', 'unknown')}")
     print(f" {t['primary']}API:{RST} {session_data.get('api_base', 'unknown')}")
@@ -10034,7 +10723,7 @@ def banner():
     c = t['bright']
     d = t['dim']
     if _LOW_RAM:
-        print(f"\n{c}Prism32 v7.10.0 — MegaDyne Systems{RST}")
+        print(f"\n{c}Prism32 v7.10.1 — MegaDyne Systems{RST}")
         return
     art = [
         " ____  ____  ___ ____  __  __ _________  ",
@@ -10045,12 +10734,12 @@ def banner():
         "                                         ",
     ]
     print(c + "\n".join(f"  {line}" for line in art) + RST)
-    print(f"{d}  v7.10.0 - MegaDyne Systems MDS{RST}")
+    print(f"{d}  v7.10.1 - MegaDyne Systems MDS{RST}")
     print(f"{d}  {'='*80}{RST}")
 def boot_sequence():
     t = T()
     if _LOW_RAM:
-        print(f"\n {t['dim']}Prism32 v7.10.0 — MegaDyne Systems (low-RAM mode){RST}")
+        print(f"\n {t['dim']}Prism32 v7.10.1 — MegaDyne Systems (low-RAM mode){RST}")
         return
     model_str = str(Config.MODEL or "")
     subagent_str = str(Config.SUBAGENT_MODEL or "")
@@ -10543,7 +11232,9 @@ class BackgroundJob:
     def op_state(self):
         if not self.done:
             return "running"
-        return self.state if self.state in ("done", "failed", "cancelled") else (
+        # "uncertain": the op died with an interrupted session's process
+        # (re-registered on resume) — inspect before re-running.
+        return self.state if self.state in ("done", "failed", "cancelled", "uncertain") else (
             "failed" if self.error else "done")
 
     def _worker(self):
@@ -13488,6 +14179,13 @@ LONG-TERM MEMORY:
 - /forget <id> — delete a memory.
 Use /remember to save important discoveries, configurations, and solutions for future sessions.
 
+SESSION PERSISTENCE (sessions run until the operator stops them):
+Conversations are durable — they auto-save every turn and persist across restarts, crashes, and power loss until the operator explicitly deletes or archives them.
+- Lifecycle: active (attached to a running process), interrupted (the process died without a clean exit — crash, kill, power loss), closed (the operator ended it: /exit, q, or EOF).
+- Resuming an interrupted session restores the FULL working context: conversation history, working directory, and token metrics. A mission linked to the session is reattached with /mission resume (its mid-run steps are marked uncertain). Background operations that died with the process are re-registered as UNCERTAIN ops (/ops list) — inspect their effects before re-running anything.
+- The /resume screen (also shown at startup) manages all sessions: open by number, delete, archive. Interrupted sessions sort first so they get restored.
+- Treat a resumed session as CONTINUING work, not a new conversation — verify anything that was mid-flight (uncertain ops, uncertain mission steps) before proceeding.
+
 SELF-EXTENSION:
 - /extend temp <goal> — generate and load a temporary plugin for a missing capability or to automate a very repetitive task to be more efficient
 - /extend permanent <goal> — create a persistent plugin (only when operator asks).
@@ -13542,7 +14240,7 @@ GENERAL RULES:
 7. When stuck, use /remember to save progress, then /recall to find similar past work.
 8. The operator can press Escape to stop you mid-execution. If interrupted, assess the interjection and continue.
 9. Always tell the User the truth no matter what and be intellectually ruthless but polite.
-10. Sessions auto-save. You can /remember key findings so future sessions can /recall them.
+10. Sessions auto-save and run until the operator stops them — they persist across restarts, crashes, and power loss, and a resumed session (including one recovered after an interruption) continues with full context. You can /remember key findings so future sessions can /recall them.
 11. If the harness reports a LOOP GUARD, you re-ran an identical command too many times — stop repeating it and give your final answer. If a command fails with a PRISM32 HINT, follow it (agent commands like /quantum go in execute blocks directly, never wrapped in sh/bash)."""
 
 def _resolve_cache_support(provider=None, api_base=None):
@@ -16081,7 +16779,9 @@ def get_cmd_help():
  {bold}Session{reset}
    /save [title]        Save current session
    /load <id>           Load a saved session
-   /resume              Interactive session browser
+   /resume              Session manager: open/delete/archive sessions
+                         (interrupted ones surface first and resume with
+                         full context; --archived shows the archive)
    /sessions            List all sessions
    /session <id>        Show session info
    /delete <id>         Delete a session
@@ -16099,7 +16799,7 @@ def get_cmd_help():
     /harness [scan]      Detect external AI agent harness CLIs
      /evolve [on|docs]    Self-repair docs, baseline, tool scan mode
      /extend prompt       Pasteable plugin-generation prompt
-    /update [dir]        Git pull + reinstall; applies immediately (hot reload)
+     /update [dir]        Git pull + reinstall (or direct download when git is unavailable); applies immediately (hot reload)
    /help                This help
    /quit                Exit
 
@@ -16713,7 +17413,7 @@ def main():
     _check_stale_pyc()
 
     if args.version:
-        print("Prism32 v7.10.0 — MegaDyne Systems")
+        print("Prism32 v7.10.1 — MegaDyne Systems")
         sys.exit(0)
 
     # Auto-load saved config, then CLI args override
@@ -16929,6 +17629,35 @@ def main():
             print(f"  {t['bright']}Session resumed — {len(_hist)} messages restored ({args.resume_session}).{RST}")
         else:
             print(f"  {t['warn']}Hot-update session not found — starting fresh.{RST}")
+    elif (sys.stdin.isatty() and sys.stdout.isatty()
+            and not getattr(args, 'resume_mission', None)
+            and not getattr(args, 'goal', None)):
+        # Startup session picker (sessions run until you stop them):
+        # manage every saved session — interrupted ones surface first
+        # so a crashed run is restored with full context. Piped/
+        # non-tty runs (tests, scripts, --goal) skip straight to a
+        # fresh session; --resume-mission already chose what to restore.
+        _startup_pick = None
+        try:
+            _startup_pick = session_startup_pick()
+        except Exception:
+            _startup_pick = None
+        if isinstance(_startup_pick, dict) and _startup_pick.get("history"):
+            _hist = [m for m in (_startup_pick.get("history") or [])
+                     if isinstance(m, dict)]
+            if _hist and _hist[0].get('role') == 'system':
+                _hist = _hist[1:]
+            history[:] = ([{"role": "system", "content": SYSTEM_PROMPT + "\n" + build_context()}]
+                          + _hist)
+            _PluginHooks._history = history
+            cmd_log[:] = (_startup_pick.get("cmd_log")
+                          if isinstance(_startup_pick.get("cmd_log"), list) else [])
+            _CURRENT_SESSION_ID = _startup_pick.get("id")
+            # Full working context: cwd + token metrics + (if the
+            # session was interrupted) the recovery banner.
+            _restore_session_state(_startup_pick)
+            _session_apply_recovery(_startup_pick)
+            replay_session(history)
 
     if args.goal:
         # Headless --goal: run the mission synchronously and exit on
@@ -16969,6 +17698,10 @@ def main():
             print()
             reset_scroll_region()
             print(f"  {t['bright']}Shutting down...{RST}")
+            # Clean exit (EOF/Ctrl+C at the idle prompt): the session
+            # lifecycle transitions to CLOSED — it stays listed in
+            # /resume until deleted or archived, not interrupted.
+            save_current_session(history, cmd_log, closing=True)
             _pshell_shutdown()   # ours since we spawned it
             break
 
@@ -16994,7 +17727,9 @@ def main():
 
         if cmd in ("quit", "exit", "q"):
             _pshell_shutdown()   # the persistent shell dies with the session
-            save_current_session(history, cmd_log)
+            # Operator-stopped: the session closes (it stays listed in
+            # /resume until deleted or archived — it never expires).
+            save_current_session(history, cmd_log, closing=True)
             learn_session(len(history), len(cmd_log))
             suggestions = get_memory_suggestions()
             print(f"\n{t['bright']}  == SESSION END =={RST}")
@@ -17036,7 +17771,7 @@ def main():
 
         if cmd == 'version':
             box("VERSION", "\n".join([
-                f"{t['bright']}Prism32 v7.10.0 — MegaDyne Systems{RST}",
+                f"{t['bright']}Prism32 v7.10.1 — MegaDyne Systems{RST}",
                 f"Python {sys.version.split()[0]} on {platform.system()} {platform.release()} ({platform.machine()})",
                 f"{t['dim']}Runtime dir: {_PRISM32_HOME}{RST}",
                 f"{t['dim']}Config: {os.path.join(_PRISM32_HOME, 'config.json')}{RST}",
@@ -17045,6 +17780,11 @@ def main():
             continue
 
         if cmd == 'clear':
+            # The operator is ending this conversation: close the old
+            # session (it stays listed in /resume as closed until
+            # deleted/archived) and start a fresh one.
+            if _CURRENT_SESSION_ID:
+                _close_session_quietly(_CURRENT_SESSION_ID)
             history[:] = [{"role": "system", "content": SYSTEM_PROMPT + "\n" + build_context()}]
             _PluginHooks._history = history
             _CURRENT_SESSION_ID = None
@@ -17179,7 +17919,7 @@ def main():
 
         if cmd == 'resume':
             save_current_session(history, cmd_log)
-            data = cmd_session_resume()
+            data = cmd_session_resume(archived="--archived" in (args_str or ""))
             if data:
                 history[:] = data.get("history", [])
                 _PluginHooks._history = history
@@ -17190,6 +17930,11 @@ def main():
                 cmd_log[:] = data.get("cmd_log", [])
                 _reset_session_cost()
                 _CURRENT_SESSION_ID = data.get("id")
+                # Full working context on switch: cwd + metrics (the
+                # /resume path used to skip both) + interrupted-session
+                # recovery banner when the picked session was mid-crash.
+                _restore_session_state(data)
+                _session_apply_recovery(data)
                 release_footer_for_output()
                 replay_session(history)
             print()
@@ -18436,10 +19181,20 @@ def main():
             project_dir = args_str.strip() if args_str else ""
             Config.save_config()
             save_current_session(history, cmd_log)
-            _ok = _do_git_update(project_dir if project_dir else None)
-            if _ok:
+            # Ladder: git pull+reinstall first; when git is missing or
+            # cannot reach GitHub (Synology DSM's git lacks remote-https),
+            # fall back to a direct raw.githubusercontent download. Both
+            # keep config.json and sessions untouched.
+            _res = _do_git_update(project_dir if project_dir else None)
+            if _res == "error":
+                _res = _do_raw_update()
+            if _res == "updated":
                 release_footer_for_output()
                 _hot_reload()
+            elif _res == "error":
+                _t = T()
+                print(f"  {_t['err']}Update failed — try again later or reinstall:{RST}")
+                print(f"  {_t['dim']}curl -fsSL https://raw.githubusercontent.com/MegaDyneSystems/prism32/main/bootstrap.sh | sh{RST}")
             Config.load_config()
             print()
             continue

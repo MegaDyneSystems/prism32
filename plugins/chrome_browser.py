@@ -10,10 +10,12 @@ disturbed; an explicit user-data-dir=... (or window=current) opts into
 another session: same profile, same logins, same cookies — no re-auth.
 Built directly on the Chrome DevTools Protocol (CDP) over a
 WebSocket, speaking the wire protocol with pure stdlib sockets — NO
-websocket-client package, NO asyncio, NO event loops. This mirrors the
-firefox_browser plugin's architecture (command handlers PRINT results
-and return None; a plugin error prints 'chrome: <error>' and NEVER
-kills the host REPL).
+websocket-client package, NO asyncio, NO event loops (one plain daemon
+reader thread drains the socket: responses by id, events — e.g.
+Browser.downloadWillBegin/Progress — into the download table). This
+mirrors the firefox_browser plugin's architecture (command handlers
+PRINT results and return None; a plugin error prints 'chrome: <error>'
+and NEVER kills the host REPL).
 
 CDP WIRE PROTOCOL
 -----------------
@@ -61,6 +63,18 @@ COMMANDS USED (verified against Chrome's current protocol):
                              "windowsVirtualKeyCode", "text"}
     DOM.setFileInputFiles   {"files": [abs paths], "nodeId"} — REAL file
                             upload into <input type=file> (fox parity)
+    Target.createTarget {"url"} -> {"targetId"} — OUR tabs (tracked)
+    Target.closeTarget  {"targetId"} — guarded close (tab close --force)
+    Page.getNavigationHistory -> {entries, currentIndex};
+    Page.navigateToHistoryEntry {"entryId"} — exact back/forward
+    Browser.setDownloadBehavior {"behavior","downloadPath",
+                            "eventsEnabled"} — downloads into
+                            ~/.prism32/chrome_downloads + the
+                            downloadWillBegin/Progress event stream
+    Browser.grantPermissions {"permissions", "origin"?} — clipboard
+                            (clipboardReadWrite/SanitizedWrite) for
+                            /chrome clip
+    Browser.getVersion    -> {"product", ...} (/chrome status)
     Target.activateTarget / Target.closeTarget (also via HTTP above)
 
 ENABLE / COOKIES (mirrors the fox plugin's contract):
@@ -145,6 +159,14 @@ AUTOMATION_USER_DATA = (
     os.path.join(os.path.expanduser("~/.prism32"), "chrome_automation")
     if os.path.isdir(os.path.expanduser("~/.prism32"))
     else os.path.join(tempfile.gettempdir(), "prism32_chrome"))
+
+# Where Browser.setDownloadBehavior routes downloads (never the user's
+# default download folder — the automation window must not mix with the
+# operator's files).
+DOWNLOAD_DIR = (
+    os.path.join(os.path.expanduser("~/.prism32"), "chrome_downloads")
+    if os.path.isdir(os.path.expanduser("~/.prism32"))
+    else os.path.join(tempfile.gettempdir(), "prism32_chrome_downloads"))
 
 
 def _user_chrome_cookie_db():
@@ -274,6 +296,13 @@ SEARCH_ENGINES = {
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
+# Client->server messages larger than this are split into RFC 6455
+# fragments (one text frame + continuation frames, FIN on the last).
+# Chrome accepts fragmented CDP messages; large Runtime.evaluate
+# scripts / DOM payloads no longer need a single giant frame.
+_FRAGMENT_SIZE = 32768
+
+
 
 class ChromeError(Exception):
     """Clean, printable failure (protocol or connection level)."""
@@ -345,8 +374,10 @@ def _decode_frame(data):
 
 
 class _WS:
-    """One RFC 6455 client connection to a CDP endpoint. NOT thread-safe
-    on its own — every use goes through the module lock in _call()."""
+    """One RFC 6455 client connection to a CDP endpoint. Sends are
+    serialized through _send_lock (the CDP reader thread answers pongs
+    while the command thread sends); every recv goes through the CDP
+    reader thread started by _CDP._start_reader()."""
 
     def __init__(self, url):
         parsed = urlparse(url)
@@ -357,10 +388,15 @@ class _WS:
         self.path = parsed.path or "/"
         self.sock = socket.create_connection((self.host, self.port),
                                              timeout=_CONNECT_TIMEOUT)
-        self.sock.settimeout(_CMD_TIMEOUT)
         self._buf = b""
         self.closed = False
+        self._send_lock = threading.Lock()
         self._handshake()
+        # After the handshake ALL reads happen on the CDP reader thread,
+        # which blocks indefinitely — a stuck command is timed out by
+        # _CDP.cmd's condition wait (which then closes this socket), not
+        # by a per-recv socket timer that would kill an idle connection.
+        self.sock.settimeout(None)
 
     # -- handshake ----------------------------------------------------
 
@@ -427,9 +463,37 @@ class _WS:
         fin, opcode, payload, _ = _decode_frame(raw)
         return fin, opcode, payload
 
+    def _send_raw(self, data):
+        """sendall under the send lock (reader-thread pongs must never
+        interleave with command-thread frames). Bare/test instances
+        built via object.__new__ have no _send_lock — degrade to a
+        plain sendall."""
+        lock = getattr(self, "_send_lock", None)
+        if lock is None:
+            self.sock.sendall(data)
+        else:
+            with lock:
+                self.sock.sendall(data)
+
     def send_text(self, text):
-        self.sock.sendall(_encode_frame(0x1, text.encode("utf-8"),
-                                        mask=True))
+        """One text message, masked (RFC 6455 §5.3). Payloads larger
+        than _FRAGMENT_SIZE are FRAGMENTED: a first text frame with
+        FIN=0 followed by continuation frames (opcode 0x0), FIN set
+        only on the last — receivers reassemble transparently."""
+        payload = text.encode("utf-8")
+        if len(payload) <= _FRAGMENT_SIZE:
+            self._send_raw(_encode_frame(0x1, payload, mask=True))
+            return
+        off = 0
+        first = True
+        total = len(payload)
+        while off < total:
+            chunk = payload[off:off + _FRAGMENT_SIZE]
+            off += len(chunk)
+            opcode = 0x1 if first else 0x0
+            self._send_raw(_encode_frame(opcode, chunk, mask=True,
+                                         fin=off >= total))
+            first = False
 
     def recv_text(self):
         """One complete text message (fragmentation + ping/pong handled).
@@ -440,7 +504,7 @@ class _WS:
                 raise ChromeError("chrome websocket closed")
             fin, opcode, payload = self._recv_frame()
             if opcode == 0x9:                      # ping -> pong
-                self.sock.sendall(_encode_frame(0xA, payload, mask=True))
+                self._send_raw(_encode_frame(0xA, payload, mask=True))
                 continue
             if opcode == 0xA:                      # pong: ignore
                 continue
@@ -459,7 +523,7 @@ class _WS:
     def close(self):
         self.closed = True
         try:
-            self.sock.sendall(_encode_frame(0x8, b"", mask=True))
+            self._send_raw(_encode_frame(0x8, b"", mask=True))
         except OSError:
             pass
         try:
@@ -482,31 +546,117 @@ def _decode_len(raw):
 # ── CDP request/response over one WebSocket ─────────────────────────
 
 class _CDP:
-    """One WebSocket to ONE tab target. Methods are matched to replies
-    by the integer id — events (no id) are skipped, never confused with
-    responses."""
+    """One WebSocket to ONE tab target. A daemon READER THREAD drains
+    the socket: responses (messages with an id) land in a reply table
+    signalled through a Condition; events (no id) go to _dispatch_event
+    (download tracking etc. — previously they were skipped, which made
+    Browser.downloadWillBegin/Progress invisible). Methods are matched
+    to replies by the integer id. Instances built via object.__new__
+    (tests) fall back to the legacy inline loop, which dispatches
+    events the same way."""
 
     def __init__(self, ws_url):
         self.ws = _WS(ws_url)
         self._next_id = 0
+        self._cmd_timeout = _CMD_TIMEOUT
+        self._start_reader()
+
+    # -- reader thread ------------------------------------------------
+
+    def _start_reader(self):
+        self._cond = threading.Condition()
+        self._replies = {}
+        self._reader_error = None
+        t = threading.Thread(target=self._reader_loop, daemon=True,
+                             name="prism32-cdp-reader")
+        t.start()
+
+    def _reader_loop(self):
+        try:
+            while True:
+                text = self.ws.recv_text()
+                try:
+                    msg = json.loads(text)
+                except ValueError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                if "id" in msg:
+                    with self._cond:
+                        self._replies[msg["id"]] = msg
+                        self._cond.notify_all()
+                else:
+                    self._dispatch_event(msg)
+        except Exception as exc:               # socket closed/errored
+            self._reader_error = exc
+            try:
+                with self._cond:
+                    self._cond.notify_all()
+            except Exception:
+                pass
+
+    def _dispatch_event(self, msg):
+        """One CDP event (message without an id). Routed to the module
+        event sink; a handler bug must NEVER kill the reader."""
+        try:
+            _on_cdp_event(msg)
+        except Exception:
+            pass
+
+    # -- commands ------------------------------------------------------
 
     def cmd(self, method, params=None):
+        """Send one CDP command, return its 'result' object. Events that
+        race past the reply are consumed by the reader thread (or, in
+        legacy inline mode, skipped here) — never confused with the
+        response."""
         self._next_id += 1
         my_id = self._next_id
         self.ws.send_text(json.dumps(
             {"id": my_id, "method": method, "params": params or {}}))
+        if getattr(self, "_replies", None) is None:
+            return self._cmd_inline(method, my_id)
+        deadline = time.time() + getattr(self, "_cmd_timeout",
+                                         _CMD_TIMEOUT)
+        with self._cond:
+            while my_id not in self._replies:
+                if self._reader_error is not None:
+                    raise ChromeError(
+                        f"chrome websocket closed while waiting for "
+                        f"'{method}'")
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    # Kill the socket (and with it the reader) so a
+                    # stuck command cannot leak a blocked connection.
+                    try:
+                        self.ws.close()
+                    except Exception:
+                        pass
+                    raise ChromeError(
+                        f"timed out waiting for '{method}' "
+                        "(page still loading?)")
+                self._cond.wait(remaining)
+            msg = self._replies.pop(my_id)
+        if msg.get("error"):
+            err = msg["error"]
+            raise ChromeError(f"{err.get('message', err)!s}")
+        return msg.get("result")
+
+    def _cmd_inline(self, method, my_id):
+        """Legacy mode (bare instances without a reader thread): poll
+        recv_text right here, dispatch events, match the reply by id."""
         while True:
             msg = json.loads(self.ws.recv_text())
             if not isinstance(msg, dict):
                 continue
             if "id" not in msg:
-                continue                      # event: skip
+                self._dispatch_event(msg)      # event
+                continue
             if msg.get("id") != my_id:
                 continue                      # stale reply: skip
             if msg.get("error"):
                 err = msg["error"]
-                raise ChromeError(
-                    f"{err.get('message', err)!s}")
+                raise ChromeError(f"{err.get('message', err)!s}")
             return msg.get("result")
 
     def close(self):
@@ -519,6 +669,85 @@ _LOCK = threading.RLock()
 _CONN = None            # live _CDP for the CURRENT tab, or None
 _TARGET_ID = None       # id of the current tab target
 _LAUNCH_PID = None
+_OUR_TARGETS = set()    # target ids WE created via Target.createTarget
+_AUTOMATION_OWNED = False  # we launched (or verified) OUR automation
+                          # instance — its tabs are ours to close
+
+
+# ── Download tracking (Browser.downloadWillBegin/Progress events) ───
+# CDP pushes these as EVENTS on the page session's WebSocket; the reader
+# thread routes them here. guids are unique per download; the table is
+# capped so a long session cannot grow it without bound.
+
+_MAX_DOWNLOADS = 100
+_DOWNLOADS = {}          # guid -> {id, filename, url, received, total, state}
+
+
+def _trim_downloads():
+    """Keep at most _MAX_DOWNLOADS entries (drop oldest by insertion)."""
+    while len(_DOWNLOADS) > _MAX_DOWNLOADS:
+        del _DOWNLOADS[next(iter(_DOWNLOADS))]
+
+
+def _new_download(guid):
+    entry = {"id": guid, "filename": "", "url": "",
+             "received": 0, "total": 0, "state": "inprogress"}
+    _DOWNLOADS[guid] = entry
+    _trim_downloads()
+    return entry
+
+
+def _on_cdp_event(msg):
+    """Module event sink wired into _CDP._dispatch_event. Handles both
+    the current Browser.download* and the legacy Page.download* names
+    (Chrome moved the events between domains; both shapes are seen in
+    the wild)."""
+    method = msg.get("method") or ""
+    params = msg.get("params") or {}
+    if method.endswith("downloadWillBegin"):
+        guid = params.get("guid")
+        if not guid:
+            return
+        entry = _DOWNLOADS.get(guid) or _new_download(guid)
+        if params.get("suggestedFilename"):
+            entry["filename"] = params["suggestedFilename"]
+        if params.get("url"):
+            entry["url"] = params["url"]
+    elif method.endswith("downloadProgress"):
+        guid = params.get("guid")
+        if not guid:
+            return
+        entry = _DOWNLOADS.get(guid) or _new_download(guid)
+        entry["received"] = params.get("receivedBytes") or 0
+        entry["total"] = params.get("totalBytes") or 0
+        state = params.get("state")
+        if state:
+            entry["state"] = state
+
+
+_DL_BEHAVIOR_DONE = False
+
+
+def _ensure_download_behavior():
+    """Best-effort, once per start: route downloads into DOWNLOAD_DIR
+    and ask Chrome to emit downloadWillBegin/Progress events on this
+    session (Browser.setDownloadBehavior). Some Chrome builds reject
+    eventsEnabled (or the whole Browser-domain command) — degrade
+    honestly: downloads then land wherever Chrome puts them and
+    /chrome downloads shows the dir, not live events."""
+    global _DL_BEHAVIOR_DONE
+    if _DL_BEHAVIOR_DONE or _CONN is None:
+        return
+    _DL_BEHAVIOR_DONE = True
+    for params in ({"behavior": "allow", "downloadPath": DOWNLOAD_DIR,
+                    "eventsEnabled": True},
+                   {"behavior": "allow", "downloadPath": DOWNLOAD_DIR}):
+        try:
+            _call("Browser.setDownloadBehavior", params)
+            return
+        except ChromeError:
+            continue
+
 
 
 # ── State file + probes ─────────────────────────────────────────────
@@ -642,6 +871,11 @@ def _connect(target_id=None):
         _CONN = None
         raise ChromeError(f"cannot open CDP websocket: {exc}")
     _TARGET_ID = pick.get("id")
+    # Download tracking (best-effort — never blocks the attach).
+    try:
+        _ensure_download_behavior()
+    except (ChromeError, OSError):
+        pass
     return _CONN
 
 
@@ -671,8 +905,10 @@ def _require_conn():
 # socket may still have executed the click/type/navigate browser-side).
 _IDEMPOTENT = {
     "Runtime.evaluate", "DOM.enable", "DOM.getDocument", "DOM.querySelector",
-    "DOM.getBoxModel", "Page.captureScreenshot", "Target.getTargetInfo",
-    "Page.getNavigationHistory",
+    "DOM.querySelectorAll", "DOM.getBoxModel", "Page.captureScreenshot",
+    "Target.getTargetInfo", "Page.getNavigationHistory",
+    "Browser.getVersion", "Browser.grantPermissions",
+    "Browser.setDownloadBehavior",
 }
 
 
@@ -716,13 +952,14 @@ def _js_wrap(expression):
     return expr
 
 
-def _js(expression):
+def _js(expression, await_promise=False):
     """Synchronous JS via Runtime.evaluate; returns the plain value.
     Accepts both function-body style ('return document.title') and a
-    plain expression ('document.title')."""
+    plain expression ('document.title'). await_promise=True resolves a
+    returned Promise before answering (navigator.clipboard, fetch...)."""
     res = _call("Runtime.evaluate",
                 {"expression": _js_wrap(expression), "returnByValue": True,
-                 "awaitPromise": False})
+                 "awaitPromise": bool(await_promise)})
     if isinstance(res, dict) and res.get("exceptionDetails"):
         det = res["exceptionDetails"]
         text = det.get("text", "JS error")
@@ -731,6 +968,143 @@ def _js(expression):
     if isinstance(res, dict) and isinstance(res.get("result"), dict):
         return res["result"].get("value")
     return None
+
+
+# ── Indexed page state (/chrome elements, click/type/describe <N>) ───
+# The JS collector walks the SAME interactive selector set as /fox:
+# links, buttons, inputs, selects, textareas, [onclick], [role=button].
+# Every surviving element gets a data-prism32-idx="N" attribute IN THE
+# LIVE DOM, so click/type/describe/options/select can re-resolve index
+# N without fragile selector reconstruction. The table is page-scoped:
+# a navigation invalidates it (the attribute is gone with the DOM) —
+# handlers detect that and say to run /chrome elements again.
+
+_ELEMENTS_COLLECTOR_JS = r"""
+var sel = 'a[href], button, input, select, textarea, [onclick], [role="button"]';
+var els = document.querySelectorAll(sel);
+var out = [];
+var idx = 0;
+for (var i = 0; i < els.length; i++) {
+  var el = els[i];
+  var r = el.getBoundingClientRect();
+  var st = window.getComputedStyle(el);
+  if ((r.width <= 0 && r.height <= 0) || st.display === 'none'
+      || st.visibility === 'hidden') { continue; }
+  idx++;
+  el.setAttribute('data-prism32-idx', String(idx));
+  var txt = (el.innerText || el.value || el.getAttribute('aria-label')
+             || el.getAttribute('title') || '')
+            .replace(/\s+/g, ' ').trim();
+  out.push({idx: idx, tag: el.tagName.toLowerCase(),
+            text: txt.slice(0, 80),
+            role: el.getAttribute('role') || '',
+            type: (el.getAttribute('type') || '').toLowerCase(),
+            value: (el.tagName === 'INPUT'
+                    && (el.type || '').toLowerCase() === 'password')
+                   ? '***' : (el.value || ''),
+            id: el.id || '', name: el.getAttribute('name') || '',
+            href: el.href || ''});
+}
+return [location.href, out];
+"""
+
+_ELEMENT_INDEX = {"url": None, "items": []}
+
+
+def _elements_refresh():
+    """Run the collector, store the table, return the items list."""
+    res = _js(_ELEMENTS_COLLECTOR_JS)
+    if not (isinstance(res, list) and len(res) == 2
+            and isinstance(res[1], list)):
+        raise ChromeError("could not collect page elements")
+    _ELEMENT_INDEX["url"] = res[0]
+    _ELEMENT_INDEX["items"] = res[1]
+    return res[1]
+
+
+def _idx_selector(n):
+    """CSS selector for indexed element N (set by the collector)."""
+    return '[data-prism32-idx="%d"]' % int(n)
+
+
+def _element_index_coords(n):
+    """Viewport center of indexed element N: scrollIntoView +
+    getBoundingClientRect — Input.dispatchMouseEvent needs coords."""
+    coords = _js(
+        "var el = document.querySelector(" + json.dumps(_idx_selector(n))
+        + ");"
+        "if (!el) return null;"
+        "el.scrollIntoView({block: 'center', inline: 'center'});"
+        "var r = el.getBoundingClientRect();"
+        "return [r.left + r.width / 2, r.top + r.height / 2];")
+    if isinstance(coords, list) and len(coords) == 2:
+        try:
+            return (float(coords[0]), float(coords[1]))
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _describe_index_js(n):
+    return ("var el = document.querySelector("
+            + json.dumps(_idx_selector(n)) + ");"
+            "if (!el) return null;"
+            "var r = el.getBoundingClientRect();"
+            "var attrs = {};"
+            "for (var i = 0; i < el.attributes.length; i++) {"
+            "  attrs[el.attributes[i].name] = el.attributes[i].value;"
+            "}"
+            "return {tag: el.tagName.toLowerCase(), id: el.id || '',"
+            "  text: (el.innerText || '').replace(/\\s+/g, ' ').trim()"
+            "    .slice(0, 300),"
+            "  value: (el.value !== undefined ? String(el.value) : null),"
+            "  attrs: attrs,"
+            "  rect: [Math.round(r.left), Math.round(r.top),"
+            "         Math.round(r.width), Math.round(r.height)],"
+            "  html: el.outerHTML.slice(0, 500)};")
+
+
+def _options_index_js(n):
+    return ("var el = document.querySelector("
+            + json.dumps(_idx_selector(n)) + ");"
+            "if (!el) return null;"
+            "if ((el.tagName || '').toUpperCase() !== 'SELECT')"
+            "  return {error: 'not-select',"
+            "           tag: el.tagName.toLowerCase()};"
+            "var out = [];"
+            "for (var i = 0; i < el.options.length; i++) {"
+            "  out.push({text: el.options[i].text,"
+            "            value: el.options[i].value,"
+            "            selected: el.options[i].selected});"
+            "}"
+            "return out;")
+
+
+def _select_index_js(n, value):
+    return ("var el = document.querySelector("
+            + json.dumps(_idx_selector(n)) + ");"
+            "if (!el) return null;"
+            "if ((el.tagName || '').toUpperCase() !== 'SELECT')"
+            "  return {error: 'not-select',"
+            "           tag: el.tagName.toLowerCase()};"
+            "var want = " + json.dumps(value) + ";"
+            "var hit = null;"
+            "for (var i = 0; i < el.options.length; i++) {"
+            "  if (el.options[i].value === want"
+            "      || el.options[i].text === want) {"
+            "    hit = el.options[i]; break;"
+            "  }"
+            "}"
+            "if (!hit && /^\\d+$/.test(want)) {"
+            "  var k = parseInt(want, 10);"
+            "  if (k >= 1 && k <= el.options.length)"
+            "    hit = el.options[k - 1];"
+            "}"
+            "if (!hit) return {error: 'no-match'};"
+            "el.value = hit.value;"
+            "el.dispatchEvent(new Event('input', {bubbles: true}));"
+            "el.dispatchEvent(new Event('change', {bubbles: true}));"
+            "return hit.text;")
 
 
 # ── Small helpers used by command bodies ────────────────────────────
@@ -1451,7 +1825,7 @@ def _chrome_start(rest):
     operator's everyday browser window is never disturbed.  An explicit
     user-data-dir=<path> (or window=current) is the opt-in to driving
     another profile."""
-    global _CONN, _LAUNCH_PID
+    global _CONN, _LAUNCH_PID, _AUTOMATION_OWNED, _DL_BEHAVIOR_DONE
     tokens = rest.split()
     port = None
     user_data = None
@@ -1492,10 +1866,21 @@ def _chrome_start(rest):
     if use_automation:
         user_data = AUTOMATION_USER_DATA
 
+    # Fresh session: re-arm download tracking for whatever we attach to.
+    _DL_BEHAVIOR_DONE = False
+
     with _LOCK:
         _close_conn()
         try:
             _connect()
+            # Ownership: a live CDP is OURS to drive only when the
+            # automation instance (its own user-data-dir) is the one
+            # listening — that is what makes its tabs closable without
+            # --force. A foreign Chrome (the operator's debug-port
+            # Chrome) keeps its tabs protected.
+            _AUTOMATION_OWNED = bool(
+                use_automation
+                and _chrome_pids_for_cmdline(AUTOMATION_USER_DATA))
             _write_state(_default_port(), _LAUNCH_PID
                          or _read_state().get("pid", ""),
                          user_data or _read_state().get("user_data", ""))
@@ -1545,6 +1930,9 @@ def _chrome_start(rest):
               "manual steps.")
         return
     _LAUNCH_PID = proc.pid
+    # we launched OUR isolated window (a custom user-data-dir or
+    # window=current session is NOT ours: its tabs keep the guard)
+    _AUTOMATION_OWNED = use_automation
     _write_state(launch_port, proc.pid,
                  user_data or _read_state().get("user_data", ""))
     print(f"chrome: Chrome launched and attached on port {launch_port} "
@@ -1560,8 +1948,9 @@ def _chrome_enable_separate(port=None, gui=None):
     their launcher, and NEVER opens a tab in their window: it only
     launches (or attaches to) the isolated instance the operator can
     minimize or ignore."""
-    global _LAUNCH_PID
+    global _LAUNCH_PID, _AUTOMATION_OWNED, _DL_BEHAVIOR_DONE
     user_data = AUTOMATION_USER_DATA
+    _DL_BEHAVIOR_DONE = False
 
     # An automation instance is already running: attach to it (and only
     # to it — a live CDP on some other profile is not ours).
@@ -1570,6 +1959,7 @@ def _chrome_enable_separate(port=None, gui=None):
             _close_conn()
             try:
                 _connect()
+                _AUTOMATION_OWNED = True
                 _write_state(_default_port(),
                              _LAUNCH_PID or _read_state().get("pid"),
                              user_data)
@@ -1610,6 +2000,7 @@ def _chrome_enable_separate(port=None, gui=None):
               "touched. Retry /chrome enable window=separate.")
         return
     _LAUNCH_PID = proc.pid
+    _AUTOMATION_OWNED = True
     _write_state(launch_port, proc.pid, user_data)
     _update_state(enabled=True, window="separate")
     print(f"chrome: separate automation window ready on port "
@@ -1807,6 +2198,12 @@ def _chrome_status(rest):
     if _connected():
         print(f"chrome: connected to {DEFAULT_HOST}:{_default_port()} "
               f"(tab {_TARGET_ID})")
+        try:
+            ver = _call("Browser.getVersion", {}) or {}
+            if ver.get("product"):
+                print(f"  browser: {ver['product']}")
+        except ChromeError:
+            pass                    # ancient builds: honest silence
         _print_status_body()
     else:
         port = st.get("port")
@@ -1849,18 +2246,64 @@ def _wait_load(timeout=20.0):
 
 
 def _chrome_back(rest):
+    """Back via Page.getNavigationHistory -> Page.navigateToHistoryEntry
+    (the CDP-native history walk: exact entry ids, no JS guessing).
+    Falls back to window.history.back() on Chrome builds without the
+    history commands."""
     _require_conn()
-    _js("window.history.back(); return true;")
+    try:
+        hist = _call("Page.getNavigationHistory", {}) or {}
+    except ChromeError:
+        _js("window.history.back(); return true;")
+        _wait_load()
+        print(f"chrome: back — {_page_url()}")
+        print(f"  title: {_page_title()}")
+        return
+    entries = hist.get("entries") or []
+    cur = hist.get("currentIndex", 0)
+    if not (isinstance(cur, int) and cur > 0 and entries):
+        print("chrome: no back history — this is the first page in this "
+              "tab")
+        return
+    prev = entries[cur - 1] or {}
+    entry_id = prev.get("entryId")
+    if entry_id is None:
+        print("chrome: no back entry available")
+        return
+    _call("Page.navigateToHistoryEntry", {"entryId": entry_id})
     _wait_load()
-    print(f"chrome: back — {_page_url()}")
+    print(f"chrome: back to entry {cur - 1} of {len(entries)} — "
+          f"{_page_url()}")
     print(f"  title: {_page_title()}")
 
 
 def _chrome_forward(rest):
+    """Forward via the same navigation history (entry cur+1), JS
+    fallback."""
     _require_conn()
-    _js("window.history.forward(); return true;")
+    try:
+        hist = _call("Page.getNavigationHistory", {}) or {}
+    except ChromeError:
+        _js("window.history.forward(); return true;")
+        _wait_load()
+        print(f"chrome: forward — {_page_url()}")
+        print(f"  title: {_page_title()}")
+        return
+    entries = hist.get("entries") or []
+    cur = hist.get("currentIndex", 0)
+    if not (isinstance(cur, int) and 0 <= cur < len(entries) - 1):
+        print("chrome: no forward history — this is the newest page in "
+              "this tab")
+        return
+    nxt = entries[cur + 1] or {}
+    entry_id = nxt.get("entryId")
+    if entry_id is None:
+        print("chrome: no forward entry available")
+        return
+    _call("Page.navigateToHistoryEntry", {"entryId": entry_id})
     _wait_load()
-    print(f"chrome: forward — {_page_url()}")
+    print(f"chrome: forward to entry {cur + 1} of {len(entries)} — "
+          f"{_page_url()}")
     print(f"  title: {_page_title()}")
 
 
@@ -1996,8 +2439,361 @@ def _chrome_find(rest):
               f"narrower selector]")
 
 
+# ── Indexed-element commands (/chrome elements → click/type N) ──────
+
+def _chrome_elements(rest):
+    _require_conn()
+    filt = (rest or "").strip().lower()
+    try:
+        items = _elements_refresh()
+    except ChromeError as exc:
+        print(f"chrome: {exc}")
+        return
+    if not items:
+        print("chrome: no interactive elements on this page")
+        return
+    shown = items
+    if filt:
+        shown = [it for it in items
+                 if filt in " ".join([
+                     str(it.get("text") or ""), str(it.get("tag") or ""),
+                     str(it.get("role") or ""), str(it.get("id") or ""),
+                     str(it.get("value") or ""), str(it.get("name") or ""),
+                 ]).lower()]
+    label = f" matching '{filt}'" if filt else ""
+    print(f"chrome: {len(items)} interactive element(s){label} — "
+          "click/type/describe/options/select take the index")
+    if filt and len(shown) < len(items):
+        print(f"  ({len(shown)} of {len(items)} match the filter)")
+    for it in shown[:200]:
+        tag = str(it.get("tag") or "?")
+        typ = str(it.get("type") or "")
+        tagdisp = tag + (f"[{typ}]" if typ and tag in ("input", "button")
+                         else "")
+        role = str(it.get("role") or "")
+        extra = f" role={role}" if role else ""
+        print(f"  {it.get('idx', '?'):>4}. <{tagdisp}>{extra} "
+              f"{_trim(str(it.get('text') or ''), 60)}")
+    if len(shown) > 200:
+        print(f"  [... {len(shown) - 200} more — /chrome elements <filter> "
+              "to narrow]")
+
+
+def _chrome_click_index(n):
+    """Click indexed element N: resolve coords via getBoundingClientRect
+    (after scrollIntoView) and dispatch REAL Input.dispatchMouseEvent
+    mousePressed/mouseReleased — same trust level as /chrome click."""
+    items = _ELEMENT_INDEX["items"]
+    if not items:
+        print("chrome: no element index yet — run /chrome elements first")
+        return
+    if not (1 <= n <= len(items)):
+        print(f"chrome: index {n} out of range — /chrome elements lists "
+              f"1..{len(items)}")
+        return
+    coords = _element_index_coords(n)
+    if coords is None:
+        print(f"chrome: element {n} is gone from the page — run /chrome "
+              "elements again (a navigation cleared the index)")
+        return
+    x, y = coords
+    _call("Input.dispatchMouseEvent",
+          {"type": "mouseMoved", "x": x, "y": y, "button": "none"})
+    _call("Input.dispatchMouseEvent",
+          {"type": "mousePressed", "x": x, "y": y, "button": "left",
+           "clickCount": 1})
+    _call("Input.dispatchMouseEvent",
+          {"type": "mouseReleased", "x": x, "y": y, "button": "left",
+           "clickCount": 1})
+    time.sleep(0.4)
+    it = items[n - 1]
+    print(f"chrome: clicked element {n} (<{it.get('tag')}>) — "
+          f"{_trim(str(it.get('text') or it.get('role') or ''), 60)}")
+    try:
+        print(f"  now at: {_page_title()}")
+        print(f"  url:    {_page_url()}")
+    except ChromeError:
+        pass          # the click may have torn the page down (nav)
+
+
+def _chrome_type_index(n, text):
+    """Type into indexed element N: focus + clear, then real
+    Input.insertText (into the focused element), with the JS value-set
+    fallback for odd widgets."""
+    items = _ELEMENT_INDEX["items"]
+    if not items:
+        print("chrome: no element index yet — run /chrome elements first")
+        return
+    if not (1 <= n <= len(items)):
+        print(f"chrome: index {n} out of range — /chrome elements lists "
+              f"1..{len(items)}")
+        return
+    ok = _js(
+        "var el = document.querySelector(" + json.dumps(_idx_selector(n))
+        + ");"
+        "if (!el) return false;"
+        "el.focus();"
+        "if ('value' in el) {"
+        "  el.value = '';"
+        "  el.dispatchEvent(new Event('input', {bubbles: true}));"
+        "}"
+        "if (el.select) el.select();"
+        "return true;")
+    if not ok:
+        print(f"chrome: element {n} is gone from the page — run /chrome "
+              "elements again (a navigation cleared the index)")
+        return
+    try:
+        _call("Input.insertText", {"text": text})
+    except ChromeError:
+        _js(
+            "var el = document.querySelector("
+            + json.dumps(_idx_selector(n)) + ");"
+            "if (!el) return false;"
+            "var proto = el instanceof HTMLTextAreaElement"
+            "  ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;"
+            "var d = Object.getOwnPropertyDescriptor(proto, 'value');"
+            "if (d && d.set) d.set.call(el, " + json.dumps(text) + ");"
+            "else el.value = " + json.dumps(text) + ";"
+            "el.dispatchEvent(new Event('input', {bubbles: true}));"
+            "el.dispatchEvent(new Event('change', {bubbles: true}));"
+            "return true;")
+    value = _js(
+        "var el = document.querySelector(" + json.dumps(_idx_selector(n))
+        + "); "
+        "return el ? (el.value !== undefined ? el.value : "
+        "el.textContent) : null;")
+    print(f"chrome: typed into element {n} — value now: "
+          f"{_trim(str(value), 300)}")
+
+
+def _chrome_describe(rest):
+    _require_conn()
+    arg = (rest or "").strip()
+    if not arg.isdigit():
+        print("chrome: usage: /chrome describe <n>  (1-based; see "
+              "/chrome elements)")
+        return
+    info = _js(_describe_index_js(int(arg)))
+    if info is None:
+        print(f"chrome: element {arg} is gone from the page — run /chrome "
+              "elements again (a navigation clears the index)")
+        return
+    print(f"chrome: element {arg} — <{info.get('tag')}>")
+    print(f"  text:  {_trim(str(info.get('text') or ''), 200)}")
+    if info.get("value") is not None:
+        print(f"  value: {_trim(str(info.get('value')), 200)}")
+    rect = info.get("rect") or []
+    if len(rect) == 4:
+        print(f"  box:   x={rect[0]} y={rect[1]} "
+              f"w={rect[2]} h={rect[3]} (viewport px)")
+    attrs = info.get("attrs") or {}
+    if attrs:
+        keys = sorted(attrs)
+        shown = ", ".join(f"{k}={_trim(str(attrs[k]), 40)}"
+                          for k in keys[:12])
+        print(f"  attrs: {shown}")
+        if len(keys) > 12:
+            print(f"         [... {len(keys) - 12} more]")
+    html = (info.get("html") or "").strip()
+    if html:
+        print(f"  html:  {_trim(html, 240)}")
+
+
+def _chrome_options(rest):
+    """List the <option>s of indexed element N (text/value/selected)."""
+    _require_conn()
+    arg = (rest or "").strip()
+    if not arg.isdigit():
+        print("chrome: usage: /chrome options <n>  (1-based; see "
+              "/chrome elements)")
+        return
+    res = _js(_options_index_js(int(arg)))
+    if res is None:
+        print(f"chrome: element {arg} is gone from the page — run /chrome "
+              "elements again (a navigation clears the index)")
+        return
+    if isinstance(res, dict) and res.get("error") == "not-select":
+        print(f"chrome: element {arg} is a <{res.get('tag', '?')}> — "
+              "/chrome options needs a <select> dropdown "
+              "(/chrome elements shows one)")
+        return
+    if not isinstance(res, list):
+        print("chrome: could not read the dropdown's options")
+        return
+    print(f"chrome: {len(res)} option(s) for element {arg} "
+          "(* = selected):")
+    for i, opt in enumerate(res, 1):
+        mark = "*" if opt.get("selected") else " "
+        print(f" {mark} {i}. {_trim(str(opt.get('text') or ''), 60)}"
+              f"   [value: {_trim(str(opt.get('value') or ''), 40)}]")
+    print("  set one with: /chrome select "
+          f"{arg} <value-or-text-or-number>")
+
+
+def _chrome_select(rest):
+    """Set indexed <select> N to a value (matched by value, then text,
+    then 1-based option number) with real input+change events."""
+    _require_conn()
+    words = (rest or "").split(None, 1)
+    if len(words) < 2 or not words[0].isdigit():
+        print("chrome: usage: /chrome select <n> <value>  "
+              "(value = option value, text, or 1-based number)")
+        return
+    n = int(words[0])
+    value = words[1].strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        value = value[1:-1]
+    res = _js(_select_index_js(n, value))
+    if res is None:
+        print(f"chrome: element {n} is gone from the page — run /chrome "
+              "elements again (a navigation clears the index)")
+        return
+    if isinstance(res, dict) and res.get("error") == "not-select":
+        print(f"chrome: element {n} is a <{res.get('tag', '?')}> — "
+              "/chrome select needs a <select> dropdown")
+        return
+    if isinstance(res, dict) and res.get("error") == "no-match":
+        print(f"chrome: no option of element {n} matches "
+              f"{value!r} — /chrome options {n} lists them")
+        return
+    print(f"chrome: selected element {n} -> {_trim(str(res), 120)}")
+
+
+def _chrome_findtext(rest):
+    """Find visible text on the page: scroll the best (tightest) match
+    into view and report it with the match count."""
+    _require_conn()
+    text = (rest or "").strip()
+    if not text:
+        print("chrome: usage: /chrome findtext <text>")
+        return
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+        text = text[1:-1]
+    res = _js(
+        "var needle = " + json.dumps(text) + ";"
+        "var els = document.querySelectorAll("
+        "'a, p, h1, h2, h3, h4, h5, h6, li, td, th, span, div, button, "
+        "label, dt, dd, pre, code');"
+        "var matches = [];"
+        "for (var i = 0; i < els.length; i++) {"
+        "  var el = els[i];"
+        "  var t = el.textContent || '';"
+        "  if (t.indexOf(needle) === -1) continue;"
+        "  var r = el.getBoundingClientRect();"
+        "  var st = window.getComputedStyle(el);"
+        "  if ((r.width <= 0 && r.height <= 0) || st.display === 'none'"
+        "      || st.visibility === 'hidden') continue;"
+        "  matches.push(el);"
+        "}"
+        "if (!matches.length) return null;"
+        "matches.sort(function (a, b) {"
+        "  return (a.textContent || '').length"
+        "         - (b.textContent || '').length; });"
+        "var el = matches[0];"
+        "el.scrollIntoView({block: 'center', inline: 'center'});"
+        "return {count: matches.length,"
+        "        text: (el.textContent || '').replace(/\\s+/g, ' ')"
+        "          .trim().slice(0, 300)};")
+    if not res:
+        print(f"chrome: {text!r} not found on this page")
+        return
+    print(f"chrome: {res.get('count', 1)} match(es) for {text!r} — "
+          "scrolled to the first (tightest) one")
+    print(f"  text: {_trim(str(res.get('text') or ''), 200)}")
+
+
+# ── Downloads / clipboard ────────────────────────────────────────────
+
+def _chrome_downloads(rest):
+    """List tracked downloads (Browser.downloadWillBegin/Progress events
+    collected by the CDP reader thread)."""
+    _require_conn()
+    try:
+        os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    except OSError:
+        pass
+    entries = list(_DOWNLOADS.values())
+    if not entries:
+        print(f"chrome: no downloads tracked yet — they land in "
+              f"{DOWNLOAD_DIR}")
+        print("  (events arrive while a page session is live; start a "
+              "download and re-run)")
+        return
+    print(f"chrome: {len(entries)} download(s) — dir: {DOWNLOAD_DIR}")
+    for d in entries[-20:]:
+        total = d.get("total") or 0
+        recv = d.get("received") or 0
+        prog = (f"{recv}/{total} bytes" if total
+                else f"{recv} bytes")
+        print(f"  {str(d.get('id', '?'))[:8]}  "
+              f"{str(d.get('state', '?')):<10} {prog:>16}  "
+              f"{_trim(str(d.get('filename') or '?'), 56)}")
+        if d.get("url"):
+            print(f"          {d.get('url')}")
+
+
+_CLIP_PERMS = ["clipboardReadWrite", "clipboardSanitizedWrite"]
+
+
+def _grant_clipboard_permissions():
+    """Browser.grantPermissions for the clipboard (origin-scoped when the
+    page has a real origin, context-wide otherwise). Best-effort: a
+    refusal degrades to the honest error from the clipboard call."""
+    origin = None
+    try:
+        origin = _js("return location.origin || '';")
+    except ChromeError:
+        origin = None
+    attempts = []
+    if isinstance(origin, str) and origin not in ("", "null"):
+        attempts.append({"permissions": list(_CLIP_PERMS),
+                         "origin": origin})
+    attempts.append({"permissions": list(_CLIP_PERMS)})
+    for params in attempts:
+        try:
+            _call("Browser.grantPermissions", params)
+            return True
+        except ChromeError:
+            continue
+    return False
+
+
+def _chrome_clip(rest):
+    """Clipboard get/set via navigator.clipboard (Runtime.evaluate with
+    awaitPromise) after Browser.grantPermissions."""
+    _require_conn()
+    words = (rest or "").split(None, 1)
+    mode = words[0].lower() if words else ""
+    if mode == "get":
+        _grant_clipboard_permissions()
+        try:
+            text = _js("return navigator.clipboard.readText();", True)
+        except ChromeError as exc:
+            print(f"chrome: clipboard read failed: {exc}")
+            print("  (locked-down profiles refuse this even with the "
+                  "permission granted — that is Chrome's security model)")
+            return
+        print(text if text else "(clipboard is empty)")
+    elif mode == "set":
+        text = words[1] if len(words) > 1 else ""
+        _grant_clipboard_permissions()
+        try:
+            _js("return navigator.clipboard.writeText("
+                + json.dumps(text) + ");", True)
+        except ChromeError as exc:
+            print(f"chrome: clipboard write failed: {exc}")
+            return
+        print(f"chrome: clipboard set ({len(text)} chars)")
+    else:
+        print("chrome: usage: /chrome clip get | /chrome clip set <text>")
+
+
 def _chrome_click(rest):
     _require_conn()
+    if (rest or "").strip().isdigit():
+        _chrome_click_index(int(rest.strip()))
+        return
     quoted, tail = _split_quoted(rest)
     n = 1
     words = tail.split()
@@ -2110,6 +2906,16 @@ def _chrome_hover(rest):
 def _chrome_type(rest):
     _require_conn()
     rest = rest or ""
+    words = rest.split(None, 1)
+    if words and words[0].isdigit():
+        # '/chrome type <N> <text...>' — indexed element from /chrome
+        # elements. Without text it is still an (invalid) indexed form.
+        if len(words) < 2:
+            print("chrome: usage: /chrome type <n> <text...>  (n from "
+                  "/chrome elements)")
+            return
+        _chrome_type_index(int(words[0]), words[1])
+        return
     sel = text = None
     quoted, tail = _split_quoted(rest)
     if quoted is not None:
@@ -2307,56 +3113,74 @@ def _chrome_tabs(rest):
     print(f"chrome: {len(targets)} tab(s)")
     for idx, t in enumerate(targets, 1):
         mark = "*" if t.get("id") == current else " "
-        print(f" {mark} {idx}. {_trim(t.get('title', ''), 80)}")
+        ours = "+" if (t.get("id") in _OUR_TARGETS
+                       or _AUTOMATION_OWNED) else " "
+        print(f" {mark}{ours}{idx}. {_trim(t.get('title', ''), 80)}")
         print(f"      {t.get('url', '')}")
+    print("  (* = current, + = automation-created/safe to close; "
+          "'/chrome tab new <url>', '/chrome tab <n>', "
+          "'/chrome tab close <n> [--force]')")
 
 
-def _chrome_tab(rest):
-    _require_conn()
-    arg = rest.strip()
-    if not arg.isdigit():
-        print("chrome: usage: /chrome tab <n>  (1-based; see /chrome tabs)")
+def _chrome_tab_new(url_text):
+    """Open a new tab via Target.createTarget — always OURS (tracked in
+    _OUR_TARGETS, so tab close may close it without --force)."""
+    url = _norm_url(url_text) if url_text.strip() else "about:blank"
+    res = _call("Target.createTarget", {"url": url})
+    tid = (res or {}).get("targetId") or ""
+    if not tid:
+        print("chrome: tab was created but Chrome returned no targetId")
         return
-    n = int(arg)
-    targets = _list_page_targets()
-    if not (1 <= n <= len(targets)):
-        print(f"chrome: there are {len(targets)} tab(s) — no tab {n}")
-        return
-    target = targets[n - 1]
+    _OUR_TARGETS.add(tid)
     with _LOCK:
         _close_conn()
-        # NO Target.activateTarget here: activating raises/focuses the
-        # window and would steal the operator's focus (their video
-        # playback suffered for it).  The CDP connection re-attaches to
-        # the target without touching the OS window focus.
-        _connect(target.get("id"))
-    print(f"chrome: switched to tab {n}: {_page_title()}")
-    print(f"  url: {_page_url()}")
+        try:
+            _connect(tid)
+        except ChromeError as exc:
+            print(f"chrome: opened tab {tid} but could not attach: {exc}")
+            return
+    _wait_load(8.0)
+    print(f"chrome: new tab {tid}")
+    print(f"  url:   {_page_url()}")
+    print(f"  title: {_page_title()}")
 
 
-def _chrome_closetab(rest):
-    _require_conn()
-    arg = rest.strip()
-    if not arg.isdigit():
-        print("chrome: usage: /chrome closetab <n>  (1-based; see "
-              "/chrome tabs)")
+def _chrome_tab_close(rest):
+    """Close tab N. SAFETY: only automation-created tabs (or any tab in
+    OUR automation window) close without confirmation — a tab that may
+    be YOURS needs the explicit --force opt-in. Never closes the whole
+    browser."""
+    tokens = (rest or "").split()
+    force = any(t.lower() in ("--force", "force") for t in tokens)
+    nums = [t for t in tokens if t.isdigit()]
+    if len(nums) != 1:
+        print("chrome: usage: /chrome tab close <n> [--force]  (1-based; "
+              "see /chrome tabs)")
         return
-    n = int(arg)
+    n = int(nums[0])
     targets = _list_page_targets()
     if not (1 <= n <= len(targets)):
         print(f"chrome: there are {len(targets)} tab(s) — no tab {n}")
         return
     target = targets[n - 1]
-    _http_get_json(f"/json/close/{target.get('id')}")
-    remaining = [t for t in _list_page_targets()
-                 if t.get("id") != target.get("id")]
+    tid = target.get("id")
+    if not force and tid not in _OUR_TARGETS and not _AUTOMATION_OWNED:
+        print(f"chrome: refusing to close tab {n} "
+              f"({_trim(target.get('title', ''), 60)}) — it was not "
+              "created by /chrome")
+        print("  and may be one of YOUR tabs. To close it anyway, "
+              "re-run with the explicit opt-in:")
+        print(f"    /chrome tab close {n} --force")
+        return
+    _call("Target.closeTarget", {"targetId": tid})
+    _OUR_TARGETS.discard(tid)
+    remaining = [t for t in _list_page_targets() if t.get("id") != tid]
     print(f"chrome: closed tab {n} — {len(remaining)} tab(s) left")
     with _LOCK:
         _close_conn()
         if remaining:
-            survivor = remaining[0]
             try:
-                _connect(survivor.get("id"))
+                _connect(remaining[0].get("id"))
             except ChromeError:
                 pass
     if remaining:
@@ -2365,6 +3189,52 @@ def _chrome_closetab(rest):
     else:
         print("  (that was the last tab — commands will say if Chrome "
               "is gone)")
+
+
+def _chrome_tab(rest):
+    """'new <url>' opens (ours); 'close <n> [--force]' closes (guarded);
+    '<n>' re-attaches the connection to that tab — the CDP sense of
+    activate: subsequent commands act on it. It does NOT raise the OS
+    window (that would steal the operator's focus)."""
+    _require_conn()
+    tokens = (rest or "").split()
+    if not tokens:
+        print("chrome: usage: /chrome tab <n> | /chrome tab new <url> | "
+              "/chrome tab close <n> [--force]")
+        return
+    if tokens[0].lower() in ("new", "open"):
+        _chrome_tab_new(" ".join(tokens[1:]))
+        return
+    if tokens[0].lower() in ("close", "kill"):
+        _chrome_tab_close(" ".join(tokens[1:]))
+        return
+    arg = tokens[0]
+    if not arg.isdigit():
+        print("chrome: usage: /chrome tab <n>  (1-based; see /chrome "
+              "tabs)")
+        return
+    n = int(arg)
+    targets = _list_page_targets()
+    if not (1 <= n <= len(targets)):
+        print(f"chrome: there are {len(targets)} tab(s) — no tab {n}")
+        return
+    target = targets[n - 1]
+    with _LOCK:
+        _close_conn()
+        # NO window activation: re-attaching the connection must never
+        # raise/focus the OS window (the operator's video playback
+        # suffered for it). 'activate' = this tab now receives every
+        # following /chrome command.
+        _connect(target.get("id"))
+    print(f"chrome: switched to tab {n}: {_page_title()}")
+    print(f"  url: {_page_url()}")
+
+
+def _chrome_closetab(rest):
+    """Legacy alias — routed through the GUARDED close (safety: never
+    close a tab that may be YOURS without --force)."""
+    _require_conn()
+    _chrome_tab_close(rest)
 
 
 def _chrome_wait(rest):
@@ -2484,31 +3354,54 @@ _USAGE = """chrome browser commands (/chrome or /chromium):
                               never disturbed. window=current / an
                               explicit user-data-dir= opts into another
                               profile.
-  status                      honest connection report (url/title/pid)
+  status                      honest connection report (url/title/pid
+                               + Browser.getVersion)
   open <url>                  navigate; waits for load; prints url+title
   back | forward | reload | stop load
+                               back/forward walk Page.getNavigationHistory
+                               (navigateToHistoryEntry); reload = Page.reload
   url | title                 current page URL / title
   text [css]                  page (or element) innerText, ~3000 char cap
   read [max_chars]            page text with a smart head+tail cap
   find <css> [text|count|href|value|html]
-                              count + first matches
+                               count + first matches
+  findtext <text>             find visible text; scrolls to the match
+  elements [filter]           number the page's interactive elements
+                               (links, buttons, inputs, selects,
+                               textareas, [onclick], [role=button]) 1..N
+  click <N> | click <css> [n] click by ELEMENT INDEX (getBoundingClientRect
+                               -> Input.dispatchMouseEvent) or by css
+  type <N> <text...>          type into element N (focus+clear, then
+                               Input.insertText) — or /chrome type <css>
+  describe <N>                element N's tag/text/value/box/attrs/html
+  options <N>                 list dropdown options (text/value/selected)
+  select <N> <value>          set dropdown N (value, text, or 1-based
+                               number) with input+change events
+  downloads                   tracked downloads (Browser.downloadWillBegin/
+                               Progress events) -> ~/.prism32/chrome_downloads
+  clip get | clip set <text>  clipboard via navigator.clipboard
+                               (Browser.grantPermissions)
   click <css> [n]             click nth match (1-based) via CDP mouse
-                              events at the element's box-model center
+                               events at the element's box-model center
   hover <css> [n]             move the mouse over the nth match (1-based)
-                              — real CDP mouseMoved at its center (hover
-                              menus/tooltips react)
+                               — real CDP mouseMoved at its center (hover
+                               menus/tooltips react)
   type <css> [--] <text...>   clear the field, then type (Input.insertText);
-                              on <input type=file> the text is a file
-                              path and uploads the real file
-                              (DOM.setFileInputFiles)
+                               on <input type=file> the text is a file
+                               path and uploads the real file
+                               (DOM.setFileInputFiles)
   key <Enter|Tab|Esc|...>     send one key to the page
   scroll <down|up|top|bottom|px> [amount]
   js <script>                 sync JS; prints the returned value
   shot [name] [view]          screenshot -> ~/.prism32/chrome/<name>.png
-                              (full page by default; 'view' = viewport only)
-  tabs                        list tabs (current tab marked *)
-  tab <n>                     switch to tab n (1-based)
-  closetab <n>                close tab n, land on a neighbour
+                               (full page by default; 'view' = viewport only)
+  tabs                        list tabs (current *, automation +)
+  tab new <url>               open OUR tab (Target.createTarget) + attach
+  tab <n>                     attach to tab n (1-based) — it becomes the
+                               target of subsequent commands (no focus steal)
+  tab close <n> [--force]     close tab n; only automation-created tabs
+                               close without --force (never YOUR tabs)
+  closetab <n> [--force]      legacy alias for 'tab close'
   wait <css> [timeout_sec]    poll for a selector
   help                        show this command list
   (selectors with spaces: quote them — /chrome find "div.item > a" — or
@@ -2539,6 +3432,13 @@ _SUBCOMMANDS = {
     "text": _chrome_text,
     "read": _chrome_read,
     "find": _chrome_find,
+    "findtext": _chrome_findtext,
+    "elements": _chrome_elements,
+    "describe": _chrome_describe,
+    "options": _chrome_options,
+    "select": _chrome_select,
+    "downloads": _chrome_downloads,
+    "clip": _chrome_clip,
     "click": _chrome_click,
     "hover": _chrome_hover,
     "type": _chrome_type,
@@ -2601,12 +3501,19 @@ ADVERTISEMENT = (
     "never steal focus. Commands mirror /fox: /chrome open "
     "<url>, /chrome back|forward|reload|stop, /chrome url, /chrome title, "
     "/chrome text [css], /chrome read [max_chars], /chrome find <css> "
-    "[text|count|href|value|html], /chrome click <css> [n] (1-based), /chrome "
-    "hover <css> [n], /chrome type <css> <text>, /chrome key <Enter|Tab|Esc>, "
+    "[text|count|href|value|html], /chrome click <css> [n] (1-based), "
+    "/chrome hover <css> [n], /chrome type <css> <text>, /chrome key <Enter|Tab|Esc>, "
     "/chrome scroll "
     "<down|up|top|bottom|px>, /chrome js <script>, /chrome shot [name], "
     "/chrome tabs, /chrome tab <n>, /chrome closetab <n>, /chrome wait "
-    "<css> [sec], /chrome search <engine> <query>, /chrome stop. Output "
+    "<css> [sec], /chrome search <engine> <query>, /chrome stop. "
+    "Indexed page state: /chrome elements numbers the page's interactive "
+    "elements 1..N; /chrome click <N>, /chrome type <N> <text>, /chrome "
+    "describe <N>, /chrome options <N>, /chrome select <N> <value> work "
+    "by index. Also: /chrome findtext <text> (scroll to match), "
+    "/chrome downloads (live CDP download events -> "
+    "~/.prism32/chrome_downloads), /chrome clip get|set (clipboard). "
+    "Output "
     "is printed by the handler; failures print 'chrome: <error>' and "
     "never break the session. Screenshots land in ~/.prism32/chrome/. "
     "The unified /browser command (firefox_browser plugin) auto-detects "

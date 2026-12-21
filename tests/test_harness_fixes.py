@@ -442,19 +442,24 @@ def test_save_current_session_skips_empty_history(tmp_path, monkeypatch):
 
     hist = sys_only + [{"role": "user", "content": "do the thing"}]
     save_current_session(hist, [])
-    files = os.listdir(str(tmp_path))
-    assert len(files) == 1 and files[0].startswith("auto_")
+    # The session lifecycle adds a <id>.live lock next to the json
+    # while the session is attached — json files are what counts.
+    jsons = [f for f in os.listdir(str(tmp_path)) if f.endswith(".json")]
+    assert len(jsons) == 1 and jsons[0].startswith("auto_")
+    locks = [f for f in os.listdir(str(tmp_path)) if f.endswith(".live")]
+    assert len(locks) == 1 and locks[0] == jsons[0][:-5] + ".live"
 
 
 def test_save_current_session_skips_after_clear(tmp_path, monkeypatch):
     monkeypatch.setattr(Config, "SESSION_DIR", str(tmp_path))
     prism32._CURRENT_SESSION_ID = None
     save_current_session([{"role": "user", "content": "hi"}], [])
-    assert len(os.listdir(str(tmp_path))) == 1
+    assert len([f for f in os.listdir(str(tmp_path)) if f.endswith(".json")]) == 1
     # /clear equivalent: system-only history + fresh id
     prism32._CURRENT_SESSION_ID = None
     save_current_session([{"role": "system", "content": "reset"}], [])
-    assert len(os.listdir(str(tmp_path))) == 1, "no new empty session file"
+    jsons = [f for f in os.listdir(str(tmp_path)) if f.endswith(".json")]
+    assert len(jsons) == 1, "no new empty session file"
 
 
 # ── nudge-mark purge by identity ─────────────────────────────────
