@@ -2516,10 +2516,26 @@ def _chrome_click_index(n):
         pass          # the click may have torn the page down (nav)
 
 
+def _unquote_text(text):
+    """Strip ONE matched surrounding quote pair from text to type.
+    Models habitually quote the payload: '/chrome type input#ans "YBV3"'
+    has NO shell between the execute block and this handler, so the
+    quotes used to be TYPED INTO THE FIELD literally (live captcha
+    session 2026-12-21 — same fix as /fox type)."""
+    text = text or ""
+    if (len(text) >= 2 and text[0] == text[-1]
+            and text[0] in ("'", '"')):
+        inner = text[1:-1]
+        if inner:
+            return inner
+    return text
+
+
 def _chrome_type_index(n, text):
     """Type into indexed element N: focus + clear, then real
     Input.insertText (into the focused element), with the JS value-set
     fallback for odd widgets."""
+    text = _unquote_text(text)
     items = _ELEMENT_INDEX["items"]
     if not items:
         print("chrome: no element index yet — run /chrome elements first")
@@ -2936,7 +2952,7 @@ def _chrome_type(rest):
         print("chrome: usage: /chrome type <css> [--] <text...>  ('--' "
               "separates a multi-token selector from the text)")
         return
-    text = text or ""
+    text = _unquote_text(text or "")
     if not _wait_exists(sel, wait_sec=8.0):
         print(f"chrome: no element matches '{sel}'")
         return
@@ -3048,9 +3064,25 @@ def _chrome_scroll(rest):
     print(f"chrome: scrolled to y={y} (page height {h})")
 
 
+def _chrome_unquote_js(script):
+    """Strip ONE matched surrounding quote pair from a /chrome js
+    script. There is NO shell between the execute block and this
+    handler, so '/chrome js "return document.title"' kept its quotes
+    and the whole thing became a JS string-literal expression —
+    evaluated, discarded, printed null (same live incident as /fox js,
+    2026-12-21). _js_wrap below then IIFE-wraps the unquoted body."""
+    script = (script or "").strip()
+    if (len(script) >= 2 and script[0] == script[-1]
+            and script[0] in ("'", '"')):
+        inner = script[1:-1].strip()
+        if inner:
+            script = inner
+    return script
+
+
 def _chrome_js(rest):
     _require_conn()
-    script = rest.strip()
+    script = _chrome_unquote_js(rest)
     if not script:
         print("chrome: usage: /chrome js <script>")
         return

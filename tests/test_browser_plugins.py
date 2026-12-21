@@ -1178,3 +1178,68 @@ def test_chrome_js_evaluates_wrapped_expression(chrome, monkeypatch):
     assert seen["method"] == "Runtime.evaluate"
     assert (seen["params"]["expression"].startswith("(function(){")
             and "return document.title;" in seen["params"]["expression"])
+
+
+# ── /fox js and /chrome js quote handling (live incident 2026-12-21) ─
+
+def test_fox_js_unquote_strips_surrounding_quotes(fox):
+    """'/fox js "return 1+1"' has NO shell between the execute block
+    and the handler — the quotes used to travel into the script and the
+    whole thing became a JS string-literal statement (evaluated,
+    discarded, every result null). One matched pair is stripped."""
+    assert fox._fox_unquote_js('"return 1+1"') == "return 1+1"
+    assert fox._fox_unquote_js("'return document.title'") == \
+        "return document.title"
+    # unmatched quotes are NOT stripped; the implicit-return wrap still
+    # applies (the browser answers with an honest SyntaxError, never a
+    # silent null)
+    assert fox._fox_unquote_js('"start only') == 'return ("start only);'
+
+
+def test_fox_js_unquote_adds_implicit_return_for_expressions(fox):
+    """Marionette ExecuteScript takes a FUNCTION BODY — '1+1' has no
+    return statement and evaluated to null. Plain expressions get an
+    implicit return; statement-style scripts are left alone."""
+    assert fox._fox_unquote_js("1+1") == "return (1+1);"
+    assert fox._fox_unquote_js("document.title") == \
+        "return (document.title);"
+    assert fox._fox_unquote_js("var x = 1; return x;") == \
+        "var x = 1; return x;"
+    # window.stop() is a plain expression call — wrapped, result null
+    assert fox._fox_unquote_js("window.stop();") == "return (window.stop(););"
+    # quoted expression: quotes stripped AND return added
+    assert fox._fox_unquote_js('"1+1"') == "return (1+1);"
+
+
+def test_chrome_js_unquote_strips_surrounding_quotes(chrome):
+    assert chrome._chrome_unquote_js('"return document.title"') == \
+        "return document.title"
+    assert chrome._chrome_unquote_js("document.title") == "document.title"
+    # pathological matched pairs degrade honestly (SyntaxError from the
+    # browser, never a silent null)
+    assert chrome._chrome_unquote_js("'a'+'b'") == "a'+'b"
+
+
+# ── /fox type and /chrome type quote handling (captcha session) ─────
+
+def test_fox_type_unquote_text(fox):
+    """/fox type input#ans "YBV3" used to type the quotes INTO the
+    field (no shell in the plugin path — live captcha session
+    2026-12-21: value now: "YBV3"). One matched pair is stripped."""
+    assert fox._unquote_text('"YBV3"') == "YBV3"
+    assert fox._unquote_text("'hello world'") == "hello world"
+    assert fox._unquote_text("plain text") == "plain text"
+    assert fox._unquote_text('"unclosed') == '"unclosed'
+    assert fox._unquote_text("") == ""
+    # inner quotes survive
+    assert fox._unquote_text('say "hi" now') == 'say "hi" now'
+
+
+def test_chrome_type_unquote_text(chrome):
+    assert chrome._unquote_text('"YBV3"') == "YBV3"
+    assert chrome._unquote_text("plain") == "plain"
+    # starts AND ends with the quote char -> stripped (documented
+    # tradeoff; typing such a payload verbatim is vanishingly rare)
+    assert chrome._unquote_text('"a" and "b"') == 'a" and "b'
+    # inner quotes in normal positions survive
+    assert chrome._unquote_text('say "hi" now') == 'say "hi" now'

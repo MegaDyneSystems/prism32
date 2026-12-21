@@ -6,6 +6,7 @@ auto_*.json session files, LOOP GUARD that never fired).
 Every test here pins one failure mode observed in that session.
 """
 import os
+import re
 import sys
 import threading
 import time
@@ -1132,3 +1133,112 @@ def test_pending_work_running_covers_both_kinds():
 def test_compound_bg_command_splits():
     assert _split_plugin_block("echo start; /bg make -j8") == \
         ["echo start", "/bg make -j8"]
+
+
+# ── mixed shell/plugin multi-line blocks (live incident 2026-12-21) ──
+
+def test_split_mixed_shell_then_plugin_lines():
+    """'sleep 3' + '/fox shot eiffel' used to run as ONE /bin/sh script
+    ('/fox: No such file or directory') — the screenshot never
+    happened. Shell lines and plugin lines must split into separate
+    commands, each routed by kind."""
+    def noop(args_str, history, cmd_log):
+        pass
+    cmd = prism32.registry.register("mixshot", noop)
+    try:
+        got = _split_plugin_block("sleep 3\n/mixshot shot eiffel")
+        assert got == ["sleep 3", "/mixshot shot eiffel"], got
+        # plugin first, shell trailing (args used to swallow the line)
+        got2 = _split_plugin_block("/mixshot shot x\nsleep 3")
+        assert got2 == ["/mixshot shot x", "sleep 3"], got2
+    finally:
+        prism32.registry._cmds.pop("mixshot", None)
+        for alias in getattr(cmd, "aliases", []):
+            prism32.registry._cmds.pop(alias, None)
+
+
+def test_split_mixed_lines_run_shell_segments_too():
+    """A shell line inside a mixed block keeps its own semicolon
+    split (recursion per line)."""
+    def noop(args_str, history, cmd_log):
+        pass
+    cmd = prism32.registry.register("mixpoll", noop)
+    try:
+        got = _split_plugin_block("sleep 480; /mixpoll status\necho done")
+        assert got == ["sleep 480", "/mixpoll status", "echo done"], got
+    finally:
+        prism32.registry._cmds.pop("mixpoll", None)
+        for alias in getattr(cmd, "aliases", []):
+            prism32.registry._cmds.pop(alias, None)
+
+
+def test_split_refuses_heredoc_and_continuation_blocks():
+    """Real shell scripts stay whole: heredoc bodies can legitimately
+    contain lines starting with '/', and backslash continuations make
+    the next line shell DATA."""
+    heredoc = ("python3 - <<'PY'\n/mixheredoc not a command\nPY")
+    assert _split_plugin_block(heredoc) == [heredoc.strip()]
+    cont = "echo one \\\n/mixcont status"
+    assert _split_plugin_block(cont) == [cont.strip()]
+
+
+def test_split_ignores_shell_paths_that_resemble_plugins():
+    """'/usr/bin/tool args' leads with a PATH, not a plugin command —
+    the plugin-lead regex requires whitespace after the command word
+    so plain shell lines starting with absolute paths never split."""
+    def noop(args_str, history, cmd_log):
+        pass
+    cmd = prism32.registry.register("usr", noop)  # registers 'usr'
+    try:
+        block = "/usr/bin/firefox --headless\necho hi"
+        got = _split_plugin_block(block)
+        assert got == [block], got
+    finally:
+        prism32.registry._cmds.pop("usr", None)
+        for alias in getattr(cmd, "aliases", []):
+            prism32.registry._cmds.pop(alias, None)
+
+
+# ── splitter crash regression (live incident 2026-12-21, two sessions) ─
+
+def test_split_mixed_block_with_unsafe_quote_line_no_crash():
+    """A line _split_top_level_semicolons rejects (None — unbalanced
+    quotes, e.g. an apostrophe in a French street name) used to hit
+    `segs[1:]` on None inside _line_has_plugin and KILL the whole REPL
+    (TypeError -> process exit, two live sessions lost mid-task). The
+    mixed-line branch must treat it as 'no split evidence'."""
+    def noop(args_str, history, cmd_log):
+        pass
+    cmd = prism32.registry.register("mixsafe", noop)
+    try:
+        # 'echo l'Opéra' is unbalanced -> None from the semicolon
+        # splitter; the block must NOT raise and must NOT split at the
+        # unsafe line (falls through to whole-block shell semantics).
+        block = "echo l'Opéra\n/mixsafe status"
+        got = _split_plugin_block(block)
+        assert isinstance(got, list) and got, got
+        assert any("/mixsafe status" == g for g in got) or got == [block]
+    finally:
+        prism32.registry._cmds.pop("mixsafe", None)
+        for alias in getattr(cmd, "aliases", []):
+            prism32.registry._cmds.pop(alias, None)
+
+
+def test_split_plugin_block_call_sites_are_guarded():
+    """The splitter may legitimately raise on hostile input — containment
+    lives at the CALL SITE. main() and SubAgent.run() used to call
+    _split_plugin_block unguarded: any splitter bug killed the whole
+    session (TypeError from segs[1:] on None, two live sessions lost,
+    2026-12-21). Both call sites must wrap it in try/except."""
+    import inspect
+    src = inspect.getsource(prism32)
+    guarded = re.findall(
+        r"_expanded\.extend\(_split_plugin_block\(c\)\)", src)
+    # every extend call is immediately preceded by a try: within 3 lines
+    blocks = re.findall(
+        r"try:\s*\n\s*_expanded\.extend\(_split_plugin_block\(c\)\)",
+        src)
+    assert len(guarded) >= 2, "expected both call sites, found %d" % len(guarded)
+    assert len(blocks) == len(guarded), (
+        "every _split_plugin_block call site must be inside a try: "
+        "(%d of %d guarded)" % (len(blocks), len(guarded)))

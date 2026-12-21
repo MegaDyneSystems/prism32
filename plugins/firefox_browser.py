@@ -2669,9 +2669,26 @@ def _fox_click_index(n):
         pass          # the click may have torn the page down (nav)
 
 
+def _unquote_text(text):
+    """Strip ONE matched surrounding quote pair from text to type.
+    Models habitually quote the payload: '/fox type input#ans "YBV3"'
+    has NO shell between the execute block and this handler, so the
+    quotes used to be TYPED INTO THE FIELD literally (live captcha
+    session 2026-12-21: readback showed value now: \"YBV3\" and the
+    page rejected the answer). Same rule as _norm_url/_fox_unquote_js."""
+    text = text or ""
+    if (len(text) >= 2 and text[0] == text[-1]
+            and text[0] in ("'", '"')):
+        inner = text[1:-1]
+        if inner:
+            return inner
+    return text
+
+
 def _fox_type_index(n, text):
     """Type into indexed element N: native ElementClear + ElementSendKeys
     (with the JS value-set fallback for odd widgets)."""
+    text = _unquote_text(text)
     items = _FOX_ELEMENT_INDEX["items"]
     if not items:
         print("firefox: no element index yet — run /fox elements first")
@@ -3024,7 +3041,7 @@ def _fox_type(rest):
         print("firefox: usage: /fox type <css> [--] <text...>  ('--' "
               "separates a multi-token selector from the text)")
         return
-    text = text or ""
+    text = _unquote_text(text or "")
     uuid = _find_uuid(sel, wait_sec=8.0)
     # ElementSendKeys APPENDS (verified on 158) — clear first.
     _call("WebDriver:ElementClear", {"id": uuid})
@@ -3100,9 +3117,43 @@ def _fox_scroll(rest):
     print(f"firefox: scrolled to y={y} (page height {h})")
 
 
+# Expression-style /fox js scripts (no return, no statement keywords)
+# get an implicit 'return' — Marionette takes a FUNCTION BODY, so a
+# bare '1+1' evaluated to undefined and printed null (live incident
+# 2026-12-21: every /fox js during the Maps task came back null).
+_JS_EXPR_RE = re.compile(r"\breturn\b|^\s*(?:var|let|const|if|for|while|do"
+                         r"|function|class|throw|try|switch)\b")
+
+
+def _fox_unquote_js(script):
+    """Normalize an agent-supplied /fox js script.
+
+    Two LLM habits produced silent nulls before this:
+      1. Quoting the script: '/fox js "return 1+1"' — there is NO shell
+         between the execute block and this handler, so the quotes
+         travelled into the script and the WHOLE thing became a JS
+         string-literal statement (evaluated, discarded, result null).
+         Strip ONE matched surrounding pair, like _norm_url does for
+         /fox open. ('/fox js 'a'+'b'' is pathological — the stripped
+         fragment fails with an honest SyntaxError, not a silent null.)
+      2. Expression scripts without 'return' (W3C: the script is a
+         function body — '1+1' has no return statement). Prepend one
+         when the script looks like a plain expression.
+    """
+    script = (script or "").strip()
+    if (len(script) >= 2 and script[0] == script[-1]
+            and script[0] in ("'", '"')):
+        inner = script[1:-1].strip()
+        if inner:
+            script = inner
+    if script and not _JS_EXPR_RE.search(script):
+        script = "return (" + script + ");"
+    return script
+
+
 def _fox_js(rest):
     _require_conn()
-    script = rest.strip()
+    script = _fox_unquote_js(rest)
     if not script:
         print("firefox: usage: /fox js <script>")
         return
@@ -3381,7 +3432,10 @@ _USAGE = """firefox browser commands (/fox or /firefox):
                               a multi-token selector from the text)
   key <Enter|Tab|Esc|...>     send one key to the page
   scroll <down|up|top|bottom|px> [amount]
-  js <script>                 sync JS; prints the returned value
+  js <script>                 sync JS; prints the returned value. The
+                              script is a FUNCTION BODY: use 'return'
+                              (a bare expression gets an implicit one),
+                              and surrounding quotes are stripped for you
   shot [name] [view]          screenshot -> ~/.prism32/firefox/<name>.png
   tabs                        list tabs (titles + current tab marked)
   tab <n>                     switch to tab n (1-based)

@@ -76,6 +76,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -682,6 +683,39 @@ def _screen_size_xrandr():
     return best
 
 
+def _screen_size_macos():
+    """(w, h) via a cached screencapture probe, or None.
+
+    macOS has no cheap xrandr equivalent: osascript needs Automation
+    permissions (System Events hangs headless over ssh), and
+    system_profiler takes seconds. But the capture backend itself
+    (screencapture) is always present when /desktop works at all, and
+    a full-screen capture's PNG header IS the screen size. One shot
+    every 60s (shared _SCREEN_CACHE), ~150ms on a real desktop — this
+    un-skips the click bounds check on macOS (v7.10.5 platform pass:
+    '/desktop status' used to report 'screen size: unknown')."""
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+            path = tf.name
+        try:
+            subprocess.run(["screencapture", "-x", path],
+                           timeout=10, capture_output=True)
+            with open(path, "rb") as f:
+                head = f.read(33)
+            if head[:8] == b"\x89PNG\r\n\x1a\n" and len(head) >= 24:
+                w = struct.unpack(">I", head[16:20])[0]
+                h = struct.unpack(">I", head[20:24])[0]
+                if w > 0 and h > 0:
+                    return (int(w), int(h))
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    except Exception:
+        pass
+    return None
+
 def _screen_size():
     """(w, h) or None.  Linux: xrandr parse, else xwd header probe;
     Windows: ctypes GetSystemMetrics; macOS: not cheaply knowable
@@ -708,6 +742,9 @@ def _screen_size():
                     val = (int(w), int(h))
             except Exception:
                 val = None
+        elif plat == "mac":
+            if _detect_backends().get("screencapture"):
+                val = _screen_size_macos()
         _SCREEN_CACHE = (_now(), val)
         return val
 

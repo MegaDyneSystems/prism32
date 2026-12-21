@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Prism32 v7.10.1 - MegaDyne Systems Terminal Agent
+Prism32 v7.10.5 - MegaDyne Systems Terminal Agent
 Orange phosphor vibes. Pure terminal energy.
 """
 import urllib.request
@@ -2491,6 +2491,13 @@ def automation_save(auto):
     with _AUTO_LOCK:
         with open(_auto_path(auto["id"]), "w") as f:
             json.dump(auto, f, indent=2)
+    # Wake the scheduler immediately: it may be in its 90s idle backoff
+    # (see _automation_scheduler_loop) — a fresh/edited automation must
+    # not wait out the backoff window before first evaluation.
+    try:
+        _AUTO_SCHEDULER_WAKE.set()
+    except Exception:
+        pass
 
 def automation_load(aid):
     try:
@@ -2789,23 +2796,42 @@ def automation_execute(auto_id):
     else:
         debug_log(f"[AUTO] Failed: {auto['description']}", "WARN")
 
+_AUTO_SCHEDULER_WAKE = threading.Event()
+
 def _automation_scheduler_loop():
-    """Daemon thread: check for due automations every 30s + cleanup."""
+    """Daemon thread: poll for due automations + cleanup.
+
+    Idle backoff (2026-12-21 efficiency pass): with no active
+    automations the loop used to listdir + json-parse the whole
+    automations dir every 30s forever. It now backs off to 90s when
+    the last scan found nothing active, and any automation_save()
+    sets _AUTO_SCHEDULER_WAKE so a fresh auto is noticed within one
+    short poll. Active automations keep the 30s cadence (due-time
+    precision unchanged)."""
     global _AUTOMATION_SCHEDULER_RUNNING
     _AUTOMATION_SCHEDULER_RUNNING = True
+    poll = 30
     while not _shutdown_flag:
-        time.sleep(30)
+        _AUTO_SCHEDULER_WAKE.wait(poll)
+        _AUTO_SCHEDULER_WAKE.clear()
         if _shutdown_flag:
             break
         try:
             all_autos = automation_list()
             now_ts = time.time()
+            fired = False
             for auto in all_autos:
                 if auto.get("status") != "active":
                     continue
                 nxt = auto.get("next_run")
                 if nxt and nxt <= now_ts:
                     automation_execute(auto["id"])
+                    fired = True
+            # stay hot while anything is active (or just fired); back off
+            # when the directory holds no scheduled work
+            has_active = any(a.get("status") == "active" and a.get("next_run")
+                             for a in all_autos)
+            poll = 30 if (has_active or fired) else 90
         except Exception:
             pass
         try:
@@ -2835,6 +2861,13 @@ def _cleanup_subagents():
     with _subagent_lock:
         for sid in stale_ids:
             _SUBAGENTS.pop(sid, None)
+    # Post-swarm heap release: completed subagent threads leave parse
+    # buffers + trimmed histories in glibc arenas. Throttled internally;
+    # this runs off the scheduler poll (30-90s), so cost is ~0.
+    try:
+        release_heap_pages()
+    except Exception:
+        pass
 
 def learn_command(cmd_name, success=True, duration=0):
     global _MEMORY_DIRTY, _MEMORY_FLUSH_COUNTER
@@ -10262,13 +10295,49 @@ def save_current_session(history, cmd_log, closing=False):
     except Exception:
         pass
 
+_HEAP_RELEASE_TS = 0.0
+_HEAP_RELEASE_LOCK = threading.Lock()
+
+def release_heap_pages(force=False):
+    """Return freed interpreter heap pages to the OS (Linux/glibc only).
+
+    Compiling this 22k-line runtime peaks ~60MB of AST + code-object
+    memory at import; Python frees the objects but glibc keeps the
+    pages mapped, so an idle session sat at ~97MB RSS of which ~46MB
+    was dead arena (measured 2026-12-21: 78MB -> 32MB after one
+    malloc_trim). Called after boot and throttled to once a minute on
+    the turn path — the call walks the free lists (~1ms), so it must
+    not fire per keystroke. No-op on macOS/BSD (no malloc_trim) and on
+    glibc versions without the symbol."""
+    global _HEAP_RELEASE_TS
+    if not Platform.LINUX:
+        return
+    now = time.monotonic()
+    if not force:
+        with _HEAP_RELEASE_LOCK:
+            if now - _HEAP_RELEASE_TS < 60.0:
+                return
+            _HEAP_RELEASE_TS = now
+    try:
+        import ctypes
+        libc = ctypes.CDLL("libc.so.6")
+        if hasattr(libc, "malloc_trim"):
+            libc.malloc_trim(0)
+    except Exception:
+        pass
+
 def _session_autosave_loop():
     """Timed session saver — consumes Config.AUTO_SAVE_INTERVAL (>=10s).
     /autosave <sec> set the value for years, but nothing ever read it:
-    the command printed success while timed saving did not exist."""
+    the command printed success while timed saving did not exist.
+    Idle backoff: with timed saving off (the default) the loop used to
+    wake every 2s around the clock — 43k context switches a day to
+    re-read one config field. It now sleeps 15s while disabled (an
+    /autosave enable takes effect within 15s) and keeps the 2s cadence
+    only while saving actively."""
     last = time.time()
     while True:
-        time.sleep(2)
+        time.sleep(2 if (Config.AUTO_SAVE_INTERVAL or 0) >= 10 else 15)
         try:
             interval = Config.AUTO_SAVE_INTERVAL or 0
             if interval < 10:
@@ -10723,7 +10792,7 @@ def banner():
     c = t['bright']
     d = t['dim']
     if _LOW_RAM:
-        print(f"\n{c}Prism32 v7.10.1 — MegaDyne Systems{RST}")
+        print(f"\n{c}Prism32 v7.10.5 — MegaDyne Systems{RST}")
         return
     art = [
         " ____  ____  ___ ____  __  __ _________  ",
@@ -10734,12 +10803,12 @@ def banner():
         "                                         ",
     ]
     print(c + "\n".join(f"  {line}" for line in art) + RST)
-    print(f"{d}  v7.10.1 - MegaDyne Systems MDS{RST}")
+    print(f"{d}  v7.10.5 - MegaDyne Systems MDS{RST}")
     print(f"{d}  {'='*80}{RST}")
 def boot_sequence():
     t = T()
     if _LOW_RAM:
-        print(f"\n {t['dim']}Prism32 v7.10.1 — MegaDyne Systems (low-RAM mode){RST}")
+        print(f"\n {t['dim']}Prism32 v7.10.5 — MegaDyne Systems (low-RAM mode){RST}")
         return
     model_str = str(Config.MODEL or "")
     subagent_str = str(Config.SUBAGENT_MODEL or "")
@@ -11030,7 +11099,18 @@ def _split_plugin_block(block):
     never ran and the agent saw only the fox line; remote session
     2026-12). First-segment-only plugin matches stay whole so plugin
     arguments may legitimately contain top-level `;` (`/fox js
-    alert(1); console.log(2)`)."""
+    alert(1); console.log(2)`).
+
+    MIXED multi-line blocks (some shell lines, some /command lines)
+    split into their lines when any line leads with a REGISTERED
+    plugin command ('sleep 3' + '/fox shot eiffel' used to run as one
+    /bin/sh script — '/fox: No such file or directory' — and the
+    screenshot never happened; live incident 2026-12-21). Guards keep
+    real shell scripts whole: a heredoc marker ('<<') anywhere (python
+    heredoc bodies can legitimately contain lines starting with '/'),
+    or a line ending in a backslash continuation. The plugin-lead regex
+    requires whitespace (or end-of-line) after the command word so
+    shell paths like /usr/bin/tool never match."""
     lines = [ln.strip() for ln in (block or '').splitlines() if ln.strip()]
     # /file write heredoc: the lines after the command are FILE DATA
     # (until the lone EOF marker) — never split them, even when every
@@ -11040,6 +11120,45 @@ def _split_plugin_block(block):
         return [block.strip()] if (block or '').strip() else []
     if len(lines) > 1 and all(ln.startswith('/') for ln in lines):
         return lines
+    if len(lines) > 1 and not any('<<' in ln for ln in lines) \
+            and not any(ln.endswith('\\') for ln in lines):
+        # Any line leading with a REGISTERED plugin command -> this is a
+        # command list, not a shell script. (Also covers plugin-first
+        # blocks whose later shell lines would otherwise be swallowed
+        # as plugin arguments: '/fox shot x' + 'sleep 3'.)
+        try:
+            _names = {n.lower() for n in registry.names()}
+        except Exception:
+            _names = set()
+        if _names:
+            def _plugin_lead(ln):
+                m = re.match(r'^/([A-Za-z0-9_\-]+)(?:\s|$)', ln)
+                return bool(m and m.group(1).lower() in _names)
+            def _line_has_plugin(ln):
+                # A line IS a command-list entry when it leads with a
+                # plugin command, or chains one after a top-level ';'
+                # ('sleep 480; /mixpoll status' — without this the
+                # whole-block semicolon split glued the NEXT line onto
+                # the plugin segment as extra args).
+                if _plugin_lead(ln):
+                    return True
+                segs = _split_top_level_semicolons(ln)
+                # None = structurally unsafe to split (unbalanced
+                # quotes/parens — an apostrophe in French street names
+                # took down two live sessions via segs[1:] on None,
+                # 2026-12-21). No split evidence -> not a command list.
+                if not segs:
+                    return False
+                return any(_plugin_lead(s.strip()) for s in segs[1:])
+            if any(_line_has_plugin(ln) for ln in lines):
+                out = []
+                for ln in lines:
+                    # Recurse per line: a line like 'sleep 3; /subagents'
+                    # still gets its single-line semicolon split, and
+                    # '/fox js alert(1); console.log(2)' keeps the
+                    # first-segment plugin-args protection.
+                    out.extend(_split_plugin_block(ln))
+                return out
     if not (block or '').strip():
         return []
     segs = _split_top_level_semicolons(block.strip())
@@ -13179,6 +13298,13 @@ def _update_latest_turn(text):
     """Publish the main agent's newest turn output to quantum as
     `latest_turn` (Feature 4). Called whenever the main agent completes a
     turn/step so subagents can read it via /quantum latest_turn:"""
+    # End-of-turn housekeeping: give dead arenas back to the OS. Throttled
+    # to once a minute inside release_heap_pages — long streaming turns
+    # churn megabytes of parse buffers that glibc otherwise holds mapped.
+    try:
+        release_heap_pages()
+    except Exception:
+        pass
     return _quantum.set_latest_turn(text)
 _SUBAGENTS = {}  # id -> SubAgent instance
 # RLock (deadlock fix, live report 2026-12-21): subagent_color() ->
@@ -13791,7 +13917,13 @@ class SubAgent:
                     command_cancelled = False
                     _expanded = []
                     for c in commands:
-                        _expanded.extend(_split_plugin_block(c))
+                        # Guarded split: a splitter exception used to
+                        # propagate out of run() and kill the SUBAGENT
+                        # thread's result; degrade to the whole block.
+                        try:
+                            _expanded.extend(_split_plugin_block(c))
+                        except Exception:
+                            _expanded.append(c)
                     if not _expanded:
                         self._history.append({"role": "user", "content": "Your execute block was empty. Emit a non-empty ```execute block or give your final answer."})
                         continue
@@ -17413,7 +17545,7 @@ def main():
     _check_stale_pyc()
 
     if args.version:
-        print("Prism32 v7.10.1 — MegaDyne Systems")
+        print("Prism32 v7.10.5 — MegaDyne Systems")
         sys.exit(0)
 
     # Auto-load saved config, then CLI args override
@@ -17678,6 +17810,11 @@ def main():
     print(f"  {t['dim']}Prism32 MDS terminal ready. Type /help for commands. Talk to the AI naturally.{RST}")
     print(f"  {t['dim']}Prism32 by MegaDyne Systems. Use /mission <goal> for orchestrated autonomous work.{RST}\n")
 
+    # Post-boot heap release: the import-time AST peak leaves ~46MB of
+    # dead glibc arenas mapped (idle RSS ~97MB -> ~51MB measured).
+    # Throttled elsewhere; this one is unconditional.
+    release_heap_pages(force=True)
+
     # Session panel (Left/Right full-panel switch): the main view redraws
     # the conversation history — keep a stable ref for the panel builder.
     _MAIN_HISTORY_REF = history
@@ -17771,7 +17908,7 @@ def main():
 
         if cmd == 'version':
             box("VERSION", "\n".join([
-                f"{t['bright']}Prism32 v7.10.1 — MegaDyne Systems{RST}",
+                f"{t['bright']}Prism32 v7.10.5 — MegaDyne Systems{RST}",
                 f"Python {sys.version.split()[0]} on {platform.system()} {platform.release()} ({platform.machine()})",
                 f"{t['dim']}Runtime dir: {_PRISM32_HOME}{RST}",
                 f"{t['dim']}Config: {os.path.join(_PRISM32_HOME, 'config.json')}{RST}",
@@ -19905,7 +20042,17 @@ def main():
                     loop_guard_tripped = False
                     _expanded = []
                     for c in commands:
-                        _expanded.extend(_split_plugin_block(c))
+                        # Guarded split: an exception here used to
+                        # propagate out of main() and kill the WHOLE
+                        # REPL (live incident 2026-12-21: two sessions
+                        # died mid-task from segs[1:] on None). Degrade
+                        # to running the block whole — a splitter bug
+                        # must never cost the session.
+                        try:
+                            _expanded.extend(_split_plugin_block(c))
+                        except Exception as _split_exc:
+                            viz.status(f"Command split failed ({_split_exc}) — running block whole", "error")
+                            _expanded.append(c)
                     if not _expanded:
                         # Whitespace-only blocks must not leave the history
                         # ending on an assistant turn (audit 2026-11: some
