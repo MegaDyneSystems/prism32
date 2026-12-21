@@ -245,7 +245,7 @@ def test_swarm_skips_scanned_non_ai_endpoint(capsys):
             # the web app returns no models; the real box does
             return [] if ":5000" in base else ["qwen3-7b"]
 
-        members = cmd_swarm("", input_fn=ScriptedInput(["1"]),
+        members = cmd_swarm("", input_fn=ScriptedInput(["", ""]),
                             scan_fn=_scan, models_fn=_models)
         assert members == ["real-1"]
         assert "webapp-2" not in PROVIDER_REGISTRY
@@ -276,7 +276,7 @@ def test_swarm_clears_single_subagent_slot(capsys):
                  "api_base": "http://192.168.1.7:11434/v1"},
             ]
 
-        members = cmd_swarm("", input_fn=ScriptedInput(["1"]),
+        members = cmd_swarm("", input_fn=ScriptedInput(["", ""]),
                             scan_fn=_scan, models_fn=lambda b: ["m-a", "m-b"])
         assert members == ["llamacpp-42", "ollama-7"]
         assert Config.SUBAGENT_FALLBACKS == ["ollama-7"]
@@ -304,7 +304,7 @@ def test_swarm_summary_matches_config(capsys):
                 {"suggest": "c-3", "label": "c", "api_base": "http://192.168.1.12:8080/v1"},
             ]
 
-        members = cmd_swarm("", input_fn=ScriptedInput(["2"]),
+        members = cmd_swarm("", input_fn=ScriptedInput(["2 space", "", ""]),
                             scan_fn=_scan, models_fn=lambda b: ["m"])
         assert members[0] == "b-2"
         # what was printed...
@@ -508,13 +508,16 @@ def test_stream_reader_exceptions_reraise_on_consumer():
 # ── wiring guards (source contracts) ────────────────────────────────
 
 def test_sam_pool_selector_clears_slot_and_wires_fallbacks():
-    """`pool` in the /sam model picker must drop the single subagent
-    slot AND register the pool — the mirror of what /swarm does now."""
+    """The /sam picker (cmd_sam) must drop the single subagent slot AND
+    register the pool — the mirror of what /swarm does now."""
     import inspect
-    src = inspect.getsource(prism32.main)
+    src = inspect.getsource(prism32.cmd_sam)
     assert "Config.SUBAGENT_FALLBACKS = _pool" in src
-    assert "Config.SUBAGENT_MODEL = \"\"" in src
-    assert "Config.SUBAGENT_PROVIDER = \"\"" in src
+    assert 'Config.SUBAGENT_MODEL = ""' in src
+    assert 'Config.SUBAGENT_PROVIDER = ""' in src
+    # and main() still dispatches /sam to it
+    msrc = inspect.getsource(prism32.main)
+    assert "cmd_sam(args_str)" in msrc
 
 
 def test_swarm_wiring_clears_slot_guard():

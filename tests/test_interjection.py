@@ -454,7 +454,8 @@ def test_ctrl_r_resumes_escape_stopped_subagent():
 
 def test_left_right_arrows_cycle_sessions_not_buffer():
     """\\x1b[D / \\x1b[C with an empty buffer browse sessions — the raw
-    sequence bytes must never land in the interjection buffer."""
+    sequence bytes must never land in the interjection buffer. Left stops
+    at tab 1 (main) — no wrap (user report 2026-12)."""
     global _INTERJECTION_ACTIVE, _INTERJECTION_BUF, _VIEWED_SESSION
     subs = globals()['_SUBAGENTS']
     saved = dict(subs)
@@ -467,10 +468,14 @@ def test_left_right_arrows_cycle_sessions_not_buffer():
         _INTERJECTION_BUF = ""
         _VIEWED_SESSION = "main"
         _poll_with_bytes(b"\x1b[D")
-        assert _VIEWED_SESSION == 'sa_2', f"Left arrow did not cycle ({_VIEWED_SESSION})"
+        assert _VIEWED_SESSION == 'main', f"Left wrapped below tab 1 ({_VIEWED_SESSION})"
         assert _INTERJECTION_BUF == '', "arrow bytes leaked into the buffer"
         _poll_with_bytes(b"\x1b[C")
-        assert _VIEWED_SESSION == 'main', "Right arrow did not cycle back"
+        assert _VIEWED_SESSION == 'sa_1', f"Right arrow did not cycle ({_VIEWED_SESSION})"
+        _poll_with_bytes(b"\x1b[C")
+        assert _VIEWED_SESSION == 'sa_2', f"Right arrow did not cycle ({_VIEWED_SESSION})"
+        _poll_with_bytes(b"\x1b[D")
+        assert _VIEWED_SESSION == 'sa_1', f"Left arrow did not cycle back ({_VIEWED_SESSION})"
         assert not agent_cancel_requested(), "arrow misread as bare Escape"
     finally:
         subs.clear()

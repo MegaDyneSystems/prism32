@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Prism32 v7.9.6 - MegaDyne Systems Terminal Agent
+Prism32 v7.9.7 - MegaDyne Systems Terminal Agent
 Orange phosphor vibes. Pure terminal energy.
 """
 import urllib.request
@@ -620,6 +620,160 @@ _usage_lock = threading.Lock()
 _SESSION_CACHE_HIT_TOKENS = 0        # tokens served from cache (cache reads)
 _SESSION_CACHE_CREATION_TOKENS = 0    # tokens written to cache (Anthropic only)
 _SESSION_CACHE_SAVINGS = 0.0          # money saved vs. full-price input billing
+
+# ── Per-turn metrics (user request 2026-12) ─────────────────────────
+# "show context size and token speed of models at bottom of message in
+# different color" — after each completed agent message (main AND
+# subagents) a dim metrics line renders:
+#     ⟨ ctx 12.4k/32k · 18.3 tok/s · 6.8s ⟩
+# ctx = the conversation tokens of the request (reported usage, else
+# chars/4 estimate of the payload), /max = the model's known window
+# (omitted when unknown). tok/s = tokens from FIRST TOKEN to end of
+# stream. Everything is also appended to _TURN_METRICS_LOG and persisted
+# in the session JSON so resumed sessions keep the history.
+_TURN_METRICS_LOG = []
+_turn_metrics_lock = threading.Lock()
+# The metrics line queued by the last completed model call, printed by
+# the agent loop right after the message render ("at end of agent
+# message"). Agent-tagged so a plugin's internal model call can never be
+# mis-attributed to the main agent's next message.
+_PENDING_TURN_METRICS = None
+
+def _fmt_tokens_compact(n):
+    """12400 -> '12.4k', 980 -> '980'."""
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        return "?"
+    if n >= 1000:
+        return f"{n / 1000.0:.1f}k"
+    return str(n)
+
+def _turn_metrics_line(tokens=None, elapsed=None, ctx_tokens=None,
+                       ctx_max=None, tok_s=None):
+    """Render '⟨ ctx 12.4k/32k · 18.3 tok/s · 6.8s ⟩' (parts omitted when
+    unknown)."""
+    bits = []
+    if ctx_tokens:
+        ctx_txt = _fmt_tokens_compact(ctx_tokens)
+        if ctx_max:
+            try:
+                ctx_max = int(ctx_max)
+                ctx_txt += "/" + (f"{ctx_max // 1000}k" if ctx_max >= 1000
+                                  else str(ctx_max))
+            except (TypeError, ValueError):
+                pass
+        bits.append(f"ctx {ctx_txt}")
+    if tok_s is not None:
+        try:
+            bits.append(f"{float(tok_s):.1f} tok/s")
+        except (TypeError, ValueError):
+            pass
+    if elapsed is not None:
+        try:
+            bits.append(f"{float(elapsed):.1f}s")
+        except (TypeError, ValueError):
+            pass
+    if not bits:
+        return ""
+    return "\u27e8 " + " \u00b7 ".join(bits) + " \u27e9"
+
+def _record_turn_metrics(agent="main", tokens=0, elapsed=None,
+                         ctx_tokens=None, ctx_max=None):
+    """Store one completed turn's metrics and queue the rendered line for
+    the caller to print at the end of the agent message. Returns the
+    plain-text line ('' when nothing measurable)."""
+    global _PENDING_TURN_METRICS
+    tok_s = None
+    try:
+        elapsed = float(elapsed) if elapsed is not None else None
+    except (TypeError, ValueError):
+        elapsed = None
+    if tokens and elapsed and elapsed > 0.05:
+        tok_s = tokens / elapsed
+    line = _turn_metrics_line(tokens, elapsed, ctx_tokens, ctx_max, tok_s)
+    entry = {
+        "ts": datetime.now().isoformat(timespec="seconds"),
+        "agent": agent or "main",
+        "tokens": int(tokens or 0),
+        "elapsed": round(elapsed, 2) if elapsed is not None else None,
+        "tok_s": round(tok_s, 1) if tok_s is not None else None,
+        "ctx_tokens": int(ctx_tokens) if ctx_tokens else None,
+        "ctx_max": int(ctx_max) if ctx_max else None,
+    }
+    with _turn_metrics_lock:
+        _TURN_METRICS_LOG.append(entry)
+        del _TURN_METRICS_LOG[:-500]
+        if line:
+            _PENDING_TURN_METRICS = {"agent": entry["agent"], "line": line}
+    return line
+
+def _print_pending_turn_metrics(expect_agent="main"):
+    """Print (and clear) the metrics line queued by the last completed
+    model call — rendered right after the message display so it sits at
+    the bottom of the agent's message, in a dim color distinct from the
+    message text. Only prints when the queued metrics belong to
+    `expect_agent` (a plugin's internal call is never mis-attributed)."""
+    global _PENDING_TURN_METRICS
+    with _turn_metrics_lock:
+        pending = _PENDING_TURN_METRICS
+        _PENDING_TURN_METRICS = None
+    if not pending or pending.get("agent") != expect_agent:
+        return
+    t = T()
+    dim = t.get("dim", "")
+    with stdout_lock:
+        print(f" {dim}{pending['line']}{RST}")
+
+def _last_metrics_line_for(agent="main"):
+    """The agent's most recent metrics entry re-rendered as a line ('' when
+    none) — used by the summarized session panel."""
+    with _turn_metrics_lock:
+        for entry in reversed(_TURN_METRICS_LOG):
+            if entry.get("agent") == agent:
+                return _turn_metrics_line(
+                    entry.get("tokens"), entry.get("elapsed"),
+                    entry.get("ctx_tokens"), entry.get("ctx_max"),
+                    entry.get("tok_s"))
+    return ""
+
+def _model_max_context(model_name=None):
+    """The model's advertised max context window when known, else None.
+    Unlike Config.resolve_context_window (which applies a 20% safety
+    headroom for trimming budgets), this is the raw display value for
+    the metrics line's /max suffix."""
+    model = (model_name or Config.MODEL or "")
+    ml = model.lower()
+    try:
+        for pattern, window in sorted(Config.MODEL_CONTEXT_MAP.items(),
+                                      key=lambda x: -len(x[0])):
+            if pattern in ml:
+                if Config.MAX_CONTEXT_TOKENS > 0:
+                    return min(Config.MAX_CONTEXT_TOKENS, int(window))
+                return int(window)
+    except Exception:
+        pass
+    if Config.MAX_CONTEXT_TOKENS > 0:
+        return Config.MAX_CONTEXT_TOKENS
+    return None
+
+def _estimate_messages_tokens(messages):
+    """chars/4 estimate of a message payload's token count (fallback when
+    the endpoint reports no usage — 'only best-effort')."""
+    total = 0
+    for m in (messages or []):
+        try:
+            c = m.get("content", "")
+            if isinstance(c, list):
+                c = " ".join(str(p.get("text", "")) if isinstance(p, dict)
+                             else str(p) for p in c)
+            elif not isinstance(c, str):
+                c = str(c)
+            total += len(c)
+        except Exception:
+            continue
+    return total // 4
+
 
 # Pricing: per 1K tokens (input, output). 0 = free/unknown.
 # These are hardcoded fallbacks — overridden at runtime by _API_PRICING_CACHE
@@ -4719,7 +4873,10 @@ class Config:
     @staticmethod
     def resolve_context_window(model_name=None):
         """Return the safe context budget for the given model.
-        Uses MAX_CONTEXT_TOKENS override if set (>0), otherwise auto-detects from model name."""
+        Uses MAX_CONTEXT_TOKENS override if set (>0), otherwise auto-detects
+        from the model name; a provider-entry max_ctx (discovered from the
+        server's /props, /api/tags or /v1/models — set by /swarm and model
+        picks) backs up unknown model names; 176000 fallback last."""
         model = model_name or Config.MODEL or ""
         model_lower = model.lower()
         # Auto-detect from model name
@@ -4732,6 +4889,11 @@ class Config:
         # User override with no model match
         if Config.MAX_CONTEXT_TOKENS > 0:
             return Config.MAX_CONTEXT_TOKENS
+        # Provider-entry max_ctx (server-reported context size)
+        _reg_row = PROVIDER_REGISTRY.get(Config.PROVIDER or "") or {}
+        _mx = _reg_row.get("max_ctx")
+        if isinstance(_mx, int) and _mx > 0:
+            return int(_mx * 0.80)
         return 176000  # fallback (220K * 0.80)
 
     PROVIDER = "local"  # Current provider name
@@ -4822,9 +4984,12 @@ class Config:
             print(f"  Config save failed: {e}")
     
     @classmethod
-    def set_provider_entry(cls, name, api_base=None, model=None, api_key=None, persist=True):
+    def set_provider_entry(cls, name, api_base=None, model=None, api_key=None,
+                           persist=True, max_ctx=None):
         """Create/update one providers.<name> entry (api base, default model,
-        per-provider key). Persists to config.json and updates the registry."""
+        per-provider key, max context window in tokens — the metrics line
+        and trim budgets read it). Persists to config.json and updates the
+        registry."""
         if not name:
             return False
         # Clean URL: strip web-UI fragments (/#/), query strings (?q=), and
@@ -4879,6 +5044,17 @@ class Config:
                 # str OR list of fallback keys (Feature 1) — a single string
                 # stays a string on disk for back-compat.
                 entry["api_key"] = _store_key_value(api_key)
+            if max_ctx is not None:
+                # Max context window (tokens) — the token-speed metrics line
+                # and the trim budget read providers.<name>.max_ctx. None =
+                # leave whatever is stored.
+                try:
+                    if int(max_ctx) > 0:
+                        entry["max_ctx"] = int(max_ctx)
+                    else:
+                        entry.pop("max_ctx", None)
+                except (TypeError, ValueError):
+                    pass
             provs[name] = entry
             # Setting the ACTIVE provider's key wires it into the request
             # path too (top-level api_key), not just the registry entry.
@@ -4912,6 +5088,8 @@ class Config:
             _reg.setdefault("model", "")
             _reg["api_base"] = entry.get("api_base") or _reg["api_base"]
             _reg["model"] = entry.get("model") or _reg["model"]
+            if entry.get("max_ctx"):
+                _reg["max_ctx"] = entry["max_ctx"]
             if not _reg.get("description"):
                 _reg["description"] = "Configured by user"
             _ek = _as_key_list(entry.get("api_key"))
@@ -5000,6 +5178,13 @@ class Config:
                     # BUILT-IN defaults, never the local placeholder.
                     _p_reg["api_base"] = prov_cfg.get("api_base") or _p_reg["api_base"]
                     _p_reg["model"] = prov_cfg.get("model") or _p_reg["model"]
+                    # Max context window (tokens) — persisted by /swarm and
+                    # model picks; the token-speed metrics line reads it.
+                    if prov_cfg.get("max_ctx"):
+                        try:
+                            _p_reg["max_ctx"] = int(prov_cfg["max_ctx"])
+                        except (TypeError, ValueError):
+                            pass
                     if not _p_reg.get("description"):
                         _p_reg["description"] = "Configured via installer"
                     # api_key may be a string OR a list of fallback keys
@@ -5945,6 +6130,7 @@ def cmd_provider_autoscan(input_fn=input, scan_fn=None, models_fn=None):
         if not d.get("api_base"):
             continue
         _scan_model = (d.get("model") or "").strip() if isinstance(d, dict) else ""
+        _api_key = ""
         ms = []
         if _scan_model:
             ms = [_scan_model]     # pre-validated by the default scan
@@ -5954,15 +6140,57 @@ def cmd_provider_autoscan(input_fn=input, scan_fn=None, models_fn=None):
             except Exception:
                 ms = []
         if not ms:
-            # Proof of AI-ness (remote incident 2026-12-18): an open port
-            # serving HTML (web apps, tunnels, admin UIs) is NOT an AI
-            # server — never list it as an addable provider.
-            print(f"  {t['dim']}skipped {_api_base_short(d['api_base'])} — not an AI server "
-                  f"(no /v1/models){RST}")
-            continue
-        rows.append({"suggest": d.get("suggest") or "server",
-                     "label": d.get("label") or d["api_base"],
-                     "api_base": d["api_base"], "models": ms})
+            # Strata-class keyed server (Bug 5): /health identifies the AI
+            # service even while keyless /v1/models 401s — prompt for the
+            # key so the server becomes an addable provider.
+            health = _endpoint_health(d["api_base"])
+            if _health_looks_ai(health):
+                _suggest = d.get("suggest") or "server"
+                try:
+                    _api_key = input_fn(rl_prompt(
+                        f"  Provider {t['bright']}{_suggest}{RST} needs an API key — "
+                        f"paste it {t['dim']}(Enter=skip){RST}: ")).strip()
+                except (EOFError, KeyboardInterrupt):
+                    _api_key = ""
+                if _api_key:
+                    try:
+                        ms = [m["id"] for m in
+                              fetch_models_from(d["api_base"], _api_key, timeout=6)]
+                    except Exception:
+                        ms = []
+                    if not ms:
+                        print(f"  {t['dim']}key did not unlock {_api_base_short(d['api_base'])} — skipped{RST}")
+                        continue
+                else:
+                    print(f"  {t['dim']}skipped {_api_base_short(d['api_base'])} — no API key"
+                          f" (add later: /provider key <name> <key>){RST}")
+                    continue
+            else:
+                _stored = _endpoint_stored_keys(d["api_base"])
+                _unlocked = False
+                for _k in _stored:
+                    try:
+                        ms = [m["id"] for m in
+                              fetch_models_from(d["api_base"], _k, timeout=6)]
+                        if ms:
+                            _api_key = _k
+                            _unlocked = True
+                            break
+                    except Exception:
+                        continue
+                if not _unlocked:
+                    # Proof of AI-ness (remote incident 2026-12-18): an open port
+                    # serving HTML (web apps, tunnels, admin UIs) is NOT an AI
+                    # server — never list it as an addable provider.
+                    print(f"  {t['dim']}skipped {_api_base_short(d['api_base'])} — not an AI server "
+                          f"(no /v1/models){RST}")
+                    continue
+        row = {"suggest": d.get("suggest") or "server",
+               "label": d.get("label") or d["api_base"],
+               "api_base": d["api_base"], "models": ms}
+        if _api_key:
+            row["api_key"] = _api_key
+        rows.append(row)
     if not rows:
         print(f"  {t['dim']}No usable servers found.{RST}")
         return []
@@ -5992,7 +6220,8 @@ def cmd_provider_autoscan(input_fn=input, scan_fn=None, models_fn=None):
             _main = rows[0]
             _main_name = _dedupe_provider_name(_main["suggest"])
             _main_model = _main["models"][0] if _main["models"] else ""
-            Config.set_provider_entry(_main_name, api_base=_main["api_base"], model=_main_model or None)
+            Config.set_provider_entry(_main_name, api_base=_main["api_base"], model=_main_model or None,
+                                       api_key=_main.get("api_key"))
             _switch_main_provider(_main_name)
             print(f"  {t['bright']}+ Main agent: {_main_name} → {_main['api_base']}{RST}")
             # Rest as subagent fallback pool
@@ -6000,7 +6229,8 @@ def cmd_provider_autoscan(input_fn=input, scan_fn=None, models_fn=None):
             for r in rows[1:]:
                 _sn = _dedupe_provider_name(r["suggest"])
                 _sm = r["models"][0] if r["models"] else ""
-                Config.set_provider_entry(_sn, api_base=r["api_base"], model=_sm or None)
+                Config.set_provider_entry(_sn, api_base=r["api_base"], model=_sm or None,
+                                         api_key=r.get("api_key"))
                 _pool.append(_sn)
                 print(f"  {t['bright']}+ Subagent pool: {_sn} → {_api_base_short(r['api_base'])}{RST}")
             try:
@@ -6017,7 +6247,8 @@ def cmd_provider_autoscan(input_fn=input, scan_fn=None, models_fn=None):
             for r in rows:
                 _n = _dedupe_provider_name(r["suggest"])
                 _m = r["models"][0] if r["models"] else ""
-                Config.set_provider_entry(_n, api_base=r["api_base"], model=_m or None)
+                Config.set_provider_entry(_n, api_base=r["api_base"], model=_m or None,
+                                         api_key=r.get("api_key"))
                 _names.append(_n)
             _switch_main_provider(_names[0])
             try:
@@ -6035,7 +6266,8 @@ def cmd_provider_autoscan(input_fn=input, scan_fn=None, models_fn=None):
             for r in rows:
                 _n = _dedupe_provider_name(r["suggest"])
                 _m = r["models"][0] if r["models"] else ""
-                Config.set_provider_entry(_n, api_base=r["api_base"], model=_m or None)
+                Config.set_provider_entry(_n, api_base=r["api_base"], model=_m or None,
+                                         api_key=r.get("api_key"))
                 _names.append(_n)
                 print(f"  {t['bright']}+ Swarm worker: {_n} → {_api_base_short(r['api_base'])}{RST}")
             _switch_main_provider(_names[0])
@@ -6070,7 +6302,8 @@ def cmd_provider_autoscan(input_fn=input, scan_fn=None, models_fn=None):
             r = rows[pi]
             name = _dedupe_provider_name(r["suggest"])
             model = r["models"][0] if r["models"] else ""
-            Config.set_provider_entry(name, api_base=r["api_base"], model=model or None)
+            Config.set_provider_entry(name, api_base=r["api_base"], model=model or None,
+                                   api_key=r.get("api_key"))
             added.append(name)
             print(f"  {t['bright']}+ Provider added: {name} → {r['api_base']}"
                   f"{('  (model: ' + model + ')') if model else ''}{RST}")
@@ -6086,7 +6319,8 @@ def cmd_provider_autoscan(input_fn=input, scan_fn=None, models_fn=None):
                 if name in added:
                     continue
                 model = r["models"][0] if r["models"] else ""
-                Config.set_provider_entry(name, api_base=r["api_base"], model=model or None)
+                Config.set_provider_entry(name, api_base=r["api_base"], model=model or None,
+                                   api_key=r.get("api_key"))
                 added.append(name)
                 _fb.append(name)
                 print(f"  {t['bright']}+ Subagent swarm: {name} → {_api_base_short(r['api_base'])}"
@@ -6127,6 +6361,182 @@ def _short_base(url):
     return u
 
 
+_ENDPOINT_HEALTH_CACHE = {}
+
+
+def _endpoint_health(api_base, timeout=2.5):
+    """GET {base}/health, parsed as JSON when possible (cached per
+    endpoint). Strata-style AI servers self-identify here: {"status":"ok",
+    "service":"strata", "model": ..., "max_context": ...} — WITHOUT
+    requiring the API key, so a keyed local server stays recognizable
+    even while /v1/models 401s. Returns dict or None."""
+    try:
+        ck = _base_endpoint(api_base)
+    except Exception:
+        ck = api_base
+    if ck in _ENDPOINT_HEALTH_CACHE:
+        return _ENDPOINT_HEALTH_CACHE[ck]
+    health = None
+    try:
+        _base = normalize_api_base(api_base)
+        req = urllib.request.Request(f"{_base}/health",
+                                     headers={"User-Agent": "Prism32/7.9"})
+        with urlopen_with_ssl(req, timeout=timeout) as resp:
+            health = json.loads(resp.read().decode())
+        if not isinstance(health, dict):
+            health = None
+    except Exception:
+        health = None
+    _ENDPOINT_HEALTH_CACHE[ck] = health
+    return health
+
+
+def _health_looks_ai(health):
+    """True when a /health payload proves an AI inference service:
+    Strata-style ({"service": "strata", "model": ..., "loaded": true}) or
+    any health JSON naming both a model and a loaded/ok state."""
+    if not isinstance(health, dict):
+        return False
+    if health.get("service"):
+        return True
+    return bool(health.get("model")) and health.get("loaded") is True
+
+
+def _endpoint_stored_keys(api_base):
+    """Every API key configured for this exact endpoint (host:port):
+    PROVIDER_REGISTRY rows plus a fresh config.json providers read. A
+    keyed local server (Strata on :8080) validates only with its key —
+    the scanners used to probe keyless, eat the 401 and drop the box."""
+    try:
+        ep = _base_endpoint(api_base)
+    except Exception:
+        return []
+    keys = []
+
+    def _add(k):
+        if isinstance(k, str) and k.strip() and k.strip() not in keys:
+            keys.append(k.strip())
+
+    for row in PROVIDER_REGISTRY.values():
+        try:
+            if _base_endpoint(row.get("api_base") or "") == ep:
+                for k in _row_key_list(row):
+                    _add(k)
+        except Exception:
+            continue
+    try:
+        with open(Config.CONFIG_FILE, 'r', encoding='utf-8') as f:
+            _cfg_provs = (json.load(f) or {}).get("providers") or {}
+        for prow in _cfg_provs.values():
+            try:
+                if _base_endpoint((prow or {}).get("api_base") or "") == ep:
+                    for k in _as_key_list((prow or {}).get("api_key")):
+                        _add(k)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return keys
+
+
+def _http_err_code(e):
+    """HTTP status code from a urllib exception (None when not HTTP)."""
+    code = getattr(e, "code", None)
+    if isinstance(code, int):
+        return code
+    m = re.match(r"HTTP Error (\d+)", str(e) or "")
+    return int(m.group(1)) if m else None
+
+
+# ── Context-size discovery (token-speed / metrics line support) ────
+# llama.cpp: GET /props → default_generation_settings.n_ctx (verified live
+#   192.168.0.167:8082 → 200192, 192.168.0.95:8090 → same shape).
+# Ollama: GET /api/tags → models[].details.context_length (verified live
+#   127.0.0.1:11434 → 128000 for qwen2.5vl:3b).
+# Strata: /v1/models entries carry context_length / meta.n_ctx (verified
+#   live 127.0.0.1:8080 → 262144) — parsed by _ctx_from_model_entry.
+# Plain OpenAI-compatible /v1/models carries nothing → omit gracefully.
+_PROVIDER_CTX_CACHE = {}
+
+
+def _provider_ctx_probe(api_base, api_key=None, timeout=4):
+    """Provider-wide context intel, cached per endpoint after the first
+    probe (menu re-opens never refetch). Returns
+    {"server": n_or_None, "models": {model_id: n}} — best-effort, all
+    empty on any failure. Fast TCP pre-flight first: dead/unroutable
+    endpoints skip the HTTP round-trips entirely."""
+    try:
+        ck = _base_endpoint(api_base)
+    except Exception:
+        ck = api_base
+    if ck in _PROVIDER_CTX_CACHE:
+        return _PROVIDER_CTX_CACHE[ck]
+    out = {"server": None, "models": {}}
+    try:
+        _reach, _ = check_endpoint_reachable(api_base, timeout=0.5)
+        if not _reach:
+            _PROVIDER_CTX_CACHE[ck] = out
+            return out
+    except Exception:
+        _PROVIDER_CTX_CACHE[ck] = out
+        return out
+    _base = normalize_api_base(api_base)
+    h = {"User-Agent": "Prism32/7.9"}
+    _key = api_key if api_key is not None else Config.API_KEY
+    if isinstance(_key, str) and _key.strip():
+        h["Authorization"] = f"Bearer {_key.strip()}"
+    # llama.cpp /props (server-wide n_ctx; strata answers this too with a key)
+    try:
+        req = urllib.request.Request(f"{_base}/props", headers=h)
+        with urlopen_with_ssl(req, timeout=timeout) as resp:
+            props = json.loads(resp.read().decode())
+        if isinstance(props, dict):
+            dgs = props.get("default_generation_settings") or {}
+            n = dgs.get("n_ctx") if isinstance(dgs, dict) else None
+            if not (isinstance(n, int) and n > 0):
+                mm = props.get("model_metadata") or {}
+                n = mm.get("n_ctx") if isinstance(mm, dict) else None
+                if not isinstance(n, list):
+                    n = n if isinstance(n, int) and n > 0 else None
+                else:
+                    n = n[0] if n and isinstance(n[0], int) else None
+            if isinstance(n, int) and n > 0:
+                out["server"] = n
+    except Exception:
+        pass
+    # Ollama /api/tags (per-model context_length)
+    try:
+        req = urllib.request.Request(f"{_base}/api/tags", headers=h)
+        with urlopen_with_ssl(req, timeout=timeout) as resp:
+            tags = json.loads(resp.read().decode())
+        if isinstance(tags, dict) and isinstance(tags.get("models"), list):
+            for m in tags["models"]:
+                mid = (m.get("model") or m.get("name") or "").strip()
+                if not mid:
+                    continue
+                d = m.get("details") or {}
+                n = d.get("context_length")
+                if not (isinstance(n, int) and n > 0):
+                    n = (m.get("context_info") or {}).get("context_length") \
+                        if isinstance(m.get("context_info"), dict) else None
+                if isinstance(n, int) and n > 0:
+                    out["models"][mid] = n
+    except Exception:
+        pass
+    _PROVIDER_CTX_CACHE[ck] = out
+    return out
+
+
+def _fmt_ctx(n):
+    """128000 → '128K' (compact ctx tag for model lists).'' when unknown."""
+    if not (isinstance(n, int) and n > 0):
+        return ""
+    if n % 1024 == 0:
+        v = n // 1024
+        return f"{v}K" if v < 1024 else f"{v / 1024:.1f}M"
+    return str(n)
+
+
 def _validate_ai_endpoint(api_base, api_key="", timeout=4):
     """Proof-of-AI-ness for an endpoint (remote incident 2026-12-18: a
     netshare web app, a Next.js frontend, a Nextcloud box and an "AI
@@ -6136,19 +6546,50 @@ def _validate_ai_endpoint(api_base, api_key="", timeout=4):
     Cheap TCP pre-flight, then GET {base}/v1/models requiring ≥1 model
     entry in any of the shapes fetch_models_from accepts (OpenAI
     data[].id, llama.cpp / koboldcpp models[].name, ...). HTML pages,
-    404s, connection errors and empty catalogs all fail. Returns
+    404s, connection errors and empty catalogs all fail.
+
+    Keyed endpoints (Strata class, live 2026-12-21): a 401 first retries
+    every key stored for this endpoint (config.json providers /
+    registry), and a still-401 endpoint whose /health self-identifies as
+    an AI service fails with reason "needs API key" instead of "not an
+    AI server" — callers can then prompt for the key. Returns
     (ok, reason): reason is the first model id when ok, else a short
     human note.
     """
     _ok_tcp, _tcp_why = check_endpoint_reachable(api_base, timeout=min(timeout, 1.0))
     if not _ok_tcp:
         return False, f"no /v1/models (endpoint unreachable: {_tcp_why[:60]})"
+    err = None
     try:
         models = fetch_models_from(api_base, api_key or "", timeout=timeout) or []
     except Exception as e:
-        _why = str(e).split("\n")[0][:80]
-        return False, f"no /v1/models ({_why})"
+        err = e
+        models = []
+    if not models and err is not None:
+        _code = _http_err_code(err)
+        _authish = _code == 401 or _code == 403 or "unauthorized" in str(err).lower() \
+            or "authentication" in str(err).lower()
+        if _authish:
+            # Stored keys first: the endpoint may already carry a key in
+            # config.json (e.g. strata-local) that this keyless probe
+            # didn't get. One of them proving /v1/models = AI server.
+            for k in _endpoint_stored_keys(api_base):
+                if k == (api_key or "").strip():
+                    continue
+                try:
+                    models = fetch_models_from(api_base, k, timeout=timeout) or []
+                    if models:
+                        break
+                except Exception:
+                    continue
+            if not models:
+                health = _endpoint_health(api_base)
+                if _health_looks_ai(health):
+                    return False, "needs API key"
     if not models:
+        if err is not None:
+            _why = str(err).split("\n")[0][:80]
+            return False, f"no /v1/models ({_why})"
         return False, "no /v1/models (empty model list)"
     return True, (models[0].get("id") or "")
 
@@ -6158,7 +6599,11 @@ def _filter_ai_endpoints(detected, quiet=False):
     (_validate_ai_endpoint). Every dropped endpoint gets an honest skip
     note printed: `skipped 192.168.0.X:8080 — not an AI server (...)`.
     Surviving rows get the fetched first model id attached as "model" so
-    callers never need a second fetch."""
+    callers never need a second fetch.
+
+    Keyed AI servers (Strata class: /v1/models 401s, /health identifies
+    the service) survive with row["needs_key"]=True — the caller prompts
+    for the key, they never silently vanish from the swarm."""
     t = T()
     out = []
     for d in (detected or []):
@@ -6167,6 +6612,16 @@ def _filter_ai_endpoints(detected, quiet=False):
             continue
         ok, info = _validate_ai_endpoint(base, timeout=4)
         if not ok:
+            if info == "needs API key":
+                row = dict(d)
+                row["needs_key"] = True
+                health = _endpoint_health(base) or {}
+                _m = (health.get("model") or "").strip()
+                if _m:
+                    row["model"] = _m
+                row["label"] = d.get("label") or base
+                out.append(row)
+                continue
             if not quiet:
                 print(f"  {t['dim']}skipped {_short_base(base)} — "
                       f"not an AI server ({info}){RST}")
@@ -6203,7 +6658,7 @@ def _swarm_models_default(api_base):
         return []
 
 
-def _swarm_usable_providers(verify=True, skip_endpoints=None):
+def _swarm_usable_providers(verify=True, skip_endpoints=None, key_prompt_fn=None):
     """Providers that can actually serve a swarm right now: the active
     provider, every user-configured entry (config.json providers section
     with a base plus a model or a key), and keyed registry rows (cloud
@@ -6219,7 +6674,14 @@ def _swarm_usable_providers(verify=True, skip_endpoints=None):
     explicitly — but a failed check still prints a warning. Pass
     verify=False for the fast no-HTTP path (/sam pool). skip_endpoints
     (host, port) tuples spare providers the scan already proved — their
-    endpoints were validated by the scan itself."""
+    endpoints were validated by the scan itself.
+
+    key_prompt_fn(name, base) — optional; when a configured provider
+    answers "needs API key" (Strata-class keyed server), it is asked for
+    the key. Returning a non-empty key stores it
+    (Config.set_provider_entry) and re-validates, so the provider joins
+    the swarm instead of being dropped. None keeps the old drop-with-
+    note behavior."""
     t = T()
     _skip = set(skip_endpoints or [])
     out = []
@@ -6233,7 +6695,14 @@ def _swarm_usable_providers(verify=True, skip_endpoints=None):
         _keys = _row_key_list(_reg_row)
         if not _keys:
             _keys = [(_reg_row.get("api_key") or "").strip()]
-        return _validate_ai_endpoint(base, _keys[0] if _keys and _keys[0] else "", timeout=4)
+        _ok, _why = _validate_ai_endpoint(base, _keys[0] if _keys and _keys[0] else "",
+                                          timeout=4)
+        if not _ok and _why == "needs API key" and key_prompt_fn is not None:
+            _k = key_prompt_fn(name, base)
+            if _k:
+                Config.set_provider_entry(name, api_key=_k)
+                _ok, _why = _validate_ai_endpoint(base, _k, timeout=4)
+        return _ok, _why
 
     _active = (Config.PROVIDER or "").strip()
     if _active and _active in PROVIDER_REGISTRY \
@@ -6261,8 +6730,12 @@ def _swarm_usable_providers(verify=True, skip_endpoints=None):
             if verify:
                 _ok, _why = _check(pname, prow["api_base"])
                 if not _ok:
-                    print(f"  {t['dim']}skipped {pname} — not an AI server "
-                          f"({_why}){RST}")
+                    if _why == "needs API key":
+                        print(f"  {t['dim']}skipped {pname} — needs an API key "
+                              f"(add one: /provider key {pname} <key>){RST}")
+                    else:
+                        print(f"  {t['dim']}skipped {pname} — not an AI server "
+                              f"({_why}){RST}")
                     continue
             out.append(pname)
     for pname in sorted(PROVIDER_REGISTRY):
@@ -6273,8 +6746,12 @@ def _swarm_usable_providers(verify=True, skip_endpoints=None):
             if verify:
                 _ok, _why = _check(pname, row["api_base"])
                 if not _ok:
-                    print(f"  {t['dim']}skipped {pname} — not an AI server "
-                          f"({_why}){RST}")
+                    if _why == "needs API key":
+                        print(f"  {t['dim']}skipped {pname} — needs an API key "
+                              f"(add one: /provider key {pname} <key>){RST}")
+                    else:
+                        print(f"  {t['dim']}skipped {pname} — not an AI server "
+                              f"({_why}){RST}")
                     continue
             out.append(pname)
     return out
@@ -6435,15 +6912,275 @@ def _swarm_reset():
     return [main] if main else []
 
 
+def _factory_provider_needs_key(name):
+    """True for factory cloud providers that require an API key we don't
+    hold (https base, not a local-server template, no stored key). Used
+    for the honest 'stays out of the pool' note in /swarm — these are
+    never auto-polled (a keyless cloud endpoint only burns timeouts)."""
+    if name not in _BUILTIN_PROVIDER_DEFAULTS:
+        return False
+    row = PROVIDER_REGISTRY.get(name) or {}
+    base = (row.get("api_base") or "").strip()
+    if not base.startswith("https://"):
+        return False
+    if any(k in name for k in ("local", "llamacpp", "ollama", "custom")):
+        return False
+    return not _row_key_list(row)
+
+
+# ── Checklist picker ([X] boxes — shared by /swarm and /sam) ───────
+# Space toggles [X]/[ ], arrows move, Enter confirms, Esc cancels,
+# a = check all, n = check none. Python 3.7-compatible, no external
+# deps: raw tty keys via termios when interactive; scripted lines
+# (each line = whitespace-separated key tokens) otherwise, so tests
+# and pipes drive the exact same state machine.
+
+def _checklist_scripted_keys(line):
+    """Parse one scripted line into key events: 'down space enter',
+    'a', '', '2 space'... Empty line = Enter."""
+    toks = (line or "").split()
+    if not toks:
+        return ["enter"]
+    out = []
+    for tok in toks:
+        low = tok.lower()
+        if low in ("space", "sp", "x", "toggle"):
+            out.append("space")
+        elif low in ("up", "k", "u"):
+            out.append("up")
+        elif low in ("down", "j", "d"):
+            out.append("down")
+        elif low in ("enter", "return", "ok"):
+            out.append("enter")
+        elif low in ("esc", "escape", "q", "quit", "cancel"):
+            out.append("esc")
+        elif low in ("a", "all"):
+            out.append("a")
+        elif low in ("n", "none", "c", "clear"):
+            out.append("n")
+        elif low.isdigit():
+            out.append("num%s" % low)
+        # unknown tokens are ignored (forward-compat)
+    return out or ["enter"]
+
+
+def _checklist_read_key_tty():
+    """One raw keypress from a cbreak tty: 'up'/'down'/'space'/'enter'/
+    'esc'/'a'/'n'/'q'/digits. Returns None for swallowed bytes (arrow
+    tails). Raises KeyboardInterrupt on Ctrl-C. Caller owns termios."""
+    fd = sys.stdin.fileno()
+    ch = os.read(fd, 1)
+    if ch == b'\x1b':
+        if select is None:
+            return "esc"
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if not r:
+            return "esc"
+        nxt = os.read(fd, 1)
+        if nxt == b'[' or nxt == b'O':
+            fin = os.read(fd, 1)
+            return {"A": "up", "B": "down"}.get(fin and fin.decode("ascii", "ignore"), "")
+        return None  # lone ESC + tail that isn't an arrow — swallow
+    if ch in (b'\r', b'\n'):
+        return "enter"
+    if ch == b' ':
+        return "space"
+    if ch == b'\x7f':
+        return None
+    if ch == b'\x03':
+        raise KeyboardInterrupt
+    try:
+        c = ch.decode("utf-8", "ignore")
+    except Exception:
+        return None
+    return c if c and c.isprintable() else None
+
+
+def checklist_pick(title, rows, checked=None, multi=True, input_fn=input,
+                   allow_empty=True, footer_extra="", max_visible=None):
+    """Interactive [X] checklist. rows: list of dicts
+    {"label", "mid", "right"} (any may be "") or plain strings.
+
+    multi=True  → Space toggles rows independently (a=all, n=none)
+    multi=False → radio: Space moves the single [X] to the cursor row
+
+    Returns (ok, [checked row indices]) — ok=False when cancelled
+    (Esc/q/Ctrl-C). Empty selection returns ok=True with [] when
+    allow_empty, else re-prompts."""
+    t = T()
+    n = len(rows)
+    if n == 0:
+        return True, []
+    # normalize rows + column widths
+    norm = []
+    for r in rows:
+        if isinstance(r, dict):
+            norm.append((str(r.get("label") or ""), str(r.get("mid") or ""),
+                         str(r.get("right") or "")))
+        else:
+            norm.append((str(r), "", ""))
+    lw = min(20, max(len(a) for a, _, _ in norm)) if n else 0
+    mw = min(28, max(len(b) for _, b, _ in norm) or 0) if n else 0
+
+    if checked is None:
+        # default: multi-select starts with everything checked (the
+        # swarm "all endpoints join" behavior); single-select starts on
+        # the first row.
+        sel = set(range(n)) if multi else {0}
+    else:
+        sel = {i for i in checked if 0 <= i < n}
+    if not multi and not sel:
+        sel = {0}
+    cur = min(sel) if sel else 0
+
+    # visible window (long lists scroll; footer + title stay put)
+    try:
+        _h = shutil.get_terminal_size((80, 24)).lines
+    except Exception:
+        _h = 24
+    vis = max_visible or max(6, _h - 8)
+    top = 0
+
+    def _keysrc():
+        """Yield key events: raw tty keys or scripted lines."""
+        # Raw mode only for the REAL interactive input on a real tty —
+        # injected input_fns (tests, /provider menu plumbing, pipes)
+        # drive the same state machine with scripted lines instead.
+        if sys.stdin.isatty() and input_fn is input:
+            import termios
+            import tty as _tty
+            fd = sys.stdin.fileno()
+            saved = None
+            try:
+                saved = termios.tcgetattr(fd)
+                try:
+                    _tty.setcbreak(fd)
+                except Exception:
+                    new = termios.tcgetattr(fd)
+                    new[3] = new[3] & ~(termios.ECHO | termios.ICANON)
+                    new[6][termios.VMIN] = 1
+                    new[6][termios.VTIME] = 0
+                    termios.tcsetattr(fd, termios.TCSADRAIN, new)
+                while True:
+                    k = _checklist_read_key_tty()
+                    if k is not None:
+                        yield k
+            finally:
+                if saved is not None:
+                    try:
+                        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+                    except Exception:
+                        pass
+        else:
+            while True:
+                try:
+                    line = input_fn(rl_prompt(f" {t['bright']}{title[:24]}{RST}"
+                                              f" {t['primary']}>{RST} "))
+                except (EOFError, KeyboardInterrupt, StopIteration):
+                    print()
+                    yield "esc"
+                    return
+                for k in _checklist_scripted_keys(line):
+                    yield k
+
+    printed_lines = 0
+
+    def _draw(hint=""):
+        nonlocal printed_lines, top
+        # window follows the cursor
+        if cur < top:
+            top = cur
+        if cur >= top + vis:
+            top = cur - vis + 1
+        top = max(0, min(top, max(0, n - vis)))
+        buf = []
+        buf.append(f"  {t['bright']}{title}{RST}")
+        for i in range(top, min(n, top + vis)):
+            mark = "X" if i in sel else " "
+            gut = ">" if i == cur else " "
+            a, b, c = norm[i]
+            row = f"  {gut}{t['primary']}[{mark}]{RST} {a:<{lw}}"
+            if mw:
+                row += f" {b:<{mw}}"
+            if c:
+                row += f" {t['dim']}({c}){RST}"
+            if i == cur:
+                row = f"  {t['bright']}>{RST}{t['primary']}[{mark}]{RST} {t['bright']}{a:<{lw}}{RST}" \
+                      + (f" {t['bright']}{b:<{mw}}{RST}" if mw else "") \
+                      + (f" {t['dim']}({c}){RST}" if c else "")
+            buf.append(row)
+        if n > vis:
+            buf.append(f"  {t['dim']}… rows {top + 1}-{min(n, top + vis)} of {n}{RST}")
+        cnt = f"{len(sel)} checked  ·  " if multi else ""
+        footer = f"      {t['dim']}↑↓ move · Space toggle · Enter confirm · a all · n none{RST}"
+        if footer_extra:
+            footer += f" {t['dim']}· {footer_extra}{RST}"
+        buf.append(footer.replace("n none", cnt + "n none") if cnt else footer)
+        if hint:
+            buf.append(f"      {t['warn']}{hint}{RST}")
+        # redraw in place when the terminal can do it, else append
+        use_ansi = ansi_enabled() and sys.stdout.isatty()
+        with stdout_lock:
+            if use_ansi and printed_lines:
+                sys.stdout.write("\x1b[%dA" % printed_lines)
+                for _ in buf:
+                    sys.stdout.write("\x1b[K" + _ + "\n")
+            else:
+                for ln in buf:
+                    print(ln)
+            sys.stdout.flush()
+        printed_lines = len(buf)
+
+    _src = _keysrc()
+    try:
+        _draw()
+        for k in _src:
+            if k == "up":
+                cur = (cur - 1) % n
+            elif k == "down":
+                cur = (cur + 1) % n
+            elif k.startswith("num") and k[3:].isdigit():
+                j = top + int(k[3:]) - 1
+                if top <= j < min(n, top + vis):
+                    cur = j
+            elif k == "space":
+                if multi:
+                    if cur in sel:
+                        sel.discard(cur)
+                    else:
+                        sel.add(cur)
+                else:
+                    sel = {cur}
+            elif k == "a" and multi:
+                sel = set(range(n))
+            elif k == "n" and multi:
+                sel = set()
+            elif k == "enter":
+                if not sel and not allow_empty:
+                    _draw(hint="check at least one (Space)")
+                    continue
+                return True, sorted(sel)
+            elif k == "esc":
+                return False, []
+            # any other key: redraw (no-op state change, keeps loop simple)
+            _draw()
+    except KeyboardInterrupt:
+        print()
+        return False, []
+    return False, []
+
+
 def cmd_swarm(args_str="", input_fn=input, scan_fn=None, models_fn=None):
     """/swarm — one command that sets up the entire provider swarm.
 
     Auto-scans local + LAN endpoints, merges every already-configured
-    (or keyed) provider, asks AT MOST ONE question — which endpoint is
-    the main agent — then wires the rest as the subagent pool +
-    fallback chain and prints the resulting lineup with colors.
+    (or keyed) provider, prompts for missing API keys on keyed servers
+    (Strata-class: /v1/models 401s until the key lands), then asks TWO
+    checklist questions — (a) which provider+model is the main agent,
+    (b) which providers form the subagent pool — and wires the pool +
+    fallback chain, printing the resulting lineup with colors.
 
-        /swarm                    full auto: scan → add all → pick main
+        /swarm                    full auto: scan → keys → checklists
         /swarm status             show the current lineup
         /swarm main <name>        change which provider is the main agent
         /swarm add <name>         add one more provider to the swarm
@@ -6488,6 +7225,19 @@ def cmd_swarm(args_str="", input_fn=input, scan_fn=None, models_fn=None):
     scan = scan_fn or _swarm_scan_default
     models_of = models_fn or _swarm_models_default
 
+    def _key_prompt(name, base):
+        """Bug 5: keyed servers must become selectable — prompt for the
+        missing key BEFORE the checklists. Enter/skip keeps the provider
+        out of the pool with a note."""
+        try:
+            _k = input_fn(rl_prompt(
+                f"  Provider {t['bright']}{name}{RST} needs an API key — "
+                f"paste it {t['dim']}(Enter=skip){RST}: ")).strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return ""
+        return _k
+
     print(f"\n  {t['bright']}Swarm setup{RST} {t['dim']}— scanning local + LAN endpoints,"
           f" then merging configured providers...{RST}")
     try:
@@ -6506,7 +7256,8 @@ def cmd_swarm(args_str="", input_fn=input, scan_fn=None, models_fn=None):
     # scan already returns were validated by it — don't re-probe them.
     _scan_eps = {_base_endpoint((d.get("api_base") or "").strip())
                  for d in found if (d.get("api_base") or "").strip()}
-    _configured_usable = _swarm_usable_providers(skip_endpoints=_scan_eps)
+    _configured_usable = _swarm_usable_providers(skip_endpoints=_scan_eps,
+                                                  key_prompt_fn=_key_prompt)
     rows = []          # {"name","base","model","label","scanned"}
     seen_ep = set()
     scanned_any = False
@@ -6525,30 +7276,89 @@ def cmd_swarm(args_str="", input_fn=input, scan_fn=None, models_fn=None):
         # swarm as dead workers). Rows pre-validated by the default scan
         # carry their fetched model id; injected scans fetch here.
         _scan_model = (d.get("model") or "").strip() if isinstance(d, dict) else ""
-        if _scan_model:
+        needs_key = bool(d.get("needs_key"))
+        if _scan_model and not needs_key:
             ms = [_scan_model]
         else:
             try:
                 ms = list(models_of(base) or [])
             except Exception:
                 ms = []
-        if not ms:
+        if not ms and not needs_key:
+            # Strata-class keyed server? /health identifies the service
+            # without a key — keep it as a needs-key candidate instead of
+            # silently dropping a perfectly good swarm worker.
+            health = _endpoint_health(base)
+            if _health_looks_ai(health):
+                needs_key = True
+                _m = (health.get("model") or "").strip()
+                if _m:
+                    ms = [_m]
+        if not ms and not needs_key:
             print(f"  {t['dim']}skipped {_short_base(base)} — not an AI server "
                   f"(no /v1/models){RST}")
             continue
         # Reuse the provider name when this endpoint is already configured
         # (one box = one provider; never list llamacpp AND llamacpp2).
+        # Exact api_base matches (with /v1) beat bare host:port matches —
+        # a keyed strata-local entry must not be shadowed by the factory
+        # "local" row pointing at the same port.
         name = None
         for pn, prow in PROVIDER_REGISTRY.items():
-            if _base_endpoint(prow.get("api_base") or "") == ep:
+            if (prow.get("api_base") or "").strip() == base:
                 name = pn
                 break
-        if name:
-            model = ((PROVIDER_REGISTRY.get(name) or {}).get("model") or "").strip() or ms[0]
-        else:
+        if not name:
+            for pn, prow in PROVIDER_REGISTRY.items():
+                if _base_endpoint(prow.get("api_base") or "") == ep:
+                    name = pn
+                    break
+        if not name:
             name = _dedupe_provider_name(d.get("suggest") or "server")
+        keyed_now = ""
+        if needs_key:
+            # Bug 5: prompt BEFORE the checklist so the keyed server
+            # becomes a selectable row (Enter=skip keeps it out, noted).
+            keyed_now = _key_prompt(name, base)
+            if not keyed_now:
+                print(f"  {t['dim']}skipped {name} — no API key "
+                      f"(add one later: /provider key {name} <key>){RST}")
+                continue
+            try:
+                _fetched = [m["id"] for m in fetch_models_from(base, keyed_now,
+                                                                timeout=6)]
+                if _fetched:
+                    ms = _fetched
+            except Exception:
+                pass
+            if not ms:
+                print(f"  {t['dim']}skipped {name} — key did not unlock "
+                      f"/v1/models{RST}")
+                continue
+        if name:
+            model = ((PROVIDER_REGISTRY.get(name) or {}).get("model") or "").strip()
+            if keyed_now or not model:
+                model = ms[0]
+            elif model not in ms:
+                # Registry model differs from the fetched first id: either
+                # the user picked a non-first model, or the box CHANGED what
+                # it serves (a llama.cpp slot swapped for a strata server —
+                # the config's old id now 404s). One targeted fetch of the
+                # full catalog decides; a genuinely-gone id is refreshed.
+                _full = []
+                try:
+                    _ks = _endpoint_stored_keys(base)
+                    _full = [m["id"] for m in
+                             fetch_models_from(base, _ks[0] if _ks else "",
+                                               timeout=6)] or ms
+                except Exception:
+                    _full = ms
+                if model not in _full:
+                    model = _full[0] if _full else ms[0]
+        else:
             model = ms[0]
-        Config.set_provider_entry(name, api_base=base, model=model or None)
+        Config.set_provider_entry(name, api_base=base, model=model or None,
+                                  api_key=keyed_now or None)
         rows.append({"name": name, "base": base, "model": model,
                      "label": d.get("label") or base, "scanned": True})
     for pname in _configured_usable:
@@ -6567,37 +7377,55 @@ def cmd_swarm(args_str="", input_fn=input, scan_fn=None, models_fn=None):
               f" or run {t['bright']}/setup{RST}{t['dim']} for a cloud provider — then /swarm again.{RST}")
         return []
 
-    # ONE question at most: which endpoint is the main agent.
+    # Keyed factory providers the user never gave a key: they stay out of
+    # the pool (prompting for a dozen clouds nobody uses would be noise)
+    # — but say so, with the fix command.
+    _missing_keyed = [pn for pn in sorted(PROVIDER_REGISTRY)
+                      if _factory_provider_needs_key(pn)
+                      and pn not in {r["name"] for r in rows}]
+    if _missing_keyed:
+        print(f"  {t['dim']}keyed cloud providers stay out of the pool (no key): "
+              f"{', '.join(_missing_keyed)}{RST}")
+        print(f"  {t['dim']}add one with /provider key <name> <key>, then /swarm again{RST}")
+
+    # ── Checklist (a): the main agent (single [X] pick) ──
     if len(rows) == 1:
         pick = 0
     else:
-        print(f"\n  {t['bright']}Swarm candidates:{RST}")
-        for i, r in enumerate(rows, 1):
-            _src = "scanned" if r["scanned"] else "configured"
-            _m = f"  {t['dim']}model: {r['model']}{RST}" if r["model"] else ""
-            print(f"   {t['primary']}{i}.{RST} {t['bright']}{r['name']}{RST}"
-                  f" {t['dim']}({_src}) {_short_base(r['base'])}{_m}{RST}")
         # Default: the first scanned endpoint (locals come first); with no
         # scan hits, keep the current provider if it is on the list.
-        _default = 1
+        _default = 0
         if not scanned_any:
-            for i, r in enumerate(rows, 1):
+            for i, r in enumerate(rows):
                 if r["name"] == (Config.PROVIDER or "").strip():
                     _default = i
                     break
-        try:
-            _sel = input_fn(rl_prompt(
-                f"  Main agent? [1-{len(rows)}, Enter={_default}]: ")).strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
+        _ok, _sel = checklist_pick(
+            "Select main provider + model:",
+            [{"label": r["name"], "mid": r["model"] or "",
+              "right": _short_base(r["base"])} for r in rows],
+            multi=False, checked=[_default], input_fn=input_fn,
+            allow_empty=False, footer_extra="Esc cancel")
+        if not _ok or not _sel:
+            print(f"  {t['dim']}Cancelled — nothing changed.{RST}")
             return []
-        if _sel.isdigit() and 1 <= int(_sel) <= len(rows):
-            pick = int(_sel) - 1
-        else:
-            pick = _default - 1
+        pick = _sel[0]
 
     main_row = rows[pick]
     workers = [r for i, r in enumerate(rows) if i != pick]
+
+    # ── Checklist (b): the subagent pool (multi-select [X] boxes) ──
+    if workers:
+        _ok2, _sel2 = checklist_pick(
+            "Select subagent models:",
+            [{"label": r["name"], "mid": r["model"] or "",
+              "right": _short_base(r["base"])} for r in workers],
+            multi=True, checked=list(range(len(workers))), input_fn=input_fn,
+            footer_extra="Esc cancel")
+        if not _ok2:
+            print(f"  {t['dim']}Cancelled — nothing changed.{RST}")
+            return []
+        workers = [workers[i] for i in _sel2]
 
     # Wire the main agent through the same machinery /model and
     # /provider use share (base + key + model in one call).
@@ -6605,14 +7433,52 @@ def cmd_swarm(args_str="", input_fn=input, scan_fn=None, models_fn=None):
         _switch_main_provider(main_row["name"])
 
     # Everything else: subagent pool + fallback chain, saved in one pass.
+    # Provider max_ctx (context size discovered from /props, /api/tags or
+    # the models catalog — cached) persists with each entry so the
+    # token-speed metrics line and trim budgets can read it. Probes run
+    # in parallel — a 20-box LAN swarm must not serialize them.
+    def _ctx_of(base):
+        try:
+            _pc = _provider_ctx_probe(base) or {}
+            _mx = _pc.get("server") or 0
+            for _v in (_pc.get("models") or {}).values():
+                _mx = max(_mx, _v or 0)
+            return _mx or None
+        except Exception:
+            return None
+    _ctx_bases = [r["base"] for r in workers] + [main_row["base"]]
+    # Daemon threads + a 3s join deadline: a slow/dead endpoint (or a
+    # synthetic test domain) must not stall the whole swarm setup; the
+    # stragglers finish into the ctx cache in the background.
+    _ctx_res = {}
+    _ctx_threads = []
+    for _b in _ctx_bases:
+        def _probe(bb=_b):
+            _ctx_res[bb] = _ctx_of(bb)
+        _th = threading.Thread(target=_probe, daemon=True)
+        _th.start()
+        _ctx_threads.append(_th)
+    _deadline = time.time() + 3.0
+    for _th in _ctx_threads:
+        _th.join(max(0.0, _deadline - time.time()))
+    _ctx_map = {b: _ctx_res.get(b) for b in _ctx_bases}
     for r in workers:
-        Config.set_provider_entry(r["name"], api_base=r["base"], model=r["model"] or None)
+        Config.set_provider_entry(r["name"], api_base=r["base"], model=r["model"] or None,
+                                  max_ctx=_ctx_map.get(r["base"]))
+    _main_ctx = None
+    try:
+        _main_ctx = (PROVIDER_REGISTRY.get(main_row["name"]) or {}).get("max_ctx")
+    except Exception:
+        pass
+    if not _main_ctx:
+        Config.set_provider_entry(main_row["name"],
+                                  max_ctx=_ctx_map.get(main_row["base"]))
     members = [main_row["name"]] + [r["name"] for r in workers]
     try:
         Config.SUBAGENT_FALLBACKS = [r["name"] for r in workers]
         if _clear_subagent_slot_for_pool():
-            print(f"  {t['dim']}cleared the single subagent slot — subagents start on "
-                  f"{main_row['name']} and route across the pool (was pinned to one "
+            print(f"  {t['dim']}cleared the single subagent slot — subagents "
+                  f"round-robin across the pool (was pinned to one "
                   f"provider/model){RST}")
         Config.save_config()
     except Exception:
@@ -6975,7 +7841,8 @@ def read_footer_input(status_bar):
     # arrow keys (readline history) and Escape — the session panel switch
     # is dead exactly when the operator needs it (user report 2026-12).
     # Take over the keyboard with the interjection line editor instead:
-    # Left/Right flips the full session panel, Escape returns to main.
+    # Left/Right flips the full session panel; Escape keeps its classic
+    # meaning (cancel) and never changes the view.
     if _can_cancel_foreground_input() and len(viewable_sessions()) > 1:
         return _read_input_raw_while_swarm()
     if not _footer_reserved:
@@ -7014,11 +7881,11 @@ def _read_input_raw_while_swarm():
     """REPL input while subagents are running (raw key takeover).
 
     The interjection line editor drives the prompt so Left/Right can flip
-    the full session panel and Escape can return to the main view while
-    the swarm works in the background. Enter submits the typed line to
-    the REPL exactly like a normal prompt line; Escape aborts the line
-    (and is never a lingering agent-cancel here — nothing is executing
-    on this thread)."""
+    the full session panel while the swarm works in the background.
+    Enter submits the typed line to the REPL exactly like a normal prompt
+    line; Escape aborts the line (and is never a lingering agent-cancel
+    here — nothing is executing on this thread) and does NOT change the
+    viewed session — getting back to main is Left all the way to tab 1."""
     global _INTERJECTION_BUF, _INTERJECTION_CURSOR, _INTERJECTION_HAS_TYPED, _INTERJECTION_RESULT
     _interjection_start()
     try:
@@ -7224,6 +8091,58 @@ def _seed_subagent_fallbacks(primary):
     auto-derived keyed alternates."""
     return _fallback_chain(primary) or _default_subagent_fallbacks(primary)
 
+
+# ── Swarm pool round-robin (Bug 2, live report 2026-12-21) ────────
+# "/swarm didn't route subagents to other endpoints": every subagent
+# STARTED on the main provider — the pool was only consulted on failure.
+# Pool-mode subagents now claim rotation slots across the FULL pool
+# ([main] + fallbacks): the first subagent starts on the main provider,
+# the second on the first worker, the third on the next, ... spreading
+# load across endpoints from the very first step and keeping failover
+# (the rest of the pool remains each run's fallback chain).
+_subagent_pool_lock = threading.Lock()
+_SUBAGENT_ROTATION = {"pool": [], "n": 0}
+
+
+def _subagent_rotation_pool():
+    """The full swarm pool subagents round-robin over: main provider
+    first, then Config.SUBAGENT_FALLBACKS (deduped, registry-known)."""
+    out = []
+    for n in [(Config.PROVIDER or "").strip()] + list(Config.SUBAGENT_FALLBACKS or []):
+        if n and n in PROVIDER_REGISTRY and n not in out:
+            out.append(n)
+    return out
+
+
+def _reset_subagent_rotation():
+    """Reset the round-robin cursor (pool re-wired by /swarm, tests)."""
+    with _subagent_pool_lock:
+        _SUBAGENT_ROTATION["pool"] = []
+        _SUBAGENT_ROTATION["n"] = 0
+
+
+def _claim_subagent_pool_slot():
+    """Next rotation slot for a pool-mode subagent. Returns
+    (start_provider, fallback_chain) — the pool rotated to this claim's
+    position — or None when no pool is registered (single-provider
+    mode keeps the classic start-on-main behavior)."""
+    with _subagent_pool_lock:
+        pool = _subagent_rotation_pool()
+        if not pool or len(pool) < 2:
+            if not pool:
+                return None
+            # single-member pool: everything starts (and stays) there
+            _SUBAGENT_ROTATION["pool"] = pool
+            return pool[0], []
+        if _SUBAGENT_ROTATION["pool"] != pool:
+            # fresh pool composition (a /swarm re-run): restart rotation
+            _SUBAGENT_ROTATION["pool"] = list(pool)
+            _SUBAGENT_ROTATION["n"] = 0
+        i = _SUBAGENT_ROTATION["n"] % len(pool)
+        _SUBAGENT_ROTATION["n"] += 1
+    ordered = pool[i:] + pool[:i]   # this run's failover order
+    return ordered[0], ordered[1:]
+
 def _ai_failure_kind(resp):
     """Classify an ask_ai result for the agent loops.
     Returns 'empty' for no response, 'auth' for wrong/missing key (401)
@@ -7274,7 +8193,10 @@ def _interjection_start():
     _INTERJECTION_ESCAPE = False
     _INTERJECTION_ESCAPE_BUF = ""
     _INTERJECTION_ESC_AT = 0.0
-    _INTERJECTION_ESC_RESOLVED_AT = 0.0
+    # _INTERJECTION_ESC_RESOLVED_AT survives restarts on purpose: the
+    # orphan-tail grace must span reader teardown/start transitions
+    # (see _interjection_stop) so a late [C/[D tail is never typed as
+    # junk in the next reader session.
     _INTERJECTION_HISTORY_IDX = -1
     _INTERJECTION_SAVED_BUF = ""
     if sys.platform == 'win32':
@@ -7304,8 +8226,34 @@ def _interjection_start():
         _INTERJECTION_ACTIVE = False
         _INTERJECTION_DEPTH = 0
 
+def _drain_raw_stdin(max_reads=64):
+    """Discard unread keystrokes from the raw terminal input queue.
+
+    Reader-teardown hygiene (user report 2026-12: arrows echoed literally
+    as ``^[[D^[[C`` after some panel navigation): keystrokes pressed in
+    the instant of a phase transition used to survive teardown — echoed
+    literally during the cooked-mode gap before the next reader started,
+    or leaked into the next mode's line buffer as junk (the ``[D`` tail
+    of a split arrow typed as text). Drained here while the terminal is
+    STILL in cbreak (echo off), so the bytes vanish silently."""
+    if select is None:
+        return
+    try:
+        fd = sys.stdin.fileno()
+    except Exception:
+        return
+    for _ in range(max_reads):
+        try:
+            if not select.select([fd], [], [], 0)[0]:
+                return
+            data = os.read(fd, 4096)
+            if not data:
+                return
+        except Exception:
+            return
+
 def _interjection_stop():
-    global _INTERJECTION_ACTIVE, _INTERJECTION_DEPTH, _INTERJECTION_BUF, _INTERJECTION_CURSOR, _INTERJECTION_RESULT, _SAVED_TERMIOS, _INTERJECTION_HAS_TYPED, _INTERJECTION_ESCAPE, _INTERJECTION_ESCAPE_BUF, _INTERJECTION_HISTORY_IDX, _INTERJECTION_SAVED_BUF, _INTERJECTION_ESC_AT, _INTERJECTION_ESC_RESOLVED_AT
+    global _INTERJECTION_ACTIVE, _INTERJECTION_DEPTH, _INTERJECTION_BUF, _INTERJECTION_CURSOR, _INTERJECTION_RESULT, _SAVED_TERMIOS, _INTERJECTION_HAS_TYPED, _INTERJECTION_ESCAPE, _INTERJECTION_ESCAPE_BUF, _INTERJECTION_HISTORY_IDX, _INTERJECTION_SAVED_BUF, _INTERJECTION_ESC_AT
     # Bugsweep A4: only the outermost owner tears down — a nested stop
     # (run_cmd's finally inside a run_cancelable_blocking owner) just
     # releases its claim and leaves the reader + termios alone.
@@ -7320,13 +8268,25 @@ def _interjection_stop():
     _INTERJECTION_ESCAPE = False
     _INTERJECTION_ESCAPE_BUF = ""
     _INTERJECTION_ESC_AT = 0.0
-    _INTERJECTION_ESC_RESOLVED_AT = 0.0
+    # NOTE: _INTERJECTION_ESC_RESOLVED_AT deliberately SURVIVES teardown.
+    # The orphan-tail grace (_CSI_TAIL_RE) must span reader restarts: a
+    # split arrow whose lone ESC resolved right at teardown can still be
+    # chased by its late [C/[D tail in the NEXT reader session — without
+    # the surviving timestamp that tail is typed as junk text.
     _INTERJECTION_HISTORY_IDX = -1
     _INTERJECTION_SAVED_BUF = ""
     # Always restore cooked mode in finally — a raised teardown must never
     # leave the terminal in raw/cbreak (echo dead, canonical mode off).
     try:
         if _SAVED_TERMIOS is not None:
+            # Drain queued keystrokes BEFORE restoring cooked mode: in
+            # cbreak nothing echoes, so in-flight arrow bytes at the phase
+            # boundary are discarded instead of echoing as ^[[D in the
+            # cooked gap (Bug 1: "arrows stop cycling and echo literally").
+            try:
+                _drain_raw_stdin()
+            except Exception:
+                pass
             try:
                 import termios
                 termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, _SAVED_TERMIOS)
@@ -7343,15 +8303,11 @@ def _interjection_stop():
 def _escape_key_action():
     """Bare Escape handler for the raw key reader.
 
-    Session-browsing contract (user report 2026-12): while the operator is
-    watching a subagent panel, Escape returns to the MAIN view — it must
-    not kill the swarm just because someone was flipping panels. From the
-    main view Escape keeps its classic meaning: cancel the running agent."""
-    global _VIEWED_SESSION
-    if viewed_session() != "main":
-        _VIEWED_SESSION = "main"
-        draw_session_panel("main")
-        return None
+    Escape ALWAYS means cancel-the-running-agent (its classic meaning) —
+    user report 2026-12: "esc to main menu didn't work and stopped agent,
+    don't have esc to main view just go all the way left with cursor".
+    Escape must never change the VIEW; getting back to the main view is
+    Left arrows only (cycle stops at tab 1, no wrap)."""
     return request_agent_cancel()
 
 def _interjection_poll():
@@ -7427,8 +8383,9 @@ def _interjection_poll():
                         _INTERJECTION_ESCAPE = False
                         _INTERJECTION_ESCAPE_BUF = ""
                         # Re-process this char through the main chain below
-                    # Second Escape = back to main view from a subagent
-                    # panel, or cancel (double-Esc) from the main view.
+                    # Second Escape inside a sequence = double-press: the
+                    # same cancel action as any other Escape (it never
+                    # changes the viewed session — Bug 4).
                     elif b == 0x1b:
                         _INTERJECTION_ESCAPE = False
                         _INTERJECTION_ESCAPE_BUF = ""
@@ -7675,7 +8632,12 @@ def subagent_color_name(sid):
     return ""
 
 def viewable_sessions():
-    """The browsable sessions: main agent first, then all ACTIVE subagents."""
+    """The session ring: main agent first, then every REGISTERED subagent
+    (running AND finished). Finished panels stay in the ring until the
+    1h reaper drops them — the operator keeps watching a completed agent's
+    result (tmux-tab semantics) and Left/Right can still move past it.
+    Sticky-view contract (user report 2026-12): the view must never snap
+    back to main just because the viewed agent finished."""
     sessions = ["main"]
     try:
         with _subagent_lock:
@@ -7684,26 +8646,39 @@ def viewable_sessions():
         items = []
     for sid, sa in items:
         try:
-            if not sa.done:
-                sessions.append(sid)
+            sessions.append(sid)
         except Exception:
             continue
     return sessions
 
 def viewed_session():
-    """The session currently being viewed ("main" or a subagent id). Snaps
-    back to "main" when the viewed subagent finishes/reaps — the view must
-    never dangle on a session that is no longer viewable."""
+    """The session currently being viewed ("main" or a subagent id).
+
+    STICKY (user report 2026-12: "when the agents do something it
+    switched back to main agent view"): the view survives the agent
+    finishing/posting output — only the operator's Left/Right changes it.
+    Falls back to "main" solely when the viewed session is truly gone
+    from the registry (reaped), so the panel never dangles on a session
+    that no longer exists."""
     global _VIEWED_SESSION
-    sessions = viewable_sessions()
-    if _VIEWED_SESSION not in sessions:
-        _VIEWED_SESSION = "main"
+    if _VIEWED_SESSION != "main":
+        try:
+            with _subagent_lock:
+                present = _VIEWED_SESSION in _SUBAGENTS
+        except Exception:
+            present = False
+        if not present:
+            _VIEWED_SESSION = "main"
     return _VIEWED_SESSION
 
 def cycle_viewed_session(direction=1):
-    """Left/Right handler: cycle main agent + active subagent sessions.
-    Returns the new viewed session id, or None when there is nothing to
-    browse (no active subagents — a lone session cannot be cycled)."""
+    """Left/Right handler: cycle main agent + registered subagent sessions.
+
+    NO WRAP (user report 2026-12: "just go all the way left with cursor"):
+    Left stops at tab 1 (main), Right stops at the last tab — getting back
+    to MAIN is pressing Left repeatedly. Returns the new viewed session
+    id, or None when there is nothing to browse (lone session) or the
+    edge clamped the move (no redraw on a no-op)."""
     global _VIEWED_SESSION
     sessions = viewable_sessions()
     if len(sessions) < 2:
@@ -7712,8 +8687,11 @@ def cycle_viewed_session(direction=1):
         idx = sessions.index(viewed_session())
     except ValueError:
         idx = 0
-    idx = (idx + (1 if direction > 0 else -1)) % len(sessions)
-    _VIEWED_SESSION = sessions[idx]
+    new_idx = idx + (1 if direction > 0 else -1)
+    new_idx = max(0, min(len(sessions) - 1, new_idx))
+    if new_idx == idx:
+        return None  # clamped at the edge — stay, no panel redraw
+    _VIEWED_SESSION = sessions[new_idx]
     return _VIEWED_SESSION
 
 def viewed_session_snippet(max_len=60):
@@ -7756,7 +8734,8 @@ def viewed_session_snippet(max_len=60):
 # Left/Right does not just tag the status bar: the whole terminal is
 # cleared and redrawn as the viewed session's context, colored with that
 # session's subagent_color (header, output text and prompt line all share
-# it). Escape returns from any subagent panel to the main view.
+# it). Getting back to MAIN = Left all the way to tab 1 (no wrap); Escape
+# never changes the view (it only cancels the running agent).
 
 def _session_panel_lines(sid, rows, cols):
     """Build the viewport lines for the full session panel of `sid`."""
@@ -7798,6 +8777,10 @@ def _session_panel_lines(sid, rows, cols):
             if not text:
                 continue
             body.append(f"{tag} {_vis_cap(text, max(10, cols - 6))}")
+        # Bug 5: the main agent's latest turn metrics in the panel too.
+        _mline = _last_metrics_line_for("main")
+        if _mline:
+            body.append(_mline)
         if not body:
             body.append("(no conversation yet)")
     else:
@@ -7844,6 +8827,11 @@ def _session_panel_lines(sid, rows, cols):
             if last_asst:
                 body.append("── last assistant message ──")
                 body.extend(_wrap_line(last_asst, max(10, cols - 2))[:4])
+                # Bug 5: the agent's latest token-speed/context metrics in
+                # the summarized panel too (dim, like the live view).
+                _mline = _last_metrics_line_for(sid)
+                if _mline:
+                    body.append(_mline)
             if getattr(sa, "done", False):
                 fin = str(getattr(sa, "result", None) or getattr(sa, "error", None) or "done")
                 body.append(f"Result: {_vis_cap(' '.join(fin.split()), max(10, cols - 8))}")
@@ -7856,7 +8844,7 @@ def _session_panel_lines(sid, rows, cols):
     for ln in body[:budget]:
         lines.append(f"{color}{ln}{RST}")
     lines.append("")
-    lines.append(f"{t['dim']}[←/→] switch agent ({_pos}/{_total}) · Esc: main view{RST}")
+    lines.append(f"{t['dim']}[←/→] switch agent ({_pos}/{_total}){RST}")
     if sid == "main":
         lines.append(f"{color}▶{RST}")
     else:
@@ -7868,8 +8856,9 @@ def draw_session_panel(sid=None):
 
     Clears the whole terminal and redraws the viewport with the viewed
     session's output/context, in that session's assigned color. Called
-    from the Left/Right handlers; Escape calls it with "main" to come
-    back. Degrades to plain stacked output when ANSI is unavailable."""
+    from the Left/Right handlers and on prompt entry while a subagent
+    panel is being viewed (sticky). Degrades to plain stacked output when
+    ANSI is unavailable."""
     global _LAST_RENDERED_FOOTER
     try:
         sid = sid or viewed_session()
@@ -7978,13 +8967,18 @@ def run_cancelable_blocking(fn, history=None, message="thinking", cancel_event=N
             result_q.put((False, e))
 
     _interjection_start()
-    if _footer_reserved:
-        _footer_animate_start(state=message, history=history)
-    worker = threading.Thread(target=_target, daemon=True)
-    worker.start()
-    frame = 0
-    last_draw = 0.0
+    # The whole region between start and the finally must be protected:
+    # if Thread()/start() raised (thread exhaustion), the old layout
+    # leaked the reader ACTIVE in cbreak forever — every later phase
+    # just nested on the depth counter and the keyboard went dead
+    # (silent keys, no arrows, no Escape).
     try:
+        if _footer_reserved:
+            _footer_animate_start(state=message, history=history)
+        worker = threading.Thread(target=_target, daemon=True)
+        worker.start()
+        frame = 0
+        last_draw = 0.0
         while worker.is_alive():
             inj = _interjection_poll()
             if inj is _INTERJECTION_CANCEL or agent_cancel_requested(cancel_event):
@@ -8217,6 +9211,9 @@ def save_session(session_id, history, cmd_log, metadata=None):
             "messages": len(history),
             "commands": len(cmd_log)
         },
+        # Per-turn metrics (tokens, elapsed, tok/s, ctx) so resumed sessions
+        # keep the speed history (user request 2026-12).
+        "turn_metrics": list(_TURN_METRICS_LOG),
         "history": history,
         "cmd_log": cmd_log,
     }
@@ -8640,6 +9637,12 @@ def cmd_session_load(session_id):
         return None, None
     history = session_data.get("history", [])
     cmd_log = session_data.get("cmd_log", [])
+    # Restore the per-turn metrics history (Bug 5) so the resumed session
+    # keeps its token-speed context.
+    _tm = session_data.get("turn_metrics")
+    if isinstance(_tm, list) and _tm:
+        with _turn_metrics_lock:
+            _TURN_METRICS_LOG[:] = [e for e in _tm if isinstance(e, dict)][-500:]
     stats = get_session_stats(session_data)
     viz.status(f"Loaded session: {session_id}", "load")
     print(f"   {t['dim']}Messages: {stats.get('total_messages', 0)}, Commands: {stats.get('total_commands', 0)}{RST}")
@@ -8840,7 +9843,7 @@ def banner():
     c = t['bright']
     d = t['dim']
     if _LOW_RAM:
-        print(f"\n{c}Prism32 v7.9.6 — MegaDyne Systems{RST}")
+        print(f"\n{c}Prism32 v7.9.7 — MegaDyne Systems{RST}")
         return
     art = [
         " ____  ____  ___ ____  __  __ _________  ",
@@ -8851,12 +9854,12 @@ def banner():
         "                                         ",
     ]
     print(c + "\n".join(f"  {line}" for line in art) + RST)
-    print(f"{d}  v7.9.6 - MegaDyne Systems MDS{RST}")
+    print(f"{d}  v7.9.7 - MegaDyne Systems MDS{RST}")
     print(f"{d}  {'='*80}{RST}")
 def boot_sequence():
     t = T()
     if _LOW_RAM:
-        print(f"\n {t['dim']}Prism32 v7.9.6 — MegaDyne Systems (low-RAM mode){RST}")
+        print(f"\n {t['dim']}Prism32 v7.9.7 — MegaDyne Systems (low-RAM mode){RST}")
         return
     model_str = str(Config.MODEL or "")
     subagent_str = str(Config.SUBAGENT_MODEL or "")
@@ -10307,9 +11310,14 @@ def run_cmd(cmd, timeout=None):
     except Exception as e:
         return f"[ERROR] {e}"
 
-def cmd_result(cmd, output, success=True):
+def cmd_result(cmd, output, success=True, color=None):
+    """One command + result block. `color` recolors the command accent for
+    subagent turns (their palette color); None keeps the main agent's exact
+    current format. Output lines stay dim either way."""
     t = T()
-    c = t['bright'] if success else t['err']
+    # Failures keep the universal err color (a semantic signal); success
+    # accents follow the agent's palette when given.
+    c = t['err'] if not success else (color if color else t['bright'])
     icon = "+" if success else "!"
     tw = _terminal_width()
     # Truncate long commands to terminal width
@@ -10617,6 +11625,12 @@ class SubAgent:
             _next_sa_id += 1
         self.task = task
         self.model = model or Config.SUBAGENT_MODEL or Config.MODEL
+        # Whether the model was explicitly requested (spawn arg / the
+        # subagent slot) — pool-rotated runs use the target provider's
+        # own registered model instead of dragging the main model id
+        # to a foreign endpoint.
+        self._model_explicit = bool((model or "").strip()
+                                     or (Config.SUBAGENT_MODEL or "").strip())
         # Default step budget from config (was a hardcoded 1000 — doomed
         # subagents ground for hours before reporting failure).
         self.max_steps = max_steps if max_steps is not None else Config.SUBAGENT_MAX_STEPS
@@ -10723,7 +11737,25 @@ class SubAgent:
                 self._event_cursor = (_AGENT_EVENT_LOG[-1]["seq"] + 1) if _AGENT_EVENT_LOG else 0
             # Resolve provider credentials once; pass explicitly to ask_ai so
             # parallel subagents never mutate Config globals (race condition fix).
-            _prov = self.provider or Config.SUBAGENT_PROVIDER or Config.PROVIDER
+            # Pool routing (Bug 2, live report 2026-12-21): with a swarm pool
+            # registered and NO explicit pin (spawn arg / subagent slot), the
+            # run claims a rotation slot across [main] + fallbacks —
+            # consecutive subagents land on DIFFERENT endpoints instead of
+            # all piling onto the main provider.
+            _nat = self.provider or (Config.SUBAGENT_PROVIDER or "").strip()
+            _rr = None
+            if not _nat and self._fallback_auto:
+                _rr = _claim_subagent_pool_slot()
+            if _nat:
+                _prov = _nat
+            elif _rr:
+                _prov, _rr_rest = _rr
+                if _rr_rest:
+                    # this run's failover order = the pool behind the slot
+                    self.fallback_providers = list(_rr_rest)
+                    self._fallback_auto = False
+            else:
+                _prov = Config.PROVIDER
             self.resolved_provider = _prov
             if _prov and _prov not in PROVIDER_REGISTRY:
                 viz.status(f"Unknown provider f'{_prov}' for {self.id} — using main provider ({Config.PROVIDER})",
@@ -10732,7 +11764,15 @@ class SubAgent:
                 self.resolved_provider = _prov
             # Feature 3: track every provider this run touches (shown in /subagents)
             self.used_providers = [_prov]
-            _api_base, _api_key, _model = resolve_runtime(_prov, self.model)
+            # Model: an explicitly requested model (spawn arg / subagent
+            # slot) travels with the run; a pool-rotated start on another
+            # provider uses THAT provider's registered model — sending the
+            # main box's model id to a foreign endpoint 404s there.
+            _m_arg = self.model
+            if (_rr and not self._model_explicit
+                    and _prov != (Config.PROVIDER or "").strip()):
+                _m_arg = None
+            _api_base, _api_key, _model = resolve_runtime(_prov, _m_arg)
             # TCP pre-flight: a dead local server (e.g. llama.cpp not running)
             # used to surface as a cryptic '<Errno 111> Connection refused'
             # after burning every retry. Fail fast with an actionable message.
@@ -10799,9 +11839,12 @@ class SubAgent:
                 _evs, self._event_cursor = _drain_agent_events(self._event_cursor)
                 if _evs:
                     self._history.append({"role": "user", "content": _format_agent_events(_evs)})
+                # Live view header (user report 2026-12: subagents render
+                # like the main agent, in their own palette color): the
+                # step line is this agent's divider, in its color.
+                _sa_color = subagent_color(self.id)
                 with stdout_lock:
-                    t2 = T()
-                    print(f"  {t2['dim']}[{self.id}] Step {self._step}/{self.max_steps}{RST}")
+                    print(f"  {_sa_color}[{self.id}] Step {self._step}/{self.max_steps}{RST}")
                 # Flex/priority-tier models legally queue >5 min before their
                 # first byte — a flat 300s cut them mid-task (timers audit
                 # 2026-11). Adapt: flex-tier subagents inherit the main
@@ -10809,7 +11852,13 @@ class SubAgent:
                 _sa_timeout = Config.SUBAGENT_AI_TIMEOUT
                 if "flex" in (self.model or "").lower():
                     _sa_timeout = max(Config.SUBAGENT_AI_TIMEOUT, Config.AI_TIMEOUT)
-                resp = ask_ai(self._history, stream=False,
+                # Rich live render (Bug 2): stream through the SAME renderer
+                # as the main agent with agent_id — <sa_N>: prefix + text in
+                # this agent's palette color, reasoning dim, metrics line at
+                # the end of the message. /stream off keeps the same rich
+                # shape as a one-shot render (mirroring the main agent's
+                # non-stream <Name>: text).
+                resp = ask_ai(self._history, stream=None, agent_id=self.id,
                               api_base=_api_base, api_key=_api_key, model=_model,
                               timeout=_sa_timeout, cancel_event=self._cancel_event)
                 if resp == AGENT_CANCELLED_RESPONSE or agent_cancel_requested(self._cancel_event):
@@ -10901,6 +11950,17 @@ class SubAgent:
                     # lifetime gateway hiccups killed a healthy subagent.
                     ai_retries = 0
                     _sa_fail_t0 = None
+                # Non-stream fallback render (Bug 2): with /stream off the
+                # response shows in one shot — same rich shape as the main
+                # agent's non-stream <Name>: text, in this agent's color.
+                if not Config.STREAM:
+                    _ns_clean = clean_response(resp)
+                    if _ns_clean:
+                        with stdout_lock:
+                            print(f" {_sa_color}<{self.id}>:{RST} {_ns_clean}")
+                # Token-speed/context metrics line at the bottom of the
+                # subagent's message (distinct dim color, Bug 5).
+                _print_pending_turn_metrics(expect_agent=self.id)
                 resp, _asked = handle_ask_blocks(resp, self._history, allow_input=False, return_asked=True)
                 commands = extract_blocks(resp, 'execute')
                 was_healed = False
@@ -10914,11 +11974,10 @@ class SubAgent:
                     if nudge_marks:
                         _purge_nudge_marks(self._history, nudge_marks)
                         nudge_marks = []
-                    clean = clean_response(resp)
-                    if clean:
-                        with stdout_lock:
-                            t3 = T()
-                            print(f"  {t3['dim']}[{self.id}] {clean[:200]}{RST}")
+                    # The rich render (streamed, or the one-shot non-stream
+                    # print above) already displayed the response text in
+                    # this agent's color (Bug 2) — the old dim 200-char
+                    # preview is gone.
                     if resp.strip():
                         self._history.append({"role": "assistant", "content": resp})
                     command_cancelled = False
@@ -10970,7 +12029,9 @@ class SubAgent:
                         # not a loop — resets the repeat counter.
                         self._repeat_guard.observe(c, _result_digest(result))
                         success = _cmd_succeeded(result)
-                        cmd_result(c, result, success)
+                        # Command accents in this agent's palette color
+                        # (main agent's cmd_result format, recolored).
+                        cmd_result(c, result, success, color=subagent_color(self.id))
                         msg = f"Executed: {c}\nResult:\n{_cap_result_for_model(result)}"
                         continuation = f"Command succeeded={success}. Continue with task or give final answer."
                         if self._repeat_guard.first_occurrence():
@@ -11117,12 +12178,13 @@ class SubAgent:
             _SUBAGENTS[self.id] = self
         with stdout_lock:
             t = T()
-            print(f"\n  {t['primary']}╭─ SUBAGENT [{self.id}] ─────────────────────{RST}")
-            print(f"  {t['primary']}│{RST}  {t['bright']}Task:{RST} {self.task[:80]}")
+            _sc = subagent_color(self.id)
+            print(f"\n  {_sc}╭─ SUBAGENT [{self.id}] ─────────────────────{RST}")
+            print(f"  {_sc}│{RST}  {t['bright']}Task:{RST} {self.task[:80]}")
             _rp = getattr(self, 'resolved_provider', None) or self.provider
             prov_info = f"  {t['dim']}Provider:{RST} {_rp}" if (_rp and _rp != Config.PROVIDER) else ""
-            print(f"  {t['primary']}│{RST}  {t['dim']}Model:{RST} {self.model[:40]}{prov_info}")
-            print(f"  {t['primary']}╰{'─' * 50}{RST}")
+            print(f"  {_sc}│{RST}  {t['dim']}Model:{RST} {self.model[:40]}{prov_info}")
+            print(f"  {_sc}╰{'─' * 50}{RST}")
         spin = SpinnerThread(f"subagent {self.id}")
         spin.start()
         try:
@@ -11136,10 +12198,15 @@ class SubAgent:
         with stdout_lock:
             t = T()
             status = "COMPLETE" if self.done and not self.error else "ERROR"
-            color = t.get("ok", t.get("primary", "")) if self.done and not self.error else t.get("err", "")
-            print(f"\n  {color}╭─ SUBAGENT [{self.id}] {status} ───────────{RST}")
-            print(f"  {color}│{RST}  {t['bright']}Result:{RST} {(self.result or self.error or '?')[:200]}")
-            print(f"  {color}╰{'─' * 50}{RST}")
+            # Completion banner in this agent's palette color (Bug 2):
+            # headers/dividers follow the agent, the ok/err status word
+            # keeps its semantic color.
+            _sc = subagent_color(self.id)
+            _st = (t.get("ok", t.get("primary", "")) if self.done and not self.error
+                   else t.get("err", ""))
+            print(f"\n  {_sc}╭─ SUBAGENT [{self.id}] {RST}{_st}{status}{RST}{_sc} ───────────{RST}")
+            print(f"  {_sc}│{RST}  {t['bright']}Result:{RST} {(self.result or self.error or '?')[:200]}")
+            print(f"  {_sc}╰{'─' * 50}{RST}")
         return self.result
 
     def run_async(self, quiet=False):
@@ -11175,13 +12242,14 @@ class SubAgent:
         self._thread.start()
         if not quiet:
             t = T()
+            _sc = subagent_color(self.id)
             with stdout_lock:
-                print(f"\n  {T()['warn']}╭─ SPAWNED SUBAGENT [{self.id}] ASYNC ─────────────────{RST}")
-                print(f"  {T()['warn']}│{RST}  {t['bright']}Task:{RST} {self.task[:80]}")
+                print(f"\n  {_sc}╭─ SPAWNED SUBAGENT [{self.id}] ASYNC ─────────────────{RST}")
+                print(f"  {_sc}│{RST}  {t['bright']}Task:{RST} {self.task[:80]}")
                 _rp = getattr(self, 'resolved_provider', None) or self.provider
                 prov_info = f"  {t['dim']}Provider:{RST} {_rp}" if (_rp and _rp != Config.PROVIDER) else ""
-                print(f"  {T()['warn']}│{RST}  {t['dim']}Model:{RST} {self.model[:40]}{prov_info}")
-                print(f"  {T()['warn']}╰{'─' * 50}{RST}")
+                print(f"  {_sc}│{RST}  {t['dim']}Model:{RST} {self.model[:40]}{prov_info}")
+                print(f"  {_sc}╰{'─' * 50}{RST}")
         return self.id
 
     def _prov_tag(self):
@@ -11534,11 +12602,12 @@ class _AnthropicToOpenAIStream:
             yield ('data: ' + json.dumps({"choices": [{"delta": {}, "index": 0}], "usage": norm}) + '\n\n').encode('utf-8')
             yield b'data: [DONE]\n\n'
 
-def _stream_anthropic_native(resp, cancel_event=None):
+def _stream_anthropic_native(resp, cancel_event=None, agent_id=None, messages=None, model=None):
     """Stream a native Anthropic response, reusing the OpenAI stream renderer."""
-    return stream_response(_AnthropicToOpenAIStream(resp), cancel_event=cancel_event)
+    return stream_response(_AnthropicToOpenAIStream(resp), cancel_event=cancel_event,
+                           agent_id=agent_id, messages=messages, model=model)
 
-def _ask_anthropic_native(message_list, stream, retry, base_delay, cancel_event, _api_base, _api_key, _model, timeout=None):
+def _ask_anthropic_native(message_list, stream, retry, base_delay, cancel_event, _api_base, _api_key, _model, timeout=None, agent_id=None):
     """Send a request to Anthropic's native /v1/messages endpoint with prompt
     caching markers applied. Handles both streaming and non-streaming responses
     and normalizes usage into the shared _track_usage() format."""
@@ -11548,6 +12617,7 @@ def _ask_anthropic_native(message_list, stream, retry, base_delay, cancel_event,
     payload = _build_anthropic_payload(message_list, _model, stream)
     last_error = ""
     _budget_scaled = False
+    _t0 = time.monotonic()   # metrics: non-stream turns measure the whole call
     # Multi-key fallback (Feature 1): rotate the key on 429/402
     _key_chain = key_fallback_chain(_api_key) or [_api_key]
     _key_idx = 0
@@ -11562,7 +12632,9 @@ def _ask_anthropic_native(message_list, stream, retry, base_delay, cancel_event,
             )
             with urlopen_with_ssl(req, timeout=_timeout) as resp:
                 if stream if stream is not None else Config.STREAM:
-                    _sr = _stream_anthropic_native(resp, cancel_event=cancel_event)
+                    _sr = _stream_anthropic_native(resp, cancel_event=cancel_event,
+                                                    agent_id=agent_id,
+                                                    messages=message_list, model=_model)
                     if _sr == RESPONSE_BUDGET_EXHAUSTED and not _budget_scaled:
                         # Same recovery as the OpenAI-compat path: thinking
                         # burned the whole budget before any text — scale up
@@ -11591,7 +12663,8 @@ def _ask_anthropic_native(message_list, stream, retry, base_delay, cancel_event,
                 data = json.loads(resp.read().decode())
                 if agent_cancel_requested(cancel_event):
                     return AGENT_CANCELLED_RESPONSE
-                _track_usage(_normalize_anthropic_usage(data.get('usage', {})))
+                _usage = _normalize_anthropic_usage(data.get('usage', {}))
+                _track_usage(_usage)
                 content = data.get('content', [])
                 if isinstance(content, list) and content:
                     parts = []
@@ -11611,7 +12684,23 @@ def _ask_anthropic_native(message_list, stream, retry, base_delay, cancel_event,
                                 _thoughts.append(str(_th))
                     if _thoughts:
                         _display_thought_trace("\n".join(_thoughts))
-                    return ''.join(parts)
+                    _txt = ''.join(parts)
+                    if _txt.strip():
+                        # Non-stream metrics (Bug 5): usage when reported,
+                        # chars/4 estimate otherwise.
+                        try:
+                            _record_turn_metrics(
+                                agent=agent_id or "main",
+                                tokens=((_usage or {}).get('completion_tokens')
+                                        or max(1, len(_txt) // 4)),
+                                elapsed=time.monotonic() - _t0,
+                                ctx_tokens=((_usage or {}).get('prompt_tokens')
+                                            or _estimate_messages_tokens(message_list)),
+                                ctx_max=_model_max_context(_model),
+                            )
+                        except Exception:
+                            pass
+                    return _txt
                 return ''
         except urllib.error.HTTPError as e:
             if agent_cancel_requested(cancel_event):
@@ -11850,10 +12939,13 @@ def _friendly_402(body, api_base=""):
 
 
 def ask_ai(messages, stream=None, retry=2, base_delay=2, cancel_event=None,
-            api_base=None, api_key=None, model=None, timeout=None):
+            api_base=None, api_key=None, model=None, timeout=None, agent_id=None):
     '''Resilient AI query with retry, backoff, and history trimming.
     `timeout` bounds the HTTP wait (subagents pass a tight one — the main
-    AI_TIMEOUT of 3600s exists for queued flex tiers, not for swarm work).'''
+    AI_TIMEOUT of 3600s exists for queued flex tiers, not for swarm work).
+    `agent_id` routes the rich live renderer + turn metrics to a subagent's
+    palette color (subagent live view = main agent's format, different
+    color); None keeps the main agent's exact current rendering.'''
     _api_base = api_base if api_base is not None else Config.API_BASE
     _api_key = api_key if api_key is not None else Config.API_KEY
     _model = model if model is not None else Config.MODEL
@@ -11889,7 +12981,7 @@ def ask_ai(messages, stream=None, retry=2, base_delay=2, cancel_event=None,
     if _resolve_cache_support(api_base=_api_base) == "anthropic":
         return _ask_anthropic_native(clean_messages, stream, retry, base_delay,
                                      cancel_event, _api_base, _api_key, _model,
-                                     timeout=_timeout)
+                                     timeout=_timeout, agent_id=agent_id)
 
     _base = normalize_api_base(_api_base)
     # Google Gemini's OpenAI-compat surface lives at
@@ -11923,6 +13015,7 @@ def ask_ai(messages, stream=None, retry=2, base_delay=2, cancel_event=None,
     for attempt in range(retry + 3 + max(0, len(_key_chain) - 1)):
         if agent_cancel_requested(cancel_event):
             return AGENT_CANCELLED_RESPONSE
+        _attempt_t0 = time.monotonic()   # metrics: per-attempt elapsed
         try:
             req = urllib.request.Request(
                 url,
@@ -11931,7 +13024,9 @@ def ask_ai(messages, stream=None, retry=2, base_delay=2, cancel_event=None,
             )
             with urlopen_with_ssl(req, timeout=_timeout) as resp:
                 if stream if stream is not None else Config.STREAM:
-                    _sr = stream_response(resp, cancel_event=cancel_event)
+                    _sr = stream_response(resp, cancel_event=cancel_event,
+                                          agent_id=agent_id,
+                                          messages=clean_messages, model=_model)
                     if _sr == RESPONSE_BUDGET_EXHAUSTED and not budget_scaled:
                         budget_scaled = True
                         _prev_mt = payload.get("max_tokens", Config.MAX_RESPONSE_TOKENS)
@@ -12003,6 +13098,24 @@ def ask_ai(messages, stream=None, retry=2, base_delay=2, cancel_event=None,
                         Config.MAX_RESPONSE_TOKENS = payload["max_tokens"]
                     if _thought:
                         _display_thought_trace(_thought)
+                    if content.strip():
+                        # Non-stream metrics (Bug 5): reported usage when
+                        # present, chars/4 estimate otherwise; elapsed is
+                        # the successful attempt's whole call (there is no
+                        # first-token boundary without streaming).
+                        try:
+                            _ns_usage = data.get('usage') or {}
+                            _record_turn_metrics(
+                                agent=agent_id or "main",
+                                tokens=(_ns_usage.get('completion_tokens')
+                                        or max(1, len(content) // 4)),
+                                elapsed=time.monotonic() - _attempt_t0,
+                                ctx_tokens=(_ns_usage.get('prompt_tokens')
+                                            or _estimate_messages_tokens(clean_messages)),
+                                ctx_max=_model_max_context(_model),
+                            )
+                        except Exception:
+                            pass
                     return content
                 return ''
         except urllib.error.HTTPError as e:
@@ -12212,8 +13325,10 @@ def _iter_resp_lines_cancelable(resp, cancel_event=None):
                 item = q.get(timeout=0.25)
             except queue.Empty:
                 # No stream data right now: keep the keyboard alive so
-                # Escape still lands while the server thinks.
-                if _INTERJECTION_ACTIVE:
+                # Escape still lands while the server thinks. Main thread
+                # ONLY — subagent streams run on their own threads and
+                # must never race the main reader's poll state.
+                if _INTERJECTION_ACTIVE and _can_cancel_foreground_input():
                     try:
                         _interjection_poll()
                     except Exception:
@@ -12253,7 +13368,18 @@ def _iter_resp_lines_cancelable(resp, cancel_event=None):
         _shutdown_resp_socket(resp)
 
 
-def stream_response(resp, cancel_event=None):
+def stream_response(resp, cancel_event=None, agent_id=None, messages=None, model=None):
+    """Stream a model response with the rich live renderer.
+
+    agent_id: when set (subagent turns), the SAME rich format renders in
+    that subagent's palette color (subagent_color) — prefix, text accents
+    and dividers. The MAIN agent (agent_id=None) keeps its exact current
+    format (user report 2026-12: "rich main agent view format unchanged;
+    subagents show the formatting like main agent just different colors").
+
+    messages/model: best-effort context for the per-turn metrics line
+    (ctx estimate when the endpoint reports no usage; /max from the
+    model's known window)."""
     full = ""
     t = T()
     reasoning_mode = False
@@ -12267,6 +13393,14 @@ def stream_response(resp, cancel_event=None):
     tool_calls_acc = {}  # index -> {'name': str, 'args': [str fragments]}
     finish_reason = None
     reasoning_seen = False
+    # Per-turn metrics (Bug 5): first-token → end-of-stream speed, usage
+    # tokens when the endpoint reports them (chars/4 estimate otherwise).
+    _t_first_token = None
+    _usage_in = None
+    _usage_out = None
+    # Subagent palette passthrough: the whole rich render (prefix, text)
+    # uses the agent's assigned color instead of the theme primary.
+    _agent_color = subagent_color(agent_id) if agent_id else None
     # Keyboard ownership (user report 2026-12): the interjection reader
     # belongs to whoever STARTED it (main turn / run_cancelable_blocking /
     # run_cmd / _pause_gate). The old unconditional `finally:
@@ -12276,7 +13410,8 @@ def stream_response(resp, cancel_event=None):
     # nudge) then ran with the terminal restored to cooked mode, so
     # Ctrl+P / Ctrl+R were echoed as `^P`/`^R`, arrows as literal `^[[D`
     # bytes, and none of them ever reached the handler. Only own (and
-    # clean up) a reader this call started itself.
+    # clean up) a reader this call started itself. Subagent threads never
+    # own or poll the keyboard (the main thread drives it).
     _owned_reader = False
     if _can_cancel_foreground_input() and not _INTERJECTION_ACTIVE:
         _interjection_start()
@@ -12338,9 +13473,11 @@ def stream_response(resp, cancel_event=None):
         return "".join(out)
 
     def _queue_display(text, color_key):
-        nonlocal display_buf, display_color, stream_color, agent_prefix_printed, last_flush
+        nonlocal display_buf, display_color, stream_color, agent_prefix_printed, last_flush, _t_first_token
         if not text:
             return
+        if _t_first_token is None:
+            _t_first_token = time.monotonic()   # metrics: speed window opens
         if display_color != color_key:
             _flush_display(force=True)
             display_color = color_key
@@ -12369,12 +13506,17 @@ def stream_response(resp, cancel_event=None):
                 release_footer_for_output()
             except Exception:
                 pass
-        color = t['dim'] if display_color == "reasoning" else t['primary']
+        color = t['dim'] if display_color == "reasoning" else (_agent_color or t['primary'])
         with stdout_lock:
             move_to_scroll_bottom()
             if not agent_prefix_printed:
-                prefix_color = t['accent'] if display_color == "reasoning" else t['primary']
-                sys.stdout.write(f" {prefix_color}<{Config.AGENT_NAME}>:{RST} ")
+                if _agent_color:
+                    # Subagent live view: same rich prefix shape, the
+                    # agent's palette color instead of the theme primary.
+                    sys.stdout.write(f" {_agent_color}<{agent_id}>:{RST} ")
+                else:
+                    prefix_color = t['accent'] if display_color == "reasoning" else t['primary']
+                    sys.stdout.write(f" {prefix_color}<{Config.AGENT_NAME}>:{RST} ")
                 agent_prefix_printed = True
                 stream_color = None
             if stream_color != display_color:
@@ -12411,6 +13553,21 @@ def stream_response(resp, cancel_event=None):
                 usage = chunk.get('usage')
                 if usage:
                     _track_usage(usage)
+                    # Metrics (best-effort, never breaks compat): reported
+                    # prompt/completion tokens when the endpoint sends
+                    # usage in the final SSE chunk (OpenAI include_usage,
+                    # llama.cpp builds); chars/4 estimate otherwise.
+                    try:
+                        _ui = (usage.get('prompt_tokens')
+                               or usage.get('input_tokens') or 0)
+                        _uo = (usage.get('completion_tokens')
+                               or usage.get('output_tokens') or 0)
+                        if _ui:
+                            _usage_in = _ui
+                        if _uo:
+                            _usage_out = _uo
+                    except Exception:
+                        pass
                 _choices = chunk.get('choices') or []
                 if not _choices:
                     continue
@@ -12467,8 +13624,18 @@ def stream_response(resp, cancel_event=None):
             except json.JSONDecodeError:
                 continue
 
-            inj = _interjection_poll()
-            if inj is _INTERJECTION_CANCEL or agent_cancel_requested(cancel_event):
+            # Main thread only: subagent streams never touch the shared
+            # reader state (the main turn/prompt owns the keyboard).
+            if _can_cancel_foreground_input():
+                inj = _interjection_poll()
+                if inj is _INTERJECTION_CANCEL or agent_cancel_requested(cancel_event):
+                    request_agent_cancel(cancel_event=cancel_event)
+                    _queue_display(_filter_visible_content("", final=True), "content")
+                    _flush_display(force=True)
+                    with stdout_lock:
+                        sys.stdout.write(RST + SHOW)
+                    return AGENT_CANCELLED_RESPONSE
+            elif agent_cancel_requested(cancel_event):
                 request_agent_cancel(cancel_event=cancel_event)
                 _queue_display(_filter_visible_content("", final=True), "content")
                 _flush_display(force=True)
@@ -12512,6 +13679,23 @@ def stream_response(resp, cancel_event=None):
         _flush_display(force=True)
         with stdout_lock:
             sys.stdout.write(RST + SHOW)
+        # Per-turn metrics (Bug 5): speed = first token → end of stream;
+        # tokens from reported usage when present, chars/4 estimate
+        # otherwise. Queued for the agent loop to print at the bottom of
+        # the message (distinct dim line), and persisted in the log.
+        if full.strip():
+            try:
+                _elapsed = (time.monotonic() - _t_first_token
+                            if _t_first_token is not None else None)
+                _record_turn_metrics(
+                    agent=agent_id or "main",
+                    tokens=_usage_out if _usage_out else max(1, len(full) // 4),
+                    elapsed=_elapsed,
+                    ctx_tokens=_usage_in if _usage_in else _estimate_messages_tokens(messages),
+                    ctx_max=_model_max_context(model),
+                )
+            except Exception:
+                pass
         return full
     except Exception:
         try:
@@ -13974,7 +15158,7 @@ def main():
     _check_stale_pyc()
 
     if args.version:
-        print("Prism32 v7.9.6 — MegaDyne Systems")
+        print("Prism32 v7.9.7 — MegaDyne Systems")
         sys.exit(0)
 
     # Auto-load saved config, then CLI args override
@@ -14285,7 +15469,7 @@ def main():
 
         if cmd == 'version':
             box("VERSION", "\n".join([
-                f"{t['bright']}Prism32 v7.9.6 — MegaDyne Systems{RST}",
+                f"{t['bright']}Prism32 v7.9.7 — MegaDyne Systems{RST}",
                 f"Python {sys.version.split()[0]} on {platform.system()} {platform.release()} ({platform.machine()})",
                 f"{t['dim']}Runtime dir: {_PRISM32_HOME}{RST}",
                 f"{t['dim']}Config: {os.path.join(_PRISM32_HOME, 'config.json')}{RST}",
@@ -15915,102 +17099,7 @@ def main():
             continue
 
         if cmd in ('subagent-model', 'sam'):
-            if not args_str:
-                current = Config.SUBAGENT_MODEL or f"{t['dim']}(same as main: {Config.MODEL}){RST}"
-                print(f"  Current subagent model: {current}\n")
-                # Pool UX: the picker lists models from ALL providers in one
-                # combined list (provider-tagged) — subagent and main models
-                # can mix across providers freely.
-                try:
-                    entries, _fails = _fetch_catalog_entries()
-                except Exception as e:
-                    print(f"  {t['err']}Could not fetch models: {e}{RST}")
-                    print()
-                    continue
-                if not entries:
-                    print(f"  {t['warn']}No models available across providers.{RST}")
-                    print(f"  {t['dim']}Check your API key with /provider key, or the provider may not expose /v1/models.{RST}")
-                    print()
-                    continue
-                page_size = 30
-                page = 0
-                search_term = ""
-                while True:
-                    if search_term:
-                        filtered = [m for m in entries if search_term.lower() in m["id"].lower()
-                                    or search_term.lower() in m["provider"].lower()]
-                    else:
-                        filtered = entries
-                    tpages = max(1, (len(filtered) + page_size - 1) // page_size)
-                    start, end = page * page_size, min(page * page_size + page_size, len(filtered))
-                    page_models = filtered[start:end]
-                    print(f" {t['bright']}SELECT SUBAGENT MODEL{RST}  {t['dim']}(page {page+1}/{tpages} | {len(filtered)} total | all providers){RST}")
-                    print(f" {t['dim']}{'─' * 72}{RST}")
-                    for i, m in enumerate(page_models, 1):
-                        is_sub = " ←sub" if (m["id"] == Config.SUBAGENT_MODEL and
-                                             m["provider"] == (Config.SUBAGENT_PROVIDER or Config.PROVIDER)) else ""
-                        pricing = _pricing_str(m.get("pricing"))
-                        print(f"  {t['primary']}{start + i:>3}.{RST} {m['id'][:44]}"
-                              f" {t['accent']}[{m['provider']}]{RST}{pricing}{t['bright']}{is_sub}{RST}")
-                    print(f" {t['dim']}{'─' * 72}{RST}")
-                    print(f"  {t['dim']}n next  p prev  /text{RST}{t['bright']} search  q{RST}{t['dim']}uit{RST}{t['bright']}  <number>{RST}{t['dim']} select  clear{RST}{t['dim']} (use main){RST}{t['bright']}  pool{RST}{t['dim']} (all providers){RST}")
-                    try:
-                        sel = input(rl_prompt(f" {t['bright']}sam{RST} {t['primary']}>{RST} ")).strip().lower()
-                    except (EOFError, KeyboardInterrupt):
-                        print(); break
-                    if not sel: continue
-                    if sel == 'q': break
-                    if sel == 'n':
-                        if page < tpages - 1: page += 1
-                        continue
-                    if sel == 'p':
-                        if page > 0: page -= 1
-                        continue
-                    if sel == 'clear':
-                        Config.SUBAGENT_MODEL = ""
-                        Config.save_config()
-                        print("  Subagent model cleared (will use main model).")
-                        break
-                    if sel == 'pool':
-                        # Whole-pool routing: drop the single subagent slot
-                        # (subagents start on the main provider) and
-                        # register every OTHER usable provider as the
-                        # subagent pool — runs auto-route across it.
-                        Config.SUBAGENT_MODEL = ""
-                        Config.SUBAGENT_PROVIDER = ""
-                        # verify=False: the model picker must stay instant;
-                        # dead pool members fail over at run time.
-                        _pool = [p for p in _swarm_usable_providers(verify=False)
-                                 if p != (Config.PROVIDER or "").strip()]
-                        if not _pool:
-                            print(f"  {t['warn']}No other providers configured —"
-                                  f" run {t['bright']}/swarm{RST}{t['warn']} to build a pool first.{RST}")
-                            break
-                        Config.SUBAGENT_FALLBACKS = _pool
-                        Config.save_config()
-                        print(f"  {t['bright']}+ Subagents use the whole pool: {', '.join(_pool)}{RST}")
-                        print(f"  {t['dim']}Each run starts on the main provider and auto-routes across the pool.{RST}")
-                        break
-                    if sel.startswith('/'):
-                        search_term = sel[1:]
-                        page = 0
-                        continue
-                    try:
-                        num = int(sel) - 1
-                        if 0 <= num < len(filtered):
-                            _e = filtered[num]
-                            # Sets SUBAGENT_PROVIDER + SUBAGENT_MODEL (the
-                            # pool routing keeps each slot's own provider).
-                            _apply_model_selection(_e["provider"], _e["id"], "subagent")
-                            _offer_main_fallback(_e["provider"])
-                            break
-                    except ValueError:
-                        pass
-            else:
-                Config.SUBAGENT_MODEL = args_str.strip()
-                Config.save_config()
-                print(f"  Subagent model set to: {args_str.strip()}")
-            print()
+            cmd_sam(args_str)
             continue
 
         if cmd == 'config':
@@ -16170,6 +17259,9 @@ def main():
                     _interjection_start()
                     resp = ask_ai(history)
                     print()
+                    # Token-speed / context metrics at the bottom of the
+                    # streamed message (distinct dim line, Bug 5).
+                    _print_pending_turn_metrics(expect_agent="main")
                 else:
                     if not _footer_reserved:
                         set_scroll_region()
@@ -16365,6 +17457,7 @@ def main():
                     nudge_marks = []
                 if clean and iteration == 0 and not Config.STREAM:
                     box("AI ANALYSIS", clean, "accent")
+                    _print_pending_turn_metrics(expect_agent="main")
                 if resp.strip():
                     history.append({"role": "assistant", "content": resp})
                     _update_latest_turn(resp)   # Feature 4: latest turn → quantum
@@ -16546,6 +17639,7 @@ def main():
                 if not Config.STREAM:
                     t2 = T()
                     print(f" {t2['primary']}<{Config.AGENT_NAME}>:{RST} {clean}")
+                    _print_pending_turn_metrics(expect_agent="main")
                 print()
                 history.append({"role": "assistant", "content": resp})
                 _update_latest_turn(resp)   # Feature 4: turn complete → quantum latest_turn
@@ -16751,9 +17845,42 @@ def check_endpoint_reachable(api_base, timeout=3):
         return False, str(e)
 
 
+def _ctx_from_model_entry(m):
+    """Context window (tokens) from one /v1/models entry, when the server
+    volunteers it. Shapes seen live: Strata serves context_length /
+    max_model_len / max_context_length / meta.n_ctx per model; vLLM serves
+    max_model_len. Returns int or None."""
+    if not isinstance(m, dict):
+        return None
+    for k in ("context_length", "max_model_len", "max_context_length",
+              "context_info", "n_ctx"):
+        v = m.get(k)
+        if isinstance(v, int) and v > 0:
+            return v
+        if isinstance(v, dict):
+            for kk in ("context_length", "max_model_len", "n_ctx"):
+                vv = v.get(kk)
+                if isinstance(vv, int) and vv > 0:
+                    return vv
+    meta = m.get("meta")
+    if isinstance(meta, dict):
+        for kk in ("n_ctx", "context_length", "max_model_len"):
+            vv = meta.get(kk)
+            if isinstance(vv, int) and vv > 0:
+                return vv
+    limit = m.get("limit")
+    if isinstance(limit, dict):
+        vv = limit.get("context")
+        if isinstance(vv, int) and vv > 0:
+            return vv
+    return None
+
+
 def fetch_models_from(api_base, api_key=None, timeout=15):
     """Fetch model list from one OpenAI-compatible endpoint.
-    Returns a list of {"id", "pricing"} dicts; raises on HTTP/network error."""
+    Returns a list of {"id", "pricing", "ctx"} dicts (ctx = context window
+    in tokens when the server volunteers it, else None); raises on
+    HTTP/network error."""
     _base = normalize_api_base(api_base)
     h = {"Content-Type": "application/json", "User-Agent": "Prism32/7.9"}
     _key = api_key if api_key is not None else Config.API_KEY
@@ -16772,13 +17899,17 @@ def fetch_models_from(api_base, api_key=None, timeout=15):
     if "data" in data and isinstance(data["data"], list):
         for m in data["data"]:
             if m.get("id"):
-                models.append({"id": m["id"], "pricing": m.get("pricing") or None})
+                models.append({"id": m["id"], "pricing": m.get("pricing") or None,
+                               "ctx": _ctx_from_model_entry(m)})
     elif "models" in data and isinstance(data["models"], list):
-        models = [{"id": m.get("name") or m.get("id") or "", "pricing": None} for m in data["models"]]
+        models = [{"id": m.get("name") or m.get("id") or "", "pricing": None,
+                   "ctx": _ctx_from_model_entry(m)} for m in data["models"]]
     elif isinstance(data, list):
-        models = [{"id": m.get("name") or m.get("id") or "", "pricing": None} for m in data]
+        models = [{"id": m.get("name") or m.get("id") or "", "pricing": None,
+                   "ctx": _ctx_from_model_entry(m)} for m in data]
     elif isinstance(data, dict) and data.get("id"):
-        models = [{"id": data["id"], "pricing": None}]
+        models = [{"id": data["id"], "pricing": None,
+                   "ctx": _ctx_from_model_entry(data)}]
     return [m for m in models if m.get("id")]
 
 
@@ -16839,13 +17970,31 @@ def _pricing_str(pricing):
     return f"  {_fmt(prompt)}/{_fmt(completion)}/M"
 
 def _fetch_catalog_entries():
-    """Fetch model lists from every configured provider, in parallel.
-    Returns (entries, failures): entries are {"id", "provider", "pricing"}."""
+    """Fetch model lists from every usable provider, in parallel.
+    Returns (entries, failures): entries are {"id", "provider",
+    "pricing", "ctx"}.
+
+    Scope (Bug 4, live report 2026-12-21: "when you switch providers it
+    shouldn't hide the models of the other one you were using"): the
+    ACTIVE provider + every config.json providers entry + every KEYED
+    registry row — a provider the user gave a key stays listed no
+    matter which provider is active, and a switched-away provider never
+    disappears from /model or /sam. Keyless factory built-ins stay out
+    (their public /v1/models floods the list with models the user has
+    no key for).
+
+    Context sizes ride along per model ("ctx", tokens): from the
+    /v1/models entries themselves when the server volunteers them
+    (Strata/vLLM), from GET /props (llama.cpp n_ctx) or /api/tags
+    (Ollama per-model context_length) — probed once per provider and
+    cached, so re-opening a menu never refetches. Plain OpenAI-compatible
+    endpoints carry no ctx → None, omitted gracefully in the listings."""
     entries, failures = [], []
 
     def _grab(name, base, key):
         try:
             ms = fetch_models_from(base, key, timeout=12)
+            probe = _provider_ctx_probe(base, key, timeout=4)
             for m in ms:
                 mid = m["id"]
                 if name == "opencode":
@@ -16855,15 +18004,23 @@ def _fetch_catalog_entries():
                     # OpenCode Go subscription. Present the catalog in the
                     # Go namespace so /model picks just work on Go plans.
                     mid = f"opencode-go/{mid}" if "/" not in mid else mid
-                entries.append({"id": mid, "provider": name, "pricing": m.get("pricing")})
+                _ctx = m.get("ctx") or probe.get("models", {}).get(m["id"]) \
+                    or probe.get("server")
+                entries.append({"id": mid, "provider": name,
+                                "pricing": m.get("pricing"), "ctx": _ctx})
+            _mx = probe.get("server")
+            for v in probe.get("models", {}).values():
+                _mx = max(_mx or 0, v)
+            if _mx:
+                _reg_row = PROVIDER_REGISTRY.get(name)
+                if _reg_row is not None and (_reg_row.get("max_ctx") or 0) < _mx:
+                    _reg_row["max_ctx"] = _mx
         except Exception as e:
             failures.append((name, str(e)))
 
-    # Scope: ONLY providers the user actually uses — the active provider plus
-    # entries they explicitly configured (config.json providers section).
-    # Built-in registry defaults are NOT polled: their public /v1/models
-    # (e.g. openrouter) floods the list with hundreds of models the user
-    # has no key for and cannot run.
+    # Scope: ONLY providers the user actually uses — the active provider,
+    # entries they explicitly configured (config.json providers section),
+    # and keyed registry rows. Keyless factory built-ins are NOT polled.
     try:
         with open(Config.CONFIG_FILE, 'r', encoding='utf-8') as f:
             _cfg_provs = (json.load(f) or {}).get("providers") or {}
@@ -16872,13 +18029,15 @@ def _fetch_catalog_entries():
     _sbase, _skey = (Config.API_BASE or "").rstrip('/'), Config.API_KEY
     _active = Config.PROVIDER or ""
     targets = []
+    _seen_names = set()
     if _active and Config.API_BASE:
         # Active provider: prefer its per-provider key, else the session key.
         _reg = PROVIDER_REGISTRY.get(_active) or {}
         _akey = (_reg.get("default_key") or "").strip() or _skey
         targets.append((_active, Config.API_BASE, _akey))
+        _seen_names.add(_active)
     for pname, prow in sorted(_cfg_provs.items()):
-        if pname == _active:
+        if pname in _seen_names:
             continue
         base = prow.get("api_base") or ""
         if not base:
@@ -16890,6 +18049,19 @@ def _fetch_catalog_entries():
             targets.append((pname, base, _skey))
         else:
             targets.append((pname, base, None))
+        _seen_names.add(pname)
+    # Keyed registry rows never in config.json (in-session /provider key,
+    # plugin-registered providers): they must stay visible in /model and
+    # /sam regardless of which provider is active (Bug 4).
+    for pname in sorted(PROVIDER_REGISTRY):
+        if pname in _seen_names:
+            continue
+        row = PROVIDER_REGISTRY.get(pname) or {}
+        base = (row.get("api_base") or "").strip()
+        _ks = _row_key_list(row)
+        if base and _ks:
+            targets.append((pname, base, _ks[0]))
+            _seen_names.add(pname)
 
     threads = []
     for name, base, key in targets:
@@ -16911,10 +18083,19 @@ def _fetch_catalog_entries():
     return unique, failures
 
 
-def _apply_model_selection(provider, model_id, role):
-    """Apply a picked (provider, model) to the main or subagent slot."""
+def _apply_model_selection(provider, model_id, role, ctx=None):
+    """Apply a picked (provider, model) to the main or subagent slot.
+    ctx (tokens, when the catalog knows it) persists onto the provider
+    entry as max_ctx — the token-speed metrics line and the trim budget
+    read it back."""
     t = T()
     reg = PROVIDER_REGISTRY.get(provider) or {}
+    if isinstance(ctx, int) and ctx > 0 and (reg.get("max_ctx") or 0) < ctx:
+        reg["max_ctx"] = ctx
+        try:
+            Config.set_provider_entry(provider, max_ctx=ctx)
+        except Exception:
+            pass
     if role == "subagent":
         Config.SUBAGENT_PROVIDER = provider
         Config.SUBAGENT_MODEL = model_id
@@ -16988,6 +18169,98 @@ def _offer_main_fallback(provider_name, input_fn=input):
     return False
 
 
+def cmd_sam(args_str="", input_fn=input):
+    """/sam (alias /subagent-model) — subagent model + pool picker.
+
+    Bare /sam opens the [X] checklist of models from EVERY usable
+    provider (active + configured + keyed registry rows, provider-tagged,
+    context size shown when known). Checked entries = the subagent pool
+    (Config.SUBAGENT_FALLBACKS), so /sam reflects the swarm /swarm set
+    up. /sam <model-id> pins a single model; /sam clear empties the slot
+    AND the pool (subagents follow the main model)."""
+    t = T()
+    if not args_str:
+        current = Config.SUBAGENT_MODEL or f"{t['dim']}(same as main: {Config.MODEL}){RST}"
+        print(f"  Current subagent model: {current}\n")
+        # Pool UX (Bug 3, live report 2026-12-21: "/sam only showed one
+        # endpoint instead of all models"): the picker lists models from
+        # EVERY usable provider — active, configured AND keyed registry
+        # rows — provider-tagged, [X] checklist multi-select. Checked
+        # entries = the current subagent pool, so /sam reflects the
+        # swarm /swarm set up.
+        try:
+            entries, _fails = _fetch_catalog_entries()
+        except Exception as e:
+            print(f"  {t['err']}Could not fetch models: {e}{RST}")
+            print()
+            return
+        if not entries:
+            print(f"  {t['warn']}No models available across providers.{RST}")
+            print(f"  {t['dim']}Check your API key with /provider key, or the provider may not expose /v1/models.{RST}")
+            print(f"  {t['dim']}Build a swarm first: {t['bright']}/swarm{RST}{t['dim']} (scan + pick main + pool){RST}")
+            print()
+            return
+        _main_p = (Config.PROVIDER or "").strip()
+        _pool_now = [p for p in (Config.SUBAGENT_FALLBACKS or []) if p != _main_p]
+        # rows: one per (model, provider); pre-checked = pool members
+        # (+ the single-slot pin when one is set — reflect reality)
+        _rows = []
+        _pre = []
+        for _i, m in enumerate(entries):
+            _ctx = _fmt_ctx(m.get("ctx"))
+            _rows.append({"label": m["id"][:40], "mid": "[%s]" % m["provider"],
+                         "right": _ctx or _short_base(
+                             (PROVIDER_REGISTRY.get(m["provider"]) or {})
+                             .get("api_base") or "")})
+            _prov = m["provider"]
+            _pinned = (Config.SUBAGENT_PROVIDER or "") == _prov \
+                and (Config.SUBAGENT_MODEL or "") == m["id"]
+            if _prov in _pool_now or _pinned:
+                _pre.append(_i)
+        _ok, _sel = checklist_pick(
+            "Select subagent models:",
+            _rows, multi=True, checked=_pre,
+            footer_extra="c clear (use main) · Esc cancel",
+            input_fn=input_fn)
+        if not _ok:
+            print(f"  {t['dim']}Cancelled — nothing changed.{RST}")
+            print()
+            return
+        _pool = []
+        for _i in _sel:
+            _p = entries[_i]["provider"]
+            if _p != _main_p and _p not in _pool:
+                _pool.append(_p)
+        # Whole-pool routing: drop the single subagent slot (subagents
+        # round-robin across the pool) and register the checked providers
+        # as the pool — runs route across it.
+        Config.SUBAGENT_MODEL = ""
+        Config.SUBAGENT_PROVIDER = ""
+        Config.SUBAGENT_FALLBACKS = _pool
+        Config.save_config()
+        if _pool:
+            print(f"  {t['bright']}+ Subagent pool: {', '.join(_pool)}{RST}")
+            print(f"  {t['dim']}Subagents round-robin across the main + pool"
+                  f" and fail over on errors. Pin a single model with"
+                  f" {t['bright']}/sam <model-id>{RST}{t['dim']}.{RST}")
+        else:
+            print(f"  {t['bright']}+ Subagent pool cleared — subagents use"
+                  f" the main model ({Config.MODEL}).{RST}")
+    elif args_str.strip().lower() in ("clear", "none", "reset"):
+        Config.SUBAGENT_MODEL = ""
+        Config.SUBAGENT_PROVIDER = ""
+        Config.SUBAGENT_FALLBACKS = []
+        Config.save_config()
+        print(f"  {t['bright']}+ Subagent model cleared (uses main model: {Config.MODEL}).{RST}")
+    else:
+        Config.SUBAGENT_MODEL = args_str.strip()
+        Config.SUBAGENT_PROVIDER = ""
+        Config.save_config()
+        print(f"  Subagent model set to: {args_str.strip()}")
+        print(f"  {t['dim']}Single-model pin — clear it with /sam clear to use the pool.{RST}")
+    print()
+
+
 def cmd_model_list(history=None, cmd_log=None, provider=None, search=None,
                    also_sub=False, input_fn=input):
     """Unified model browser across ALL providers.
@@ -17043,13 +18316,16 @@ def cmd_model_list(history=None, cmd_log=None, provider=None, search=None,
             is_sub = " ←sub" if (m["id"] == Config.SUBAGENT_MODEL and
                                   m["provider"] == (Config.SUBAGENT_PROVIDER or Config.PROVIDER)) else ""
             pricing = _pricing_str(m.get("pricing"))
+            ctx_tag = _fmt_ctx(m.get("ctx"))
+            ctx_str = f" {t['dim']}{ctx_tag}{RST}" if ctx_tag else ""
             mark = f"{t['bright']}{is_main}{is_sub}{RST}" if (is_main or is_sub) else ""
             print(f"  {t['primary']}{start + i:>3}.{RST} {m['id'][:44]}"
-                  f" {t['accent']}[{m['provider']}]{RST}{pricing}{mark}")
+                  f" {t['accent']}[{m['provider']}]{RST}{pricing}{ctx_str}{mark}")
 
         print(f" {t['dim']}{'─' * 72}{RST}")
         print(f"  {t['dim']}n next  p prev  /text{RST}{t['bright']} search  q{RST}{t['dim']}uit"
-              f"{t['bright']}  <number>{RST}{t['dim']} select  clear{RST}{t['dim']} (clears search){RST}")
+              f"{t['bright']}  <number>{RST}{t['dim']} select  clear{RST}{t['dim']} (clears search)"
+              f"{t['dim']}  ctx = context size when the server reports it{RST}")
         try:
             sel = input_fn(rl_prompt(f" {t['bright']}model{RST} {t['primary']}>{RST} ")).strip()
         except (EOFError, KeyboardInterrupt):
@@ -17093,7 +18369,8 @@ def cmd_model_list(history=None, cmd_log=None, provider=None, search=None,
                 if role == 'q':
                     continue
                 if role in ('2', 's', 'sub', 'subagent'):
-                    _apply_model_selection(entry["provider"], entry["id"], "subagent")
+                    _apply_model_selection(entry["provider"], entry["id"], "subagent",
+                                           ctx=entry.get("ctx"))
                     # UX fix (mirror of "Set as subagent model too?"): a
                     # SUBAGENT pick now also offers the provider as a fallback
                     # for the MAIN model.
@@ -17101,10 +18378,13 @@ def cmd_model_list(history=None, cmd_log=None, provider=None, search=None,
                                          input_fn=input_fn)
                 elif role in ('3', 'b', 'both'):
                     # Mirror into both slots: subagent model = main model.
-                    _apply_model_selection(entry["provider"], entry["id"], "main")
-                    _apply_model_selection(entry["provider"], entry["id"], "subagent")
+                    _apply_model_selection(entry["provider"], entry["id"], "main",
+                                           ctx=entry.get("ctx"))
+                    _apply_model_selection(entry["provider"], entry["id"], "subagent",
+                                           ctx=entry.get("ctx"))
                 else:
-                    _apply_model_selection(entry["provider"], entry["id"], "main")
+                    _apply_model_selection(entry["provider"], entry["id"], "main",
+                                           ctx=entry.get("ctx"))
                     # UX fix: one question away from pinning the SAME model
                     # as the subagent model (Config.SUBAGENT_MODEL = main).
                     # /model <name> --sub skips the prompt and just does it.
@@ -17125,7 +18405,8 @@ def cmd_model_list(history=None, cmd_log=None, provider=None, search=None,
                                 Config.save_config()
                                 print(f"  {t['bright']}+ {_pn} added as fallback (subagents auto-route here on failure){RST}")
                     if _sub_too:
-                        _apply_model_selection(entry["provider"], entry["id"], "subagent")
+                        _apply_model_selection(entry["provider"], entry["id"], "subagent",
+                                               ctx=entry.get("ctx"))
                 break
             else:
                 print(f"  {t['dim']}Out of range.{RST}")

@@ -95,7 +95,10 @@ def test_bare_swarm_with_scan_results(capsys):
     env = _Env()
     try:
         Config.PROVIDER = ""
-        si = ScriptedInput(["1"])
+        # two checklist steps, both default: Enter keeps the first
+        # scanned endpoint as main, Enter keeps every other endpoint in
+        # the subagent pool.
+        si = ScriptedInput(["", ""])
         members = cmd_swarm("", input_fn=si, scan_fn=_scan_two,
                             models_fn=_models_two)
         assert members == ["llamacpp-42", "ollama-7"]
@@ -109,9 +112,10 @@ def test_bare_swarm_with_scan_results(capsys):
         assert Config.API_BASE == "http://192.168.1.42:8080/v1"
         # the rest = subagent pool + fallback chain
         assert Config.SUBAGENT_FALLBACKS == ["ollama-7"]
-        # ONE question at most, and it is the main-agent pick
-        assert len(si.seen) == 1
-        assert "Main agent?" in si.seen[0][0]
+        # TWO checklist prompts: main pick + subagent pool pick
+        assert len(si.seen) == 2
+        assert "main" in si.seen[0][0].lower()
+        assert "subagent" in si.seen[1][0].lower()
         # summary printed
         out = capsys.readouterr().out
         assert "SWARM" in out
@@ -125,7 +129,7 @@ def test_bare_swarm_enter_defaults_to_first_local(capsys):
     env = _Env()
     try:
         Config.PROVIDER = ""
-        si = ScriptedInput([""])   # plain Enter
+        si = ScriptedInput(["", ""])   # plain Enter on both checklists
         members = cmd_swarm("", input_fn=si, scan_fn=_scan_two,
                             models_fn=_models_two)
         assert members[0] == "llamacpp-42"   # first scanned endpoint
@@ -189,15 +193,18 @@ def test_bare_swarm_merges_configured_providers(capsys, monkeypatch):
                                   model="bm")
         Config.PROVIDER = "cloudy"
         Config.MODEL = "cm"
-        si = ScriptedInput(["2"])   # boxy as main
+        # boxy as main: 'down' moves to the second row (boxy), space
+        # radios the [X] onto it, Enter confirms; Enter on the pool
+        # checklist keeps cloudy as the worker.
+        si = ScriptedInput(["down space", "", ""])
         members = cmd_swarm("", input_fn=si, scan_fn=lambda: [],
                             models_fn=lambda b: [])
         assert members == ["boxy", "cloudy"]
         assert Config.PROVIDER == "boxy"
         assert Config.MODEL == "bm"
         assert Config.SUBAGENT_FALLBACKS == ["cloudy"]
-        # Enter would have kept the current provider (cloudy) as main
-        assert len(si.seen) == 1
+        # Enter-only would have kept the current provider (cloudy) as main
+        assert len(si.seen) == 3
     finally:
         env.close()
 

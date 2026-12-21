@@ -1,4 +1,4 @@
-# Prism32 v7.9.6
+# Prism32 v7.9.7
 The Easiest agent to use, You never have to learn how to use prism32
 Prism32 is a self-extending, self-repairing, self-evolving hivemind program with a AI super-agent from MegaDyne Systems. One Python file, stdlib-only. A real Jarvis. It auto-detects its platform, absorbs external AI harnesses, generates plugins on the fly for missing capabilities, delegates to subagents running different models, synchronizes state through quantum context, persists everything it learns, and becomes more powerful every time you use it. There is no fixed feature ceiling — every task expands what the agent can do. it can turn any PC or low end hardware SBC or laptop etc into a robotic assistant that can control external peripherals and can also run on robots and IOT devices with shell and python on bare metal. Prism32 is the first polymorphic AI assistant and coding harness
 Prism32 uses MegadyneSystem's Tesseract hivemind technology to maximize intelligence and efficiency removing bloated A2A communication and addressing the issues with multi agent systems
@@ -628,7 +628,7 @@ Fastest path — one command:
 
 ### One-command swarm
 
-`/swarm` builds the entire multi-provider swarm by itself — scan, providers, roles, fallbacks — and asks at most **one** question:
+`/swarm` builds the entire multi-provider swarm by itself — scan, providers, roles, fallbacks — and asks exactly **two checklist questions** (main agent, subagent pool):
 
 ```text
 /swarm                    scan local + LAN, add everything, pick main → rest = workers
@@ -643,12 +643,14 @@ The bare `/swarm` flow:
 
 1. Scans local + LAN endpoints on every known OpenAI-compatible port (llama.cpp, ollama, vLLM, LM Studio, KoboldCpp, ...) and fetches each one's model list — never sending your session key to unknown hosts.
 2. Merges every already-configured provider (config.json entries and keyed registry rows — cloud providers you gave a key).
-3. If exactly one endpoint exists: it becomes the main agent, done, no questions.
-4. If several exist: one prompt — `Main agent? [1-N, Enter=1]` (default: the first local endpoint; with no scan hits, the current provider).
-5. Everything else becomes the subagent pool + fallback chain (`subagent_fallbacks`), saved to config.
-6. Prints the resulting lineup in a colored box — main, each worker with its color, and the failover order. Subagents and the main agent auto-route to the next worker on failure.
+3. Keyed AI servers with no stored key (e.g. a local Strata box whose `/v1/models` answers 401 while `/health` identifies the service) get one prompt: `Provider X needs an API key — paste it (Enter=skip):`. Enter skips the provider out of the pool with a note; a pasted key is stored and the server becomes selectable. Untouched keyed cloud factories stay out with a note pointing at `/provider key`.
+4. If exactly one endpoint exists: it becomes the main agent, done, no questions.
+5. If several exist: a `[X]` checklist — arrows move, Space toggles, `a` all, `n` none, Enter confirms — picks the **main provider + model** (default: the first local endpoint; with no scan hits, the current provider).
+6. A second `[X]` checklist picks the **subagent pool** (default: every other endpoint checked; uncheck to drop workers).
+7. The pool + fallback chain (`subagent_fallbacks`) is saved to config, with each member's discovered context size (`max_ctx`).
+8. Prints the resulting lineup in a colored box — main, each worker with its color, and the failover order. Subagents **round-robin** across the pool (each run starts on the next pool member) and auto-route to the next worker on failure.
 
-Nothing found and nothing configured prints a `/setup` hint instead. The `/provider` menu offers the same thing as `[s]warm`, and `/sam` has a `pool` option that routes subagents across the whole provider pool.
+Nothing found and nothing configured prints a `/setup` hint instead. The `/provider` menu offers the same thing as `[s]warm`, and `/sam` opens the same pool as a checklist of every provider's models.
 
 Manual equivalents:
 
@@ -883,7 +885,7 @@ Left/Right arrows     Browse main agent + active subagent sessions (while
 /pause | /unpause    Freeze/resume the whole swarm between steps (Ctrl+P too)
 /board <text>         Post to the active mission's shared board (bare /board reads it)
 /subagent-model       Pick or show default subagent model
-/sam <model>          Alias for subagent-model (clear = use the main model)
+/sam <model>          Alias for subagent-model (bare /sam = pool checklist; clear = use the main model)
 /quantum              Show shared session context
 /quantum key:value    Set a shared context value
 /quantum key:         Read a shared context value
@@ -1127,7 +1129,7 @@ Subagents are independent task runners with their own mini history. They use the
 
 **Subagent model = main model.** By default (subagent slot empty) subagents run on the *exact same model* as the main agent — no separate setup. To pin the same model explicitly into both slots, use `/model <name> --sub`, or pick `3) both` in the `/model` browser (option `2) subagent` sets the subagent slot alone; the main-model flow also asks *Set as subagent model too? [y/N]*). `/sam clear` (or `/set subagent_model clear`) empties the slot again so subagents follow the main model.
 
-**Multi-provider routing for subagents.** When a subagent's primary provider is rate-limiting or timing out after retries, the run **automatically falls back to the next provider** instead of burning its step budget on a dead endpoint: every other configured provider that has a key and an endpoint is a candidate (or pass an explicit list via `fallback_providers`). `/subagents` shows every provider a run actually used (`prov: ...`), so fallbacks are visible, not silent.
+**Multi-provider routing for subagents.** With a swarm pool registered (`/swarm` or the `/sam` checklist), subagents **round-robin across the pool**: the first run starts on the main provider, the next on the first worker, the next on the second, and so on — consecutive subagents land on *different* endpoints instead of piling onto one box. Each run's failover order is the rest of the pool behind its starting slot, and a primary that is rate-limiting or timing out after retries **automatically falls back to the next provider** instead of burning its step budget on a dead endpoint. Explicit pins (`/spawn task @provider`, the subagent slot) skip rotation and always start where you said. `/subagents` shows every provider a run actually used (`prov: ...`), so routing is visible, not silent.
 
 **Browse and steer live sessions.** While swarms run, Left/Right arrows cycle the viewed session between the main agent and every active subagent — status bar shows `[Viewing: sa_N]` plus that session's recent output (see *Session Browsing* above). `/interject <msg>` without an id steers the session you are currently viewing; `/interject <id> <msg>` always steers an explicit target.
 

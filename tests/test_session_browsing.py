@@ -71,10 +71,13 @@ class TestViewableSessions(_SessionBrowsingBase):
     def test_main_only_when_no_subagents(self):
         assert prism32.viewable_sessions() == ["main"]
 
-    def test_active_subagents_are_viewable(self):
+    def test_finished_subagents_stay_in_the_ring(self):
+        """Bug 3 (sticky view): done subagents remain browsable tabs until
+        the 1h reaper drops them — the view must survive an agent
+        finishing, and Left/Right can still move past the finished tab."""
         prism32._SUBAGENTS["sa_1"] = _FakeSA("sa_1", done=False)
         prism32._SUBAGENTS["sa_2"] = _FakeSA("sa_2", done=True)
-        assert prism32.viewable_sessions() == ["main", "sa_1"]
+        assert prism32.viewable_sessions() == ["main", "sa_1", "sa_2"]
 
     def test_order_is_main_then_subagents(self):
         prism32._SUBAGENTS["sa_2"] = _FakeSA("sa_2")
@@ -88,24 +91,36 @@ class TestCycleViewedSession(_SessionBrowsingBase):
         assert prism32.cycle_viewed_session(1) is None
         assert prism32.viewed_session() == "main"
 
-    def test_right_cycles_forward_and_wraps(self):
+    def test_right_cycles_forward_and_stops_at_last_tab(self):
+        """Bug 4: no wrap — Right stops at the last tab."""
         prism32._SUBAGENTS["sa_1"] = _FakeSA("sa_1")
         assert prism32.cycle_viewed_session(1) == "sa_1"
-        assert prism32.cycle_viewed_session(1) == "main"
+        assert prism32.cycle_viewed_session(1) is None   # edge clamp, no redraw
+        assert prism32.viewed_session() == "sa_1"
 
-    def test_left_cycles_backward_and_wraps(self):
+    def test_left_goes_back_and_stops_at_main_no_wrap(self):
+        """Bug 4: getting back to MAIN = Left all the way to tab 1."""
         prism32._SUBAGENTS["sa_1"] = _FakeSA("sa_1")
         prism32._SUBAGENTS["sa_2"] = _FakeSA("sa_2")
-        assert prism32.cycle_viewed_session(-1) == "sa_2"
+        assert prism32.cycle_viewed_session(1) == "sa_1"
+        assert prism32.cycle_viewed_session(1) == "sa_2"
         assert prism32.cycle_viewed_session(-1) == "sa_1"
         assert prism32.cycle_viewed_session(-1) == "main"
+        assert prism32.cycle_viewed_session(-1) is None  # stop at tab 1
+        assert prism32.viewed_session() == "main"
 
-    def test_viewed_subagent_that_finishes_snaps_back_to_main(self):
+    def test_viewed_subagent_that_finishes_stays_viewed(self):
+        """Bug 3: the view is STICKY — an agent finishing (posting its
+        final output) must not snap the panel back to main."""
         sa = _FakeSA("sa_1")
         prism32._SUBAGENTS["sa_1"] = sa
         prism32.cycle_viewed_session(1)
         assert prism32.viewed_session() == "sa_1"
         sa.done = True
+        assert prism32.viewed_session() == "sa_1", \
+            "view snapped back to main when the agent finished"
+        # Falls back ONLY when the session is truly gone (reaped).
+        prism32._SUBAGENTS.pop("sa_1", None)
         assert prism32.viewed_session() == "main"
 
     def test_viewed_session_snippet_shows_recent_output(self):
@@ -197,13 +212,24 @@ class TestArrowKeyBrowsing(_SessionBrowsingBase):
         assert self._poll_key(b"\x1b[C") is None
         assert prism32.viewed_session() == "sa_2"
         assert self._poll_key(b"\x1b[C") is None
-        assert prism32.viewed_session() == "main"
+        assert prism32.viewed_session() == "sa_2", "Right must stop at the last tab (no wrap)"
 
-    def test_left_arrow_cycles_to_previous_session(self):
+    def test_left_arrow_stops_at_main(self):
+        """Bug 4: Left from tab 1 (main) is a no-op — going back to main is
+        Left all the way from wherever you are, never a wrap-around."""
         prism32._SUBAGENTS["sa_1"] = _FakeSA("sa_1")
         prism32._SUBAGENTS["sa_2"] = _FakeSA("sa_2")
         assert self._poll_key(b"\x1b[D") is None
-        assert prism32.viewed_session() == "sa_2"
+        assert prism32.viewed_session() == "main"
+        # From sa_2, Left walks back toward main and stops there.
+        prism32.cycle_viewed_session(1)   # sa_1
+        prism32.cycle_viewed_session(1)   # sa_2
+        assert self._poll_key(b"\x1b[D") is None
+        assert prism32.viewed_session() == "sa_1"
+        assert self._poll_key(b"\x1b[D") is None
+        assert prism32.viewed_session() == "main"
+        assert self._poll_key(b"\x1b[D") is None
+        assert prism32.viewed_session() == "main", "Left must stop at tab 1"
 
     def test_arrow_keys_do_not_cancel_agent(self):
         prism32._SUBAGENTS["sa_1"] = _FakeSA("sa_1")
@@ -313,7 +339,7 @@ class TestSessionPanel(_SessionBrowsingBase):
 
 
 class TestPanelSwitchKeys(_SessionBrowsingBase):
-    """Left/Right draws the full panel; Escape returns to the main view."""
+    """Left/Right draws the full panel; Escape only cancels (Bug 4)."""
 
     def _poll_key(self, data, select_tail=False, resolve_escape=False):
         """Drive one _interjection_poll() pass. `select_tail` simulates a
@@ -399,15 +425,19 @@ class TestPanelSwitchKeys(_SessionBrowsingBase):
         assert "\x1b[2J" in out, "panel switch must clear the whole terminal"
         assert "fake task" in out
 
-    def test_escape_returns_to_main_view_without_cancelling(self):
+    def test_escape_from_subagent_panel_cancels_and_keeps_view(self):
+        """Bug 4 (user report 2026-12: 'esc to main menu didn't work and
+        stopped agent, don't have esc to main view'): Escape NEVER changes
+        the viewed session — its only meaning is cancel-the-agent. Going
+        back to main is Left arrows, all the way to tab 1."""
         prism32._SUBAGENTS["sa_1"] = _FakeSA("sa_1")
         prism32.cycle_viewed_session(1)          # now viewing sa_1
         assert prism32.viewed_session() == "sa_1"
         out = self._poll_key(b"\x1b", select_tail=True, resolve_escape=True)
-        assert out is None
-        assert prism32.viewed_session() == "main", "Escape did not return to main view"
-        assert not self._cancel_at_exit, \
-            "Escape from a subagent panel must not cancel the agent"
+        assert out is prism32._INTERJECTION_CANCEL
+        assert self._cancel_at_exit, "Escape must keep its cancel meaning"
+        assert prism32.viewed_session() == "sa_1", \
+            "Escape must not change the viewed session"
 
     def test_escape_parks_instead_of_firing_on_the_50ms_guess(self):
         """A lone ESC byte may be byte 1 of a split arrow (SSH): the
@@ -492,15 +522,18 @@ class TestSplitArrowBytes(_SessionBrowsingBase):
 
     def test_split_left_arrow_navigates_without_cancelling(self):
         """ESC now, [D 120ms later (past the 50ms guess, inside the
-        deferral window): Left must cycle, the agent must survive."""
+        deferral window): from sa_2, Left must cycle to sa_1 and the
+        agent must survive."""
         prism32._SUBAGENTS["sa_1"] = _FakeSA("sa_1")
         prism32._SUBAGENTS["sa_2"] = _FakeSA("sa_2")
+        prism32.cycle_viewed_session(1)   # sa_1
+        prism32.cycle_viewed_session(1)   # sa_2
         with _ScriptedKeys([b"\x1b", b"[D"], late=[False, True]):
             self._reset_reader_state()
             assert prism32._interjection_poll() is None   # ESC parked
-            assert prism32.viewed_session() == "main", "ESC fired on the 50ms guess"
+            assert prism32.viewed_session() == "sa_2", "ESC fired on the 50ms guess"
             assert prism32._interjection_poll() is None   # tail → Left
-        assert prism32.viewed_session() == "sa_2"
+        assert prism32.viewed_session() == "sa_1"
         assert not prism32.agent_cancel_requested()
         assert prism32._INTERJECTION_BUF == "", "arrow tail typed as junk"
 
@@ -514,23 +547,23 @@ class TestSplitArrowBytes(_SessionBrowsingBase):
         assert not prism32.agent_cancel_requested()
 
     def test_tail_split_from_itself_still_navigates(self):
-        """Pathological split: ESC, then '[', then 'D' — each its own read."""
+        """Pathological split: ESC, then '[', then 'C' — each its own read."""
         prism32._SUBAGENTS["sa_1"] = _FakeSA("sa_1")
-        with _ScriptedKeys([b"\x1b", b"[", b"D"], late=[False, True, True]):
+        with _ScriptedKeys([b"\x1b", b"[", b"C"], late=[False, True, True]):
             self._reset_reader_state()
             assert prism32._interjection_poll() is None   # ESC parked
             assert prism32._interjection_poll() is None   # '[' buffered
-            assert prism32._interjection_poll() is None   # 'D' completes
+            assert prism32._interjection_poll() is None   # 'C' completes
         assert prism32.viewed_session() == "sa_1"
         assert prism32._INTERJECTION_BUF == ""
 
     def test_two_arrows_in_one_chunk_both_navigate(self):
         prism32._SUBAGENTS["sa_1"] = _FakeSA("sa_1")
         prism32._SUBAGENTS["sa_2"] = _FakeSA("sa_2")
-        with _ScriptedKeys([b"\x1b[D\x1b[D"]):
+        with _ScriptedKeys([b"\x1b[C\x1b[C"]):
             self._reset_reader_state()
             assert prism32._interjection_poll() is None
-        assert prism32.viewed_session() == "sa_1", "both arrows must cycle"
+        assert prism32.viewed_session() == "sa_2", "both arrows must cycle"
         assert prism32._INTERJECTION_BUF == ""
 
     def test_lone_escape_resolves_to_cancel_after_window(self):
