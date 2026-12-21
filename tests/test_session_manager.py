@@ -2,11 +2,19 @@
 
 Covers the redesigned session machinery:
 - Lifecycle: active (attached, .live lock + heartbeat) → closed (clean
-  exit paths) / interrupted (process died: stale lock + recent
+  exit paths, /stop) / interrupted (process died: stale lock + recent
   last_seen, detected on the next load).
+- Reboot survival: pid recycling (a living FOREIGN process holding the
+  old pid must read as stale — /proc cmdline verified), backwards
+  clock jumps tolerated.
 - The managed /resume screen: status icons, ordering (interrupted
-  first, then recency), keys (open, delete-with-confirm, archive,
-  --archived view, refresh, quit).
+  first, then recency), keys (open, stop-with-confirm, delete-with-
+  confirm, archive, --archived view, refresh, quit) — and the STARTUP
+  picker: Enter (empty input) = new session (the default action),
+  [g] quick-resumes the most recent interrupted session.
+- /stop REPL command: current session closes gracefully (saved,
+  status=closed, lock released) and a NEW session starts in-place;
+  agent-usable from execute blocks (main agent only).
 - Interrupted resume: full working context (history, cwd, metrics),
   mission link prompt, dead background ops marked uncertain, recovery
   banner.
@@ -15,6 +23,7 @@ Covers the redesigned session machinery:
 """
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -28,7 +37,7 @@ from prism32 import (Config, SYSTEM_PROMPT, strip_ansi,
                      delete_session, archive_session, unarchive_session,
                      list_archived_sessions, save_current_session,
                      render_session_table, session_manager_ui,
-                     session_startup_pick, _extract_title)
+                     session_startup_pick, stop_session, _extract_title)
 
 
 HIST = [
@@ -82,7 +91,8 @@ def _read_lock(sid):
 
 
 def _backdate_json(sid, field, delta_seconds):
-    """Shift a session JSON timestamp into the past."""
+    """Shift a session JSON timestamp into the past (negative delta:
+    into the FUTURE — the clock-jumped-backwards case)."""
     from datetime import datetime, timedelta
     path = os.path.join(Config.SESSION_DIR, sid + ".json")
     with open(path, "r", encoding="utf-8") as f:
@@ -90,6 +100,30 @@ def _backdate_json(sid, field, delta_seconds):
     data[field] = (datetime.now() - timedelta(seconds=delta_seconds)).isoformat()
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
+
+
+def _mark_interrupted(sid, age_seconds=600):
+    """Craft a persisted interrupted session (what a crash + next-boot
+    stale-lock scan leaves behind)."""
+    from datetime import datetime, timedelta
+    path = os.path.join(Config.SESSION_DIR, sid + ".json")
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    data["status"] = "interrupted"
+    data["last_seen"] = (datetime.now()
+                         - timedelta(seconds=age_seconds)).isoformat()
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    lock = os.path.join(Config.SESSION_DIR, sid + ".live")
+    if os.path.exists(lock):
+        os.remove(lock)
+
+
+def _script_picker(monkeypatch, replies):
+    """Feed scripted lines to the session picker's input seam."""
+    it = iter(replies)
+    monkeypatch.setattr(prism32, "_session_picker_input",
+                        lambda prompt: next(it))
 
 
 # ── Lifecycle: active / closed / interrupted ────────────────────────
@@ -240,9 +274,11 @@ class TestPickerRendering:
         assert "3 msg" in text
         assert "netshare cloud build" in text
         assert "3h ago" in text and "5d ago" in text
-        # keybar
+        # keybar (mid-session /resume view): Enter is the default
+        # dismiss, stop is a first-class action
         assert "[1-9] open" in text
-        assert "[n] new" in text and "[d] delete" in text
+        assert "[Enter] cancel" in text
+        assert "[d] delete" in text and "[s] stop" in text
         assert "[a] archive" in text and "[r] refresh" in text and "[q] quit" in text
         # box drawing
         assert "┌" in text and "└" in text
@@ -374,6 +410,339 @@ class TestPickerKeys:
         self._script(monkeypatch, ["1"])
         data = session_startup_pick()
         assert data["id"] == "boot1"
+
+
+# ── Startup picker: Enter = new session (the default action) ────────
+
+class TestStartupEnterDefault:
+    def test_enter_empty_input_starts_new_session(self, sessions_dir,
+                                                  monkeypatch):
+        """Boot picker: an empty line (Enter) picks a NEW session — no
+        explicit choice needed (user request: default to new)."""
+        save_session("enter1", HIST, [])
+        _script_picker(monkeypatch, [""])
+        assert session_startup_pick() is None
+
+    def test_enter_in_midsession_picker_dismisses(self, sessions_dir,
+                                                  monkeypatch):
+        """Mid-session /resume: Enter dismisses the picker and keeps the
+        current session (the same return value as q — nothing loads)."""
+        save_session("enter2", HIST, [])
+        _script_picker(monkeypatch, [""])
+        assert session_manager_ui() is None
+
+    def test_startup_keybar_documents_enter_default(self, sessions_dir):
+        save_session("enter3", HIST, [])
+        text = "\n".join(strip_ansi(l) for l in
+                         render_session_table(list_sessions(), startup=True))
+        assert "[Enter] new session" in text
+        assert "[s] stop" in text
+
+    def test_midsession_keybar_shows_cancel(self, sessions_dir):
+        save_session("enter4", HIST, [])
+        text = "\n".join(strip_ansi(l)
+                        for l in render_session_table(list_sessions()))
+        assert "[Enter] cancel" in text
+
+    def test_startup_picker_shows_enter_keybar_and_g_hint(
+            self, sessions_dir, monkeypatch, capsys):
+        save_session("enter5", HIST, [])
+        _mark_interrupted("enter5", age_seconds=90)
+        _script_picker(monkeypatch, ["q"])
+        assert session_startup_pick() is None
+        out = capsys.readouterr().out
+        assert "[Enter] new session" in out
+        assert "([g] resume last: netshare cloud build)" in out
+
+
+# ── Reboot survival: pid recycling, recycled-pid trap, clock jumps ──
+
+class TestRebootSurvival:
+    def test_reboot_recycled_pid_marked_interrupted(self, sessions_dir):
+        """The reboot trap: the lock's pid is ALIVE after the reboot —
+        but it is a DIFFERENT process (the OS recycled the pid). A
+        living foreign pid must not pass as the dead prism32 owner:
+        the session reads interrupted and survives for a full-context
+        resume."""
+        sleeper = subprocess.Popen(["sleep", "30"])
+        try:
+            save_session("rb1", HIST, [])          # was active pre-reboot
+            _backdate_json("rb1", "last_seen", 3600)  # recent heartbeat
+            _write_lock("rb1", sleeper.pid)        # pid now owned by `sleep`
+            assert prism32._pid_alive(sleeper.pid)
+            by_id = {s["id"]: s for s in list_sessions()}
+            assert by_id["rb1"]["status"] == "interrupted"
+            # persisted, and the recycled lock is consumed
+            assert load_session("rb1")["status"] == "interrupted"
+            assert not os.path.exists(os.path.join(str(sessions_dir),
+                                                   "rb1.live"))
+        finally:
+            sleeper.terminate()
+            sleeper.wait()
+
+    def test_pid_is_prism32_cmdline_verification(self, monkeypatch):
+        """_pid_is_prism32 verifies the command line, not just liveness."""
+        sleeper = subprocess.Popen(["sleep", "30"])
+        try:
+            assert prism32._pid_alive(sleeper.pid)
+            # alive + prism32 cmdline → a real owner
+            monkeypatch.setattr(prism32, "_pid_cmdline",
+                                lambda pid: "python3 /opt/prism32.py --serve")
+            assert prism32._pid_is_prism32(sleeper.pid) is True
+            # alive + foreign cmdline → recycled pid, not an owner
+            monkeypatch.setattr(prism32, "_pid_cmdline",
+                                lambda pid: "/usr/lib/systemd/systemd --user")
+            assert prism32._pid_is_prism32(sleeper.pid) is False
+            # alive + uninspectable cmdline → liveness fallback
+            monkeypatch.setattr(prism32, "_pid_cmdline", lambda pid: "")
+            assert prism32._pid_is_prism32(sleeper.pid) is True
+            # own pid → prism32 by definition (we ARE the process)
+            assert prism32._pid_is_prism32(os.getpid()) is True
+        finally:
+            sleeper.terminate()
+            sleeper.wait()
+        # dead pid → never live
+        gone = subprocess.Popen(["sleep", "0.05"])
+        gone.wait()
+        if not prism32._pid_alive(gone.pid):   # skip if instantly recycled
+            assert prism32._pid_is_prism32(gone.pid) is False
+
+    def test_lock_is_live_requires_prism32_pid(self, sessions_dir):
+        sleeper = subprocess.Popen(["sleep", "30"])
+        try:
+            _write_lock("rb2", sleeper.pid)
+            assert prism32._pid_alive(sleeper.pid)
+            # alive-but-foreign pid in the lock → NOT live (rebooted)
+            assert prism32._session_lock_is_live("rb2") is False
+            # own pid (we are prism32) → live
+            _write_lock("rb2", os.getpid())
+            assert prism32._session_lock_is_live("rb2") is True
+        finally:
+            sleeper.terminate()
+            sleeper.wait()
+
+    def test_recycled_pid_stays_active_when_cmdline_is_prism32(
+            self, sessions_dir, monkeypatch):
+        """Only a genuine prism32 cmdline keeps a lock live — the
+        resolver must not demote a real remote-owner session."""
+        sleeper = subprocess.Popen(["sleep", "30"])
+        try:
+            save_session("rb3", HIST, [])
+            _write_lock("rb3", sleeper.pid)
+            monkeypatch.setattr(prism32, "_pid_cmdline",
+                                lambda pid: "python3 /opt/prism32.py")
+            by_id = {s["id"]: s for s in list_sessions()}
+            assert by_id["rb3"]["status"] == "active"
+            assert os.path.exists(os.path.join(str(sessions_dir), "rb3.live"))
+        finally:
+            sleeper.terminate()
+            sleeper.wait()
+
+    def test_pid1_style_recycled_lock_is_stale(self, sessions_dir):
+        """PID 1 is alive after any reboot and is never prism32 — a
+        lock naming it must read as stale (interrupted)."""
+        if not os.path.isfile("/proc/1/cmdline"):
+            pytest.skip("no /proc/1/cmdline on this platform")
+        with open("/proc/1/cmdline", "rb") as f:
+            cmd = f.read().decode("utf-8", "replace").replace("\x00", " ")
+        if "prism32" in cmd.lower() or not cmd.strip():
+            pytest.skip("pid 1 is not inspectable as a foreign process here")
+        save_session("rb4", HIST, [])
+        _backdate_json("rb4", "last_seen", 600)
+        _write_lock("rb4", 1)
+        assert prism32._session_lock_is_live("rb4") is False
+        by_id = {s["id"]: s for s in list_sessions()}
+        assert by_id["rb4"]["status"] == "interrupted"
+
+    def test_backwards_clock_future_last_seen_is_interrupted(self, sessions_dir):
+        """Clock jumped BACK over the reboot: last_seen sits in the
+        FUTURE — that is 'recent', never closed-stale."""
+        save_session("rb5", HIST, [])
+        _backdate_json("rb5", "last_seen", -7200)   # 2h in the future
+        _write_lock("rb5", 999999)
+        by_id = {s["id"]: s for s in list_sessions()}
+        assert by_id["rb5"]["status"] == "interrupted"
+        assert load_session("rb5")["status"] == "interrupted"
+
+    def test_interrupted_session_survives_reboot_listing_first(
+            self, sessions_dir, monkeypatch):
+        """End-to-end: after the reboot, the first launch's picker shows
+        the previously-active session as ◔ interrupted (it survives)
+        and the user resumes it with full context."""
+        save_session("rb6", HIST, [])
+        _backdate_json("rb6", "last_seen", 1800)
+        _write_lock("rb6", 999999)          # dead pid: the crash
+        _script_picker(monkeypatch, ["1"])
+        data = session_startup_pick()
+        assert data is not None and data["id"] == "rb6"
+        assert data["history"] == HIST
+
+
+# ── [g] quick-resume: most recent interrupted session ───────────────
+
+class TestQuickResume:
+    def test_g_opens_most_recent_interrupted(self, sessions_dir, monkeypatch):
+        save_session("qa", HIST, [])
+        _mark_interrupted("qa", age_seconds=7200)   # older crash
+        save_session("qb", HIST, [])
+        _mark_interrupted("qb", age_seconds=300)    # most recent crash
+        _script_picker(monkeypatch, ["g"])
+        data = session_startup_pick()
+        assert data is not None and data["id"] == "qb"
+
+    def test_g_hint_rendered_only_in_startup_table(self, sessions_dir):
+        save_session("qc", HIST, [])
+        _mark_interrupted("qc", age_seconds=60)
+        sessions = list_sessions()
+        startup_text = "\n".join(strip_ansi(l) for l in
+                                 render_session_table(
+                                     sessions, startup=True,
+                                     quick_resume="netshare cloud build"))
+        assert "([g] resume last: netshare cloud build)" in startup_text
+        mid_text = "\n".join(strip_ansi(l) for l in
+                             render_session_table(sessions))
+        assert "[g] resume last" not in mid_text
+
+    def test_g_without_interrupted_is_not_a_key(self, sessions_dir,
+                                                monkeypatch, capsys):
+        save_session("qd", HIST, [], status="closed")
+        _script_picker(monkeypatch, ["g", "q"])
+        assert session_startup_pick() is None
+        # unknown key → the Keys help line, not a crash or a load
+        assert "Keys:" in capsys.readouterr().out
+
+
+# ── [s] stop key: graceful close without deleting ───────────────────
+
+class TestStopKey:
+    def test_stop_active_session_closes_keeps_file(self, sessions_dir,
+                                                   monkeypatch):
+        save_session("st1", HIST, [])
+        _write_lock("st1", os.getpid())       # attached (own pid = prism32)
+        _script_picker(monkeypatch, ["s 1", "y", "q"])
+        session_manager_ui()
+        # file KEPT, listed as ○ closed, lock gone
+        assert os.path.exists(os.path.join(str(sessions_dir), "st1.json"))
+        assert not os.path.exists(os.path.join(str(sessions_dir), "st1.live"))
+        assert load_session("st1")["status"] == "closed"
+        by_id = {s["id"]: s for s in list_sessions()}
+        assert by_id["st1"]["status"] == "closed"
+
+    def test_stop_requires_confirmation(self, sessions_dir, monkeypatch):
+        save_session("st2", HIST, [])
+        _write_lock("st2", os.getpid())
+        _script_picker(monkeypatch, ["s 1", "n", "q"])
+        session_manager_ui()
+        assert load_session("st2")["status"] == "active"
+        assert os.path.exists(os.path.join(str(sessions_dir), "st2.live"))
+
+    def test_bare_s_prompts_for_number(self, sessions_dir, monkeypatch):
+        save_session("st3", HIST, [])
+        _script_picker(monkeypatch, ["s", "1", "y", "q"])
+        session_manager_ui()
+        assert load_session("st3")["status"] == "closed"
+
+    def test_stop_interrupted_finalizes_closed(self, sessions_dir,
+                                               monkeypatch):
+        save_session("st4", HIST, [])
+        _mark_interrupted("st4", age_seconds=600)
+        _script_picker(monkeypatch, ["s 1", "y", "q"])
+        session_manager_ui()
+        assert load_session("st4")["status"] == "closed"
+        assert os.path.exists(os.path.join(str(sessions_dir), "st4.json"))
+
+    def test_stop_closed_session_stays_closed(self, sessions_dir,
+                                              monkeypatch):
+        save_session("st5", HIST, [], status="closed")
+        _script_picker(monkeypatch, ["s 1", "y", "q"])
+        session_manager_ui()
+        assert load_session("st5")["status"] == "closed"
+        assert os.path.exists(os.path.join(str(sessions_dir), "st5.json"))
+
+    def test_stopped_session_owner_resave_reactivates(self, sessions_dir):
+        """Documented behavior: a stop only marks the FILE — a
+        still-running owner process re-marks the session active on its
+        next save (its save_session defaults to active + re-locks)."""
+        save_session("st6", HIST, [])
+        _write_lock("st6", os.getpid())
+        assert stop_session("st6") is True
+        assert load_session("st6")["status"] == "closed"
+        assert not os.path.exists(os.path.join(str(sessions_dir), "st6.live"))
+        # the owner process's next save:
+        save_session("st6", HIST + [{"role": "user", "content": "more"}], [])
+        assert load_session("st6")["status"] == "active"
+        assert os.path.exists(os.path.join(str(sessions_dir), "st6.live"))
+
+
+# ── /stop command: REPL + agent (execute block) ──────────────────────
+
+class TestStopCommand:
+    def test_stop_current_closes_and_starts_new(self, sessions_dir):
+        """The /stop REPL unit: the current session is saved, closed
+        (status=closed, lock released, file kept) and the operator
+        lands in a NEW session in the same process."""
+        prism32._CURRENT_SESSION_ID = "cmd1"
+        hist = list(HIST)
+        cmdl = [("bash", "ls")]
+        msg = prism32.cmd_session_stop_current(hist, cmdl)
+        # old session: persisted BEFORE closing, then closed, lock gone
+        data = load_session("cmd1")
+        assert data["status"] == "closed"
+        assert not os.path.exists(os.path.join(str(sessions_dir), "cmd1.live"))
+        assert any(m.get("content") == "netshare cloud build"
+                   for m in data["history"])
+        # new session started in-place: fresh history, no current id
+        assert prism32._CURRENT_SESSION_ID is None
+        assert [m["role"] for m in hist] == ["system"]
+        assert cmdl == []
+        assert "New session started" in msg
+        assert "cmd1" in msg
+
+    def test_stop_current_with_nothing_running(self, sessions_dir):
+        hist = [{"role": "system", "content": "sys"}]
+        msg = prism32.cmd_session_stop_current(hist, [])
+        assert "No session to stop" in msg
+
+    def test_agent_stop_from_execute_block(self, sessions_dir):
+        """The agent may stop its own session on operator request —
+        from an execute block, via the agent command router."""
+        prism32._CURRENT_SESSION_ID = "ag1"
+        save_session("ag1", HIST, [])
+        out = prism32._try_plugin_cmd("/stop", history=list(HIST), who="main")
+        assert out and "stopped" in out.lower()
+        assert load_session("ag1")["status"] == "closed"
+        assert prism32._CURRENT_SESSION_ID is None
+        assert not os.path.exists(os.path.join(str(sessions_dir), "ag1.live"))
+
+    def test_subagent_cannot_stop_main_session(self, sessions_dir):
+        """Subagents/shards must not close the operator's session."""
+        prism32._CURRENT_SESSION_ID = "ag2"
+        save_session("ag2", HIST, [])
+        try:
+            out = prism32._try_plugin_cmd("/stop", history=list(HIST),
+                                          who="shard_sa_9")
+            assert "main-agent only" in out
+            assert load_session("ag2")["status"] == "active"
+        finally:
+            prism32._release_session_lock("ag2")
+
+    def test_stop_routes_when_no_session(self):
+        """The agent-command router must answer /stop (never fall
+        through to the shell) even with nothing running."""
+        out = prism32._try_plugin_cmd("/stop", history=None, who="main")
+        assert out is not None and "no session running" in out
+
+    def test_main_wiring_exists(self):
+        """The REPL /stop handler and the startup-picker guards are
+        wired in main() (source-level pin, like the surface test)."""
+        src = os.path.join(os.path.dirname(__file__), "..", "prism32.py")
+        with open(src, "r", encoding="utf-8") as f:
+            source = f.read()
+        assert "cmd_session_stop_current(history, cmd_log)" in source
+        assert "session_manager_ui(startup=True)" in source
+        # non-tty / --goal / --resume-mission runs skip the picker
+        assert "not getattr(args, 'goal', None)" in source
+        assert "not getattr(args, 'resume_mission', None)" in source
 
 
 # ── Interrupted resume: full-context recovery ──────────────────────
@@ -534,15 +903,33 @@ class TestPromptAndHelpAccuracy:
         assert "10. Sessions auto-save. You" not in SYSTEM_PROMPT
 
     def test_system_prompt_resume_claims(self):
-        assert "/resume screen (also shown at startup)" in SYSTEM_PROMPT
+        assert "/resume screen (also shown at startup" in SYSTEM_PROMPT
         assert "FULL working context" in SYSTEM_PROMPT
         assert "Interrupted sessions sort first" in SYSTEM_PROMPT
+
+    def test_system_prompt_documents_enter_default_and_quick_resume(self):
+        assert "Enter starts a NEW session" in SYSTEM_PROMPT
+        assert "[g] resumes the most recent interrupted one" in SYSTEM_PROMPT
+
+    def test_system_prompt_advertises_stop(self):
+        # agent-usable: the agent may stop its own session on request
+        assert "/stop — stop the CURRENT session" in SYSTEM_PROMPT
+        assert "main agent only" in SYSTEM_PROMPT
+        assert "/stop (stop the current session on operator request" \
+            in SYSTEM_PROMPT
 
     def test_help_lists_new_resume_behavior(self):
         help_text = prism32.get_cmd_help()
         assert "Session manager" in help_text
         assert "--archived" in help_text
         assert "/resume" in help_text
+        assert "open/stop/delete/archive" in help_text
+
+    def test_help_lists_stop_command(self):
+        help_text = prism32.get_cmd_help()
+        assert "/stop" in help_text
+        assert "Stop the current session" in help_text
+        assert "no exit needed" in help_text
 
     def test_no_stale_resume_claims_in_help(self):
         help_text = prism32.get_cmd_help()
@@ -568,7 +955,9 @@ class TestPy37Compliance:
         with open(src, "r", encoding="utf-8") as f:
             source = f.read()
         for name in ("SESSION_STATUS_INTERRUPTED", "_resolve_stale_locks",
-                     "render_session_table", "session_manager_ui",
-                     "session_startup_pick", "_session_apply_recovery",
-                     "archive_session", "unarchive_session"):
+                      "render_session_table", "session_manager_ui",
+                      "session_startup_pick", "_session_apply_recovery",
+                      "archive_session", "unarchive_session",
+                      "stop_session", "_pid_is_prism32", "_pid_cmdline",
+                      "cmd_session_stop_current"):
             assert ("def %s" % name) in source or ("%s =" % name) in source, name

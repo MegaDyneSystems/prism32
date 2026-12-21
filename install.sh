@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ═══════════════════════════════════════════════════════════════
-#  Prism32 — MegaDyne Systems Installer v7.10.1
+#  Prism32 — MegaDyne Systems Installer v7.10.6
 #  Idempotent, validated, user-friendly
 # ═══════════════════════════════════════════════════════════════
 set -euo pipefail
@@ -182,7 +182,7 @@ EP_MODELS_FALLBACK=(
 # ═══════════════════════════════════════════════════════════════
 echo ""
 emit "  ${CY}${BLD}══════════════════════════════════════════════════════════${RST}"
-emit "  ${CY}${BLD}                    Prism32 Installer v7.10.1${RST}"
+emit "  ${CY}${BLD}                    Prism32 Installer v7.10.6${RST}"
 emit "  ${CY}${BLD}                MegaDyne Systems (MDS) Edition${RST}"
 emit "  ${CY}${BLD}══════════════════════════════════════════════════════════${RST}"
 echo ""
@@ -494,54 +494,97 @@ else
   ALL_PROVIDERS="{}"
 
 # ── Auto-scan for remote llama.cpp instances on the local network ──
-# Probes common llama.cpp server ports on the local subnet and nearby
-# hosts. Returns a JSON array of discovered instances.
+# Probes common llama.cpp server ports on the local subnet (and
+# localhost) and returns a JSON array of discovered instances.
+#
+# Parallel + fast (live report 2026-12-21: "install scan takes long"):
+#   - every (ip, port) pair is TCP-preflighted at 0.45s BEFORE any HTTP
+#     (a dead host costs one short TCP window, not a full HTTP timeout);
+#   - probes run as bounded batches with an explicit wait per batch (the
+#     shell "parallel & + wait" pattern, in the embedded Python the
+#     installer always has — install.sh hard-requires a Python 3 anyway);
+#     the batch bound matches the in-app scanner (256 in-flight sockets:
+#     2805 dead TCP probes × 0.45s ÷ 256 ≈ 5s, vs 32 workers ≈ 35s);
+#   - NO partial-results cap: the old as_completed(timeout=15) abandoned
+#     most of the /24 mid-scan (endpoints silently missed);
+#   - /v1/models gets ONE cold-start retry at a longer deadline — a
+#     llama.cpp box loading a 35B model from disk needs 10-60s before
+#     it answers; the first fetch gets 2.5s, the retry 12s;
+#   - localhost (127.0.0.1) is always probed too.
+# Env overrides (used by the regression tests): PRISM32_SCAN_SUBNET,
+# PRISM32_SCAN_PORTS (comma list), PRISM32_SCAN_LOCALHOST=0 to skip.
 _scan_remote_llama() {
   "$PY3" << 'PYEOF'
-import socket, struct, sys, urllib.request, json, concurrent.futures, os
+import socket, sys, urllib.request, json, os
+import concurrent.futures
 
-def _probe(ip, port, timeout=1.5):
-    """Return (ip, port, models_list, banner) if a llama.cpp/OpenAI-compatible server is found."""
-    url = "http://{0}:{1}/v1/models".format(ip, port)
+TCP_TIMEOUT = 0.45         # dead host: one short TCP window, not 1.5s HTTP
+HTTP_TIMEOUT = 2.5         # warm /v1/models answers in well under this
+HTTP_RETRY_TIMEOUT = 12.0   # cold-start: model still loading from disk
+BATCH = 256                # bounded in-flight probes (matches in-app scan)
+
+def _tcp_ok(ip, port, timeout=TCP_TIMEOUT):
     try:
+        with socket.create_connection((ip, port), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+def _probe(ip, port):
+    """Return (ip, port, models_list, banner) for one AI server."""
+    if not _tcp_ok(ip, port):
+        return None
+    def _fetch(timeout):
+        url = "http://{0}:{1}/v1/models".format(ip, port)
         req = urllib.request.Request(url, headers={"User-Agent": "Prism32-Installer"})
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            data = json.loads(r.read().decode("utf-8", errors="replace"))
-            # Accept every OpenAI-compatible shape: data[].id (OpenAI/vLLM),
-            # models[].name/.model (llama.cpp, KoboldCpp legacy), bare list.
-            # HTML pages / 404s / JSON without models fail json.loads or the
-            # empty check below — proof of AI-ness before a host is added.
-            if isinstance(data, dict) and isinstance(data.get("data"), list):
-                models = [m.get("id") or m.get("name") or "" for m in data["data"]]
-            elif isinstance(data, dict) and isinstance(data.get("models"), list):
-                models = [m.get("id") or m.get("name") or m.get("model") or "" for m in data["models"]]
-            elif isinstance(data, list):
-                models = [m.get("id") or m.get("name") or "" for m in data]
-            else:
-                models = []
-            models = [m for m in models if m]
-            # Require non-empty model list to avoid false positives (router
-            # admin APIs, web apps, tunnels on common ports)
-            if not models:
+            return json.loads(r.read().decode("utf-8", errors="replace"))
+    def _parse(data):
+        # Accept every OpenAI-compatible shape: data[].id (OpenAI/vLLM),
+        # models[].name/.model (llama.cpp, KoboldCpp legacy), bare list.
+        # HTML pages / 404s / JSON without models fail json.loads or the
+        # empty check below — proof of AI-ness before a host is added.
+        if isinstance(data, dict) and isinstance(data.get("data"), list):
+            models = [m.get("id") or m.get("name") or "" for m in data["data"]]
+        elif isinstance(data, dict) and isinstance(data.get("models"), list):
+            models = [m.get("id") or m.get("name") or m.get("model") or "" for m in data["models"]]
+        elif isinstance(data, list):
+            models = [m.get("id") or m.get("name") or "" for m in data]
+        else:
+            models = []
+        return [m for m in models if m]
+    try:
+        try:
+            models = _parse(_fetch(HTTP_TIMEOUT))
+        except Exception as e:
+            # Cold-start retry: only for network TIMEOUTS — a box whose
+            # model is loading from disk; HTTP 401/404/HTML answers fail
+            # instantly and are NOT retried.
+            if "timed out" not in str(e).lower() and "timeout" not in str(e).lower():
                 return None
-            # Also try /health for llama.cpp-specific banner
-            banner = ""
-            try:
-                req2 = urllib.request.Request("http://{0}:{1}/health".format(ip, port),
-                                              headers={"User-Agent": "Prism32-Installer"})
-                with urllib.request.urlopen(req2, timeout=1) as r2:
-                    h = r2.read().decode("utf-8", errors="replace")
-                    if "llama" in h.lower() or "model" in h.lower():
-                        banner = h[:120]
-            except Exception:
-                pass
-            return {"ip": ip, "port": port, "models": models[:8], "banner": banner}
+            models = _parse(_fetch(HTTP_RETRY_TIMEOUT))
     except Exception:
         return None
+    # Require non-empty model list to avoid false positives (router
+    # admin APIs, web apps, tunnels on common ports)
+    if not models:
+        return None
+    # Also try /health for llama.cpp-specific banner
+    banner = ""
+    try:
+        req2 = urllib.request.Request("http://{0}:{1}/health".format(ip, port),
+                                      headers={"User-Agent": "Prism32-Installer"})
+        with urllib.request.urlopen(req2, timeout=1) as r2:
+            h = r2.read().decode("utf-8", "replace")
+            if "llama" in h.lower() or "model" in h.lower():
+                banner = h[:120]
+    except Exception:
+        pass
+    return {"ip": ip, "port": port, "models": models[:8], "banner": banner}
 
 # Determine local subnet from routing table + own IP
 own_ip = None
-subnet_base = None
+subnet_base = os.environ.get("PRISM32_SCAN_SUBNET") or None
 try:
     import subprocess
     out = subprocess.check_output(["ip", "route", "show", "default"], stderr=subprocess.DEVNULL, timeout=3).decode()
@@ -550,8 +593,9 @@ try:
         if "src" in parts:
             src = parts[parts.index("src") + 1]
             own_ip = src
-            octets = src.split(".")
-            subnet_base = ".".join(octets[:3])
+            if not subnet_base:
+                octets = src.split(".")
+                subnet_base = ".".join(octets[:3])
             break
 except Exception:
     pass
@@ -562,7 +606,8 @@ if not subnet_base:
         h = socket.gethostname()
         ip = socket.gethostbyname(h)
         if len(ip.split(".")) == 4 and not ip.startswith("127."):
-            own_ip = ip
+            if not own_ip:
+                own_ip = ip
             octets = ip.split(".")
             subnet_base = ".".join(octets[:3])
     except Exception:
@@ -574,42 +619,43 @@ if not subnet_base:
 
 # Common llama.cpp / local LLM server ports (including 8090)
 PORTS = [8080, 8000, 8081, 5000, 11434, 8082, 8087, 8090, 8091, 8001, 3000]
+_env_ports = os.environ.get("PRISM32_SCAN_PORTS")
+if _env_ports:
+    try:
+        PORTS = [int(p) for p in _env_ports.split(",") if p.strip()]
+    except Exception:
+        pass
 
-# Scan .1 through .30 (routers, servers, workstations) + .100-.120 (DHCP range)
+# Scan the whole /24 — the old .1-.30 + .100-.120 windowing missed most
+# of the subnet (live boxes on .147/.163/.167/.244/.245 were skipped).
 ips = ["{0}.{1}".format(subnet_base, i) for i in range(1, 255)]
-# Exclude own IP
+# Exclude own IP (its local listeners are covered by the 127.0.0.1 probe)
 if own_ip:
     ips = [ip for ip in ips if ip != own_ip]
 
+# Localhost is always probed too — a local strata/ollama/llama.cpp must
+# join the swarm even when the machine has no LAN peers.
+if os.environ.get("PRISM32_SCAN_LOCALHOST", "1") not in ("0", "no", "false"):
+    ips.insert(0, "127.0.0.1")
+
+targets = [(ip, port) for ip in ips for port in PORTS]
 found = []
 
-# Catch TimeoutError from as_completed — partial results are still valid
-try:
-    with concurrent.futures.ThreadPoolExecutor(max_workers=50) as ex:
-        futures = {}
-        for ip in ips:
-            for port in PORTS:
-                f = ex.submit(_probe, ip, port)
-                futures[f] = (ip, port)
-        for f in concurrent.futures.as_completed(futures, timeout=15):
+# Bounded batches of BATCH parallel probes, waiting for each batch before
+# the next — the shell "parallel & + wait" pattern. Every batch completes
+# (no as_completed timeout cap): no endpoint is silently dropped.
+for _i in range(0, len(targets), BATCH):
+    batch = targets[_i:_i + BATCH]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(batch)) as ex:
+        futs = {ex.submit(_probe, ip, port): (ip, port) for ip, port in batch}
+        concurrent.futures.wait(futs)
+        for f, (ip, port) in futs.items():
             try:
-                result = f.result(timeout=2)
+                result = f.result(timeout=1)
                 if result:
                     found.append(result)
             except Exception:
                 pass
-except concurrent.futures.TimeoutError:
-    # Partial results — collect what completed
-    for f, (ip, port) in futures.items():
-        if f.done() and not f.cancelled():
-            try:
-                result = f.result(timeout=0.1)
-                if result:
-                    found.append(result)
-            except Exception:
-                pass
-except Exception:
-    pass
 
 # Deduplicate by ip:port
 seen = set()
@@ -1182,7 +1228,7 @@ if [ "$LOW_RAM" = "1" ]; then
   echo ""
 fi
 
-echo -e "${DIM}  MegaDyne Systems (MDS) — Prism32 v7.10.1${RST}"
+echo -e "${DIM}  MegaDyne Systems (MDS) — Prism32 v7.10.6${RST}"
 echo ""
 
 # vim: set ts=2 sw=2 et:

@@ -17,7 +17,7 @@ $Target = Join-Path $InstallDir "prism32.py"
 $CmdShim = Join-Path $InstallDir "prism32.cmd"
 
 Write-Host ""
-Write-Host "  Prism32 Windows Installer v7.10.1"
+Write-Host "  Prism32 Windows Installer v7.10.6"
 Write-Host ""
 
 if (!(Test-Path $Source)) {
@@ -84,34 +84,66 @@ if (-not (Test-Path $ConfigFile)) {
     Info "Scanning network for remote llama.cpp instances..."
     $ScanResult = try {
         & $Python -c @'
-import socket, urllib.request, json, concurrent.futures, sys
+import socket, urllib.request, json, concurrent.futures, sys, os
+
+# Parallel + fast (live report 2026-12-21: "install scan takes long"):
+# TCP preflight before HTTP (a dead host costs one short TCP window),
+# bounded batches with an explicit wait per batch (256 in-flight — the
+# same bound as the in-app scanner), NO partial-results cap (the old
+# as_completed(timeout=12) abandoned most of the range mid-scan), a
+# cold-start retry for boxes still loading a model from disk, the FULL
+# /24 (the old .1-.30 + .100-.120 window missed live boxes), and
+# localhost always probed.
+TCP_TIMEOUT = 0.45
+HTTP_TIMEOUT = 2.5
+HTTP_RETRY_TIMEOUT = 12.0
+BATCH = 256
+
+def _tcp_ok(ip, port, timeout=TCP_TIMEOUT):
+    try:
+        with socket.create_connection((ip, port), timeout=timeout):
+            return True
+    except Exception:
+        return False
 
 def probe(ip, port):
-    try:
+    if not _tcp_ok(ip, port):
+        return None
+    def _fetch(timeout):
         url = "http://{0}:{1}/v1/models".format(ip, port)
         req = urllib.request.Request(url, headers={"User-Agent": "Prism32-Installer"})
-        with urllib.request.urlopen(req, timeout=2) as r:
-            data = json.loads(r.read().decode("utf-8", errors="replace"))
-            # Accept every OpenAI-compatible shape: data[].id (OpenAI/vLLM),
-            # models[].name/.model (llama.cpp, KoboldCpp legacy), bare list.
-            # HTML pages / 404s / web apps on common ports must never pass.
-            if isinstance(data, dict) and isinstance(data.get("data"), list):
-                models = [m.get("id") or m.get("name") or "" for m in data["data"]]
-            elif isinstance(data, dict) and isinstance(data.get("models"), list):
-                models = [m.get("id") or m.get("name") or m.get("model") or "" for m in data["models"]]
-            elif isinstance(data, list):
-                models = [m.get("id") or m.get("name") or "" for m in data]
-            else:
-                models = []
-            models = [m for m in models if m]
-            if not models:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8", errors="replace"))
+    def _parse(data):
+        # Accept every OpenAI-compatible shape: data[].id (OpenAI/vLLM),
+        # models[].name/.model (llama.cpp, KoboldCpp legacy), bare list.
+        # HTML pages / 404s / web apps on common ports must never pass.
+        if isinstance(data, dict) and isinstance(data.get("data"), list):
+            models = [m.get("id") or m.get("name") or "" for m in data["data"]]
+        elif isinstance(data, dict) and isinstance(data.get("models"), list):
+            models = [m.get("id") or m.get("name") or m.get("model") or "" for m in data["models"]]
+        elif isinstance(data, list):
+            models = [m.get("id") or m.get("name") or "" for m in data]
+        else:
+            models = []
+        return [m for m in models if m]
+    try:
+        try:
+            models = _parse(_fetch(HTTP_TIMEOUT))
+        except Exception as e:
+            # Cold-start retry: network TIMEOUTS only (a model still
+            # loading from disk); HTTP errors fail instantly.
+            if "timed out" not in str(e).lower() and "timeout" not in str(e).lower():
                 return None
-            return {"ip": ip, "port": port, "models": models[:8]}
+            models = _parse(_fetch(HTTP_RETRY_TIMEOUT))
     except Exception:
         return None
+    if not models:
+        return None
+    return {"ip": ip, "port": port, "models": models[:8]}
 
 # Get local subnet — prefer real adapter IP over hostname (Hyper-V/WSL)
-subnet = None
+subnet = os.environ.get("PRISM32_SCAN_SUBNET") or None
 own_ip = None
 try:
     import subprocess
@@ -122,8 +154,9 @@ try:
             ip = line.split(":")[-1].strip()
             if "." in ip and not ip.startswith("127.") and not ip.startswith("169.254."):
                 own_ip = ip
-                octets = ip.split(".")
-                subnet = ".".join(octets[:3])
+                if not subnet:
+                    octets = ip.split(".")
+                    subnet = ".".join(octets[:3])
                 break
 except Exception:
     pass
@@ -134,7 +167,8 @@ if not subnet:
         ip = socket.gethostbyname(h)
         octets = ip.split(".")
         if len(octets) == 4 and not ip.startswith("127."):
-            own_ip = ip
+            if not own_ip:
+                own_ip = ip
             subnet = ".".join(octets[:3])
     except Exception:
         pass
@@ -144,32 +178,37 @@ if not subnet:
     sys.exit(0)
 
 PORTS = [8080, 8000, 8081, 5000, 11434, 8082, 8087, 8090, 8091, 8001, 3000]
-ips = ["{0}.{1}".format(subnet, i) for i in list(range(1, 31)) + list(range(100, 121))]
+_env_ports = os.environ.get("PRISM32_SCAN_PORTS")
+if _env_ports:
+    try:
+        PORTS = [int(p) for p in _env_ports.split(",") if p.strip()]
+    except Exception:
+        pass
+
+# Full /24 — windowed ranges missed live boxes on .147/.163/.167/.244/.245
+ips = ["{0}.{1}".format(subnet, i) for i in range(1, 255)]
 if own_ip:
     ips = [ip for ip in ips if ip != own_ip]
-found = []
+# Localhost is always probed too (local strata/ollama/llama.cpp)
+if os.environ.get("PRISM32_SCAN_LOCALHOST", "1") not in ("0", "no", "false"):
+    ips.insert(0, "127.0.0.1")
 
-try:
-    with concurrent.futures.ThreadPoolExecutor(max_workers=50) as ex:
-        futures = {ex.submit(probe, ip, p): (ip, p) for ip in ips for p in PORTS}
-        for f in concurrent.futures.as_completed(futures, timeout=12):
+targets = [(ip, p) for ip in ips for p in PORTS]
+found = []
+# Bounded batches of BATCH parallel probes, waiting for each batch —
+# every batch completes: no endpoint is silently dropped.
+for _i in range(0, len(targets), BATCH):
+    batch = targets[_i:_i + BATCH]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(batch)) as ex:
+        futs = {ex.submit(probe, ip, p): (ip, p) for ip, p in batch}
+        concurrent.futures.wait(futs)
+        for f, (ip, p) in futs.items():
             try:
-                r = f.result(timeout=2)
+                r = f.result(timeout=1)
                 if r:
                     found.append(r)
             except Exception:
                 pass
-except concurrent.futures.TimeoutError:
-    for f, (ip, p) in futures.items():
-        if f.done() and not f.cancelled():
-            try:
-                r = f.result(timeout=0.1)
-                if r:
-                    found.append(r)
-            except Exception:
-                pass
-except Exception:
-    pass
 
 seen = set()
 unique = []

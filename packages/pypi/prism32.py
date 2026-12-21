@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Prism32 v7.10.4 - MegaDyne Systems Terminal Agent
+Prism32 v7.10.6 - MegaDyne Systems Terminal Agent
 Orange phosphor vibes. Pure terminal energy.
 """
 import urllib.request
@@ -2491,6 +2491,13 @@ def automation_save(auto):
     with _AUTO_LOCK:
         with open(_auto_path(auto["id"]), "w") as f:
             json.dump(auto, f, indent=2)
+    # Wake the scheduler immediately: it may be in its 90s idle backoff
+    # (see _automation_scheduler_loop) — a fresh/edited automation must
+    # not wait out the backoff window before first evaluation.
+    try:
+        _AUTO_SCHEDULER_WAKE.set()
+    except Exception:
+        pass
 
 def automation_load(aid):
     try:
@@ -2789,23 +2796,42 @@ def automation_execute(auto_id):
     else:
         debug_log(f"[AUTO] Failed: {auto['description']}", "WARN")
 
+_AUTO_SCHEDULER_WAKE = threading.Event()
+
 def _automation_scheduler_loop():
-    """Daemon thread: check for due automations every 30s + cleanup."""
+    """Daemon thread: poll for due automations + cleanup.
+
+    Idle backoff (2026-12-21 efficiency pass): with no active
+    automations the loop used to listdir + json-parse the whole
+    automations dir every 30s forever. It now backs off to 90s when
+    the last scan found nothing active, and any automation_save()
+    sets _AUTO_SCHEDULER_WAKE so a fresh auto is noticed within one
+    short poll. Active automations keep the 30s cadence (due-time
+    precision unchanged)."""
     global _AUTOMATION_SCHEDULER_RUNNING
     _AUTOMATION_SCHEDULER_RUNNING = True
+    poll = 30
     while not _shutdown_flag:
-        time.sleep(30)
+        _AUTO_SCHEDULER_WAKE.wait(poll)
+        _AUTO_SCHEDULER_WAKE.clear()
         if _shutdown_flag:
             break
         try:
             all_autos = automation_list()
             now_ts = time.time()
+            fired = False
             for auto in all_autos:
                 if auto.get("status") != "active":
                     continue
                 nxt = auto.get("next_run")
                 if nxt and nxt <= now_ts:
                     automation_execute(auto["id"])
+                    fired = True
+            # stay hot while anything is active (or just fired); back off
+            # when the directory holds no scheduled work
+            has_active = any(a.get("status") == "active" and a.get("next_run")
+                             for a in all_autos)
+            poll = 30 if (has_active or fired) else 90
         except Exception:
             pass
         try:
@@ -2835,6 +2861,13 @@ def _cleanup_subagents():
     with _subagent_lock:
         for sid in stale_ids:
             _SUBAGENTS.pop(sid, None)
+    # Post-swarm heap release: completed subagent threads leave parse
+    # buffers + trimmed histories in glibc arenas. Throttled internally;
+    # this runs off the scheduler poll (30-90s), so cost is ~0.
+    try:
+        release_heap_pages()
+    except Exception:
+        pass
 
 def learn_command(cmd_name, success=True, duration=0):
     global _MEMORY_DIRTY, _MEMORY_FLUSH_COUNTER
@@ -6222,12 +6255,31 @@ def detect_local_servers(timeout=0.35, probes=None):
     Returns a list of {"suggest", "label", "api_base"} dicts for every port
     that accepts a connection. Pure socket check — no HTTP, no keys — so it
     works against any server type and costs nothing when nothing listens.
+    Probes run in a small bounded thread pool (one worker per probe, ≤16):
+    13 serial dead ports used to cost 13×timeout ≈ 4.5s before the picker
+    appeared; now the wall time is ≈ one probe (live report 2026-12-21:
+    "install scan takes long").
     """
+    plist = probes if probes is not None else LOCAL_SERVER_PROBES
     out = []
-    for suggest, label, base in (probes if probes is not None else LOCAL_SERVER_PROBES):
+
+    def _one(pr):
+        suggest, label, base = pr
         ok, _why = check_endpoint_reachable(base, timeout=timeout)
-        if ok:
-            out.append({"suggest": suggest, "label": label, "api_base": base})
+        return {"suggest": suggest, "label": label, "api_base": base} if ok else None
+
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(16, max(1, len(plist)))) as ex:
+            for hit in ex.map(_one, plist):
+                if hit:
+                    out.append(hit)
+    except Exception:
+        # No ThreadPoolExecutor (ancient interpreter): serial fallback
+        for pr in plist:
+            hit = _one(pr)
+            if hit:
+                out.append(hit)
     return out
 
 
@@ -6271,45 +6323,101 @@ def _local_subnet_prefix():
         return parts[0]
     return None
 
-def detect_lan_servers(subnet_prefix=None, ports=None, timeout=0.35, workers=128):
+def _tcp_probe_class(host, port, timeout):
+    """One TCP connect classified: "ok" (accepted), "refused" (RST —
+    host is alive, port closed), "timeout" (no answer — dead host OR a
+    busy box that missed the accept) or "error". Stdlib sockets only."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return "ok"
+    except ConnectionRefusedError:
+        return "refused"
+    except socket.timeout:
+        return "timeout"
+    except OSError:
+        return "error"
+    except Exception:
+        return "error"
+
+
+def detect_lan_servers(subnet_prefix=None, ports=None, timeout=0.3, workers=256):
     """Scan a /24 subnet for OpenAI-compatible servers (llama.cpp, Ollama,
     LM Studio, vLLM, Jan) on their standard ports. Threaded so a full scan
-    of 254 hosts x N ports completes in a few seconds; silent hosts cost
-    one short TCP timeout each. Returns {"suggest", "label", "api_base"}
-    rows like detect_local_servers, with host-derived suggest names
-    (llamacpp-244) so several servers can coexist as distinct providers."""
+    of 254 hosts x N ports completes in a few seconds. Returns {"suggest",
+    "label", "api_base"} rows like detect_local_servers, with host-derived
+    suggest names (llamacpp-244) so several servers can coexist as distinct
+    providers.
+
+    Two phases (live report 2026-12-21: "install scan takes long — figure
+    out a way for it to scan faster, parallel"; the old per-host serial
+    loop with an unconditional 0.35s+1.0s retry cost ~32s on this /24):
+      1. every (host, port) pair probed ONCE, flat, at `timeout` — dead
+         hosts cost exactly one short TCP window each, never the retry;
+      2. ports that TIMED OUT on a host that answered anywhere (a
+         refused RST or an accepted port — proof the box is alive) get
+         ONE retry at 2×timeout: busy inference boxes (llama.cpp under
+         load) can miss the first TCP accept, dead boxes never pay for
+         it. A dead host now costs ~timeout per port at the TCP level,
+         not timeout+1.0s."""
     prefix = subnet_prefix if subnet_prefix is not None else _local_subnet_prefix()
     if not prefix:
         return []
     port_kinds = ports if ports is not None else LAN_SERVER_PORTS
     own_ip = _local_ip()
-    found = []
+    hosts = [f"{prefix}.{i}" for i in range(1, 255)]
+    targets = [(h, p, kind, label)
+               for h in hosts if h != own_ip
+               for p, kind, label in port_kinds]     # this machine — local
+    # probes already cover it                            probes cover it
+    if not targets:
+        return []
 
-    def _probe(host):
-        if host == own_ip:
-            return []   # this machine — local probes already cover it
-        hits = []
-        for port, kind, label in port_kinds:
-            # Retry once on failure — busy inference boxes (llama.cpp under
-            # load) can miss the first TCP accept (~50% hit rate at 0.35s).
-            ok, _why = check_endpoint_reachable(f"http://{host}:{port}", timeout=timeout)
-            if not ok:
-                ok, _why = check_endpoint_reachable(f"http://{host}:{port}", timeout=max(timeout * 2, 1.0))
-            if ok:
-                hits.append({"suggest": f"{kind}-{host.rsplit('.', 1)[-1]}",
-                             "label": f"{label} @ {host}:{port} (LAN)",
-                             "api_base": f"http://{host}:{port}/v1"})
-        return hits
-
+    # phase 1: one flat pass, bounded pool (sockets release the GIL,
+    # so 256 in-flight connects are cheap), every result classified
+    results = {}
     try:
         from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            for hits in ex.map(_probe, [f"{prefix}.{i}" for i in range(1, 255)]):
-                found.extend(hits)
+        with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+            for (h, p, _k, _l), cls in zip(
+                    targets, ex.map(lambda t: _tcp_probe_class(t[0], t[1], timeout),
+                                    targets)):
+                results[(h, p)] = cls
     except Exception:
         # No ThreadPoolExecutor (ancient interpreter): serial fallback
-        for i in range(1, 255):
-            found.extend(_probe(f"{prefix}.{i}"))
+        for h, p, _k, _l in targets:
+            results[(h, p)] = _tcp_probe_class(h, p, timeout)
+
+    # hosts with any sign of life: an accepted port or an RST refusal
+    alive = set()
+    for (h, p), cls in results.items():
+        if cls in ("ok", "refused"):
+            alive.add(h)
+
+    # phase 2: retry only TIMED-OUT ports on ALIVE hosts (the busy-box
+    # case) — dead hosts never fund a second timeout
+    retry = [(h, p, k, l) for h, p, k, l in targets
+             if results.get((h, p)) == "timeout" and h in alive]
+    if retry:
+        try:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=max(1, min(workers, 64))) as ex:
+                for (h, p, _k, _l), cls in zip(
+                        retry, ex.map(lambda t: _tcp_probe_class(t[0], t[1],
+                                                                 max(timeout * 2, 0.6)),
+                                      retry)):
+                    if cls == "ok":
+                        results[(h, p)] = "ok"
+        except Exception:
+            for h, p, _k, _l in retry:
+                if _tcp_probe_class(h, p, max(timeout * 2, 0.6)) == "ok":
+                    results[(h, p)] = "ok"
+
+    found = []
+    for h, p, kind, label in targets:
+        if results.get((h, p)) == "ok":
+            found.append({"suggest": f"{kind}-{h.rsplit('.', 1)[-1]}",
+                          "label": f"{label} @ {h}:{p} (LAN)",
+                          "api_base": f"http://{h}:{p}/v1"})
     # Dedupe by ip:port — the same listener must never be listed twice
     # (overlapping scans/probe sets previously double-listed providers).
     _seen_ep = set()
@@ -6379,7 +6487,7 @@ def cmd_provider_autoscan(input_fn=input, scan_fn=None, models_fn=None):
     def _default_models(api_base):
         try:
             # "" (not None): never send the session key to an unknown LAN host
-            return [m["id"] for m in fetch_models_from(api_base, "", timeout=6)]
+            return [m["id"] for m in _fetch_models_with_retry(api_base, "", timeout=6)]
         except Exception:
             return []
 
@@ -6396,6 +6504,38 @@ def cmd_provider_autoscan(input_fn=input, scan_fn=None, models_fn=None):
         print(f"  {t['dim']}No OpenAI-compatible servers found on the local subnet.{RST}")
         return []
 
+    # Models prefetch (live report 2026-12-21: the per-row /v1/models
+    # fetches ran SERIALly and a timing-out one was skipped silently):
+    # fetch every found endpoint's models upfront in a bounded pool
+    # (≤16 workers) — the interactive loop below reads from this map.
+    _pf_bases = []
+    _pf_seen = set()
+    for d in found:
+        _b = (d.get("api_base") or "").strip() if isinstance(d, dict) else ""
+        _m = (d.get("model") or "").strip() if isinstance(d, dict) else ""
+        if _b and _b not in _pf_seen and not _m:
+            _pf_seen.add(_b)
+            _pf_bases.append(_b)
+
+    def _pf_one(b):
+        try:
+            return list(models_of(b) or [])
+        except Exception:
+            return []
+
+    _models_pre = {}
+    if _pf_bases:
+        if len(_pf_bases) == 1:
+            _models_pre[_pf_bases[0]] = _pf_one(_pf_bases[0])
+        else:
+            try:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=min(16, len(_pf_bases))) as ex:
+                    for b, ms in zip(_pf_bases, ex.map(_pf_one, _pf_bases)):
+                        _models_pre[b] = ms
+            except Exception:
+                _models_pre = {b: _pf_one(b) for b in _pf_bases}
+
     rows = []
     for d in found:
         if not d.get("api_base"):
@@ -6405,6 +6545,8 @@ def cmd_provider_autoscan(input_fn=input, scan_fn=None, models_fn=None):
         ms = []
         if _scan_model:
             ms = [_scan_model]     # pre-validated by the default scan
+        elif d["api_base"] in _models_pre:
+            ms = _models_pre[d["api_base"]]
         else:
             try:
                 ms = list(models_of(d["api_base"]) or [])
@@ -6426,7 +6568,7 @@ def cmd_provider_autoscan(input_fn=input, scan_fn=None, models_fn=None):
                 if _api_key:
                     try:
                         ms = [m["id"] for m in
-                              fetch_models_from(d["api_base"], _api_key, timeout=6)]
+                              _fetch_models_with_retry(d["api_base"], _api_key, timeout=6)]
                     except Exception:
                         ms = []
                     if not ms:
@@ -6442,7 +6584,7 @@ def cmd_provider_autoscan(input_fn=input, scan_fn=None, models_fn=None):
                 for _k in _stored:
                     try:
                         ms = [m["id"] for m in
-                              fetch_models_from(d["api_base"], _k, timeout=6)]
+                              _fetch_models_with_retry(d["api_base"], _k, timeout=6)]
                         if ms:
                             _api_key = _k
                             _unlocked = True
@@ -6719,6 +6861,35 @@ def _http_err_code(e):
     return int(m.group(1)) if m else None
 
 
+def _err_is_timeout(e):
+    """True when an exception is a network TIMEOUT (not an HTTP status,
+    not a refusal): a cold-starting llama.cpp loading a 35B model from
+    disk takes 10-60s before /v1/models answers — that must be retried
+    with a longer deadline, while 401/404/HTML answers fail instantly
+    (live report 2026-12-21: "it's not detecting models it should")."""
+    if isinstance(e, urllib.error.HTTPError):
+        return False
+    if isinstance(e, (socket.timeout, TimeoutError)):
+        return True
+    _s = str(e or "").lower()
+    return "timed out" in _s or "timeout" in _s
+
+
+def _fetch_models_with_retry(api_base, api_key=None, timeout=6,
+                             retry_timeout=None):
+    """fetch_models_from with ONE cold-start retry at a longer deadline.
+    First attempt at `timeout`; when (and only when) it failed as a
+    network timeout, retry once at `retry_timeout` (default 5×timeout)
+    — the box is alive, its model may still be loading from disk."""
+    retry_timeout = retry_timeout or max(timeout * 5, 20)
+    try:
+        return fetch_models_from(api_base, api_key, timeout=timeout)
+    except Exception as e:
+        if not _err_is_timeout(e):
+            raise
+        return fetch_models_from(api_base, api_key, timeout=retry_timeout)
+
+
 # ── Context-size discovery (token-speed / metrics line support) ────
 # llama.cpp: GET /props → default_generation_settings.n_ctx (verified live
 #   192.168.0.167:8082 → 200192, 192.168.0.95:8090 → same shape).
@@ -6826,13 +6997,18 @@ def _validate_ai_endpoint(api_base, api_key="", timeout=4):
     AI server" — callers can then prompt for the key. Returns
     (ok, reason): reason is the first model id when ok, else a short
     human note.
+
+    Cold starts (live report 2026-12-21): a llama.cpp box loading a 35B
+    model from disk needs 10-60s before /v1/models answers — a network
+    timeout gets ONE retry at a 5× longer deadline before the endpoint
+    is declared dead. HTTP answers (401/404/HTML) fail instantly.
     """
     _ok_tcp, _tcp_why = check_endpoint_reachable(api_base, timeout=min(timeout, 1.0))
     if not _ok_tcp:
         return False, f"no /v1/models (endpoint unreachable: {_tcp_why[:60]})"
     err = None
     try:
-        models = fetch_models_from(api_base, api_key or "", timeout=timeout) or []
+        models = _fetch_models_with_retry(api_base, api_key or "", timeout=timeout) or []
     except Exception as e:
         err = e
         models = []
@@ -6848,7 +7024,7 @@ def _validate_ai_endpoint(api_base, api_key="", timeout=4):
                 if k == (api_key or "").strip():
                     continue
                 try:
-                    models = fetch_models_from(api_base, k, timeout=timeout) or []
+                    models = _fetch_models_with_retry(api_base, k, timeout=timeout) or []
                     if models:
                         break
                 except Exception:
@@ -6874,14 +7050,36 @@ def _filter_ai_endpoints(detected, quiet=False):
 
     Keyed AI servers (Strata class: /v1/models 401s, /health identifies
     the service) survive with row["needs_key"]=True — the caller prompts
-    for the key, they never silently vanish from the swarm."""
+    for the key, they never silently vanish from the swarm.
+
+    Validations run in a bounded thread pool (≤16 workers — the
+    /v1/models round-trips release the GIL): N endpoints cost ≈ the
+    slowest single probe, not the sum of serial timeouts. Results and
+    skip notes keep the input order (live report 2026-12-21: "install
+    scan takes long"; a cold box's 20s retry no longer serializes
+    behind every other endpoint)."""
     t = T()
-    out = []
+    rows_in = []
     for d in (detected or []):
+        base = (d.get("api_base") or "").strip() if isinstance(d, dict) else ""
+        if base:
+            rows_in.append(d)
+    verdicts = []
+    if rows_in:
+        try:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=min(16, len(rows_in))) as ex:
+                verdicts = list(ex.map(
+                    lambda d: _validate_ai_endpoint((d.get("api_base") or "").strip(),
+                                                     timeout=4),
+                    rows_in))
+        except Exception:
+            # No ThreadPoolExecutor / worker failure: serial fallback
+            verdicts = [_validate_ai_endpoint((d.get("api_base") or "").strip(),
+                                              timeout=4) for d in rows_in]
+    out = []
+    for d, (ok, info) in zip(rows_in, verdicts):
         base = (d.get("api_base") or "").strip()
-        if not base:
-            continue
-        ok, info = _validate_ai_endpoint(base, timeout=4)
         if not ok:
             if info == "needs API key":
                 row = dict(d)
@@ -6924,7 +7122,7 @@ def _swarm_scan_default():
 def _swarm_models_default(api_base):
     try:
         # "" (not None): never send the session key to an unknown LAN host
-        return [m["id"] for m in fetch_models_from(api_base, "", timeout=6)]
+        return [m["id"] for m in _fetch_models_with_retry(api_base, "", timeout=6)]
     except Exception:
         return []
 
@@ -6952,34 +7150,33 @@ def _swarm_usable_providers(verify=True, skip_endpoints=None, key_prompt_fn=None
     the key. Returning a non-empty key stores it
     (Config.set_provider_entry) and re-validates, so the provider joins
     the swarm instead of being dropped. None keeps the old drop-with-
-    note behavior."""
+    note behavior.
+
+    verify=True validations run in a bounded thread pool (≤16 workers):
+    N providers cost ≈ the slowest single probe. Key prompts stay
+    SERIAL and in candidate order — an operator is typing them."""
     t = T()
     _skip = set(skip_endpoints or [])
-    out = []
 
-    def _check(name, base):
-        """(ok, reason) for one provider endpoint, using its own key.
-        Endpoints the scan already proved are accepted as-is."""
+    def _validate_plain(name, base):
+        """(ok, reason) for one provider endpoint, using its own key —
+        no prompting (parallel-safe). Endpoints the scan already proved
+        are accepted as-is."""
         if _base_endpoint(base) in _skip:
             return True, "scan-validated"
         _reg_row = PROVIDER_REGISTRY.get(name) or {}
         _keys = _row_key_list(_reg_row)
         if not _keys:
             _keys = [(_reg_row.get("api_key") or "").strip()]
-        _ok, _why = _validate_ai_endpoint(base, _keys[0] if _keys and _keys[0] else "",
-                                          timeout=4)
-        if not _ok and _why == "needs API key" and key_prompt_fn is not None:
-            _k = key_prompt_fn(name, base)
-            if _k:
-                Config.set_provider_entry(name, api_key=_k)
-                _ok, _why = _validate_ai_endpoint(base, _k, timeout=4)
-        return _ok, _why
+        return _validate_ai_endpoint(base, _keys[0] if _keys and _keys[0] else "",
+                                     timeout=4)
 
     _active = (Config.PROVIDER or "").strip()
+    out = []
     if _active and _active in PROVIDER_REGISTRY \
             and (PROVIDER_REGISTRY.get(_active) or {}).get("api_base"):
         if verify:
-            _ok, _why = _check(_active, PROVIDER_REGISTRY[_active].get("api_base") or "")
+            _ok, _why = _validate_plain(_active, PROVIDER_REGISTRY[_active].get("api_base") or "")
             if not _ok:
                 print(f"  {t['warn']}⚠ main provider {_active} failed its AI check "
                       f"({_why}) — kept, but it will not answer{RST}")
@@ -6989,6 +7186,9 @@ def _swarm_usable_providers(verify=True, skip_endpoints=None, key_prompt_fn=None
             _cfg_provs = (json.load(f) or {}).get("providers") or {}
     except Exception:
         _cfg_provs = {}
+
+    # Candidate providers beyond the active one, in stable order
+    _cands = []          # (name, base)
     for pname in sorted(_cfg_provs):
         if pname in out or pname == _active:
             continue
@@ -6998,33 +7198,49 @@ def _swarm_usable_providers(verify=True, skip_endpoints=None, key_prompt_fn=None
         _mreg = PROVIDER_REGISTRY.get(pname) or {}
         if (prow.get("model") or _mreg.get("model")
                 or prow.get("api_key") or _row_key_list(_mreg)):
-            if verify:
-                _ok, _why = _check(pname, prow["api_base"])
-                if not _ok:
-                    if _why == "needs API key":
-                        print(f"  {t['dim']}skipped {pname} — needs an API key "
-                              f"(add one: /provider key {pname} <key>){RST}")
-                    else:
-                        print(f"  {t['dim']}skipped {pname} — not an AI server "
-                              f"({_why}){RST}")
-                    continue
-            out.append(pname)
+            _cands.append((pname, prow["api_base"]))
     for pname in sorted(PROVIDER_REGISTRY):
-        if pname in out or pname == _active:
+        if pname in out or pname == _active or any(pname == c[0] for c in _cands):
             continue
         row = PROVIDER_REGISTRY.get(pname) or {}
         if (row.get("api_base") or "").strip() and _row_key_list(row):
-            if verify:
-                _ok, _why = _check(pname, row["api_base"])
-                if not _ok:
-                    if _why == "needs API key":
-                        print(f"  {t['dim']}skipped {pname} — needs an API key "
-                              f"(add one: /provider key {pname} <key>){RST}")
-                    else:
-                        print(f"  {t['dim']}skipped {pname} — not an AI server "
-                              f"({_why}){RST}")
-                    continue
+            _cands.append((pname, row["api_base"]))
+
+    if not _cands:
+        return out
+
+    # Parallel validation pass (bounded pool; results keyed by name)
+    _verdicts = {}
+    if verify:
+        try:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=min(16, len(_cands))) as ex:
+                for (pn, pb), _v in zip(
+                        _cands, ex.map(lambda c: _validate_plain(c[0], c[1]), _cands)):
+                    _verdicts[pn] = _v
+        except Exception:
+            _verdicts = {pn: _validate_plain(pn, pb) for pn, pb in _cands}
+
+    # Serial pass: key prompts (operator interaction, in order) + notes
+    for pname, pbase in _cands:
+        if not verify:
             out.append(pname)
+            continue
+        _ok, _why = _verdicts.get(pname, (False, "not checked"))
+        if not _ok and _why == "needs API key" and key_prompt_fn is not None:
+            _k = key_prompt_fn(pname, pbase)
+            if _k:
+                Config.set_provider_entry(pname, api_key=_k)
+                _ok, _why = _validate_ai_endpoint(pbase, _k, timeout=4)
+        if not _ok:
+            if _why == "needs API key":
+                print(f"  {t['dim']}skipped {pname} — needs an API key "
+                      f"(add one: /provider key {pname} <key>){RST}")
+            else:
+                print(f"  {t['dim']}skipped {pname} — not an AI server "
+                      f"({_why}){RST}")
+            continue
+        out.append(pname)
     return out
 
 
@@ -7235,36 +7451,211 @@ def _checklist_scripted_keys(line):
     return out or ["enter"]
 
 
-def _checklist_read_key_tty():
-    """One raw keypress from a cbreak tty: 'up'/'down'/'space'/'enter'/
-    'esc'/'a'/'n'/'q'/digits. Returns None for swallowed bytes (arrow
-    tails). Raises KeyboardInterrupt on Ctrl-C. Caller owns termios."""
-    fd = sys.stdin.fileno()
-    ch = os.read(fd, 1)
-    if ch == b'\x1b':
-        if select is None:
-            return "esc"
-        r, _, _ = select.select([fd], [], [], 0.05)
-        if not r:
-            return "esc"
-        nxt = os.read(fd, 1)
-        if nxt == b'[' or nxt == b'O':
-            fin = os.read(fd, 1)
-            return {"A": "up", "B": "down"}.get(fin and fin.decode("ascii", "ignore"), "")
-        return None  # lone ESC + tail that isn't an arrow — swallow
-    if ch in (b'\r', b'\n'):
-        return "enter"
-    if ch == b' ':
-        return "space"
-    if ch == b'\x7f':
+# A complete CSI/SS3 sequence from byte 1: ESC [ <params> <final> or
+# ESC O <final> (shared shape with _CSI_TAIL_RE above — this one matches
+# from the ESC, that one from the tail after a lone ESC resolved). The
+# PREFIX form matches a sequence that is still IN FLIGHT (ESC, ESC [,
+# ESC [ 1;5 …) so a parked keystroke keeps waiting for its final byte
+# instead of resolving as a lone Escape. The ANY form is the picker
+# reader's orphan-tail strip: unlike _CSI_TAIL_RE (which requires the
+# tail to end its chunk), it strips a leading complete tail even when
+# the next real keystroke is glued behind it in the same read — during
+# the post-resolve grace window only.
+_CSI_SEQ_RE = re.compile(rb'^\x1b(?:\[[0-9;:<=>?]*[\x40-\x7e]|O[\x40-\x7e])')
+_CSI_PREFIX_RE = re.compile(rb'^\x1b(?:\[[0-9;:<=>?]*|O)?\Z')
+_CSI_TAIL_ANY_RE = re.compile(rb'^\[[0-9;:<=>?]*[\x40-\x7e]|^O[\x40-\x7e]')
+
+_RAW_KEY_ARROWS = {b"A": "up", b"B": "down"}
+
+
+class _RawKeyReader(object):
+    """Chunked raw-tty key reader for the [X] checklist pickers.
+
+    Extracted from the interjection reader's split-keystroke handling
+    (user report 2026-12-21: "the [X] box select screen is super buggy
+    for /swarm and it repeats over and over"). The old picker read ONE
+    byte per os.read and guessed "Escape" after a 50ms select, so:
+
+    - an arrow key split across reads by SSH (byte 1 now, the [B tail
+      100ms+ later — the exact delivery shape _interjection_poll already
+      defends against) CANCELLED the whole picker, and its late tail
+      leaked into the next prompt as junk;
+    - a modifier sequence (\x1b[1;5B) yielded its final byte and every
+      parameter byte as separate "keys" — 4 redraws and a phantom
+      digit-jump per keystroke (the "repeats over and over" screen).
+
+    This reader reads WHOLE chunks (one os.read, up to 4096 bytes — how
+    terminals actually deliver), parses every complete CSI/SS3 sequence
+    as exactly ONE key event, parks a possibly-lone ESC for the shared
+    _ESC_LONE_WINDOW instead of guessing, and swallows orphan tails
+    (_CSI_TAIL_ANY_RE + shared _ESC_TAIL_GRACE) so a resolved-as-lone
+    ESC's late tail never re-appears as junk keys. next_key() blocks
+    until one event; unknown sequences consume their whole byte span and
+    return None (caller loops). Raises EOFError when the tty closes and
+    KeyboardInterrupt on Ctrl-C. Caller owns termios."""
+
+    def __init__(self, fd):
+        self.fd = fd
+        self._buf = b""
+        self._esc_at = 0.0            # when a lone ESC was parked
+        self._esc_resolved_at = 0.0   # when a parked ESC resolved lone
+        self._closed = False
+
+    def _read_chunk(self, wait):
+        """One os.read (up to 4096 bytes) appended to the buffer.
+        Returns True when bytes arrived; False on wait expiry; raises
+        EOFError when the tty closed."""
+        if self._closed:
+            raise EOFError("raw key reader closed")
+        try:
+            if wait is not None and select is not None:
+                r, _, _ = select.select([self.fd], [], [], wait)
+                if not r:
+                    return False
+            data = os.read(self.fd, 4096)
+        except EOFError:
+            raise
+        except OSError:
+            self._closed = True
+            raise EOFError("raw key reader closed")
+        if not data:
+            self._closed = True
+            raise EOFError("raw key reader closed")
+        self._buf += data
+        return True
+
+    @staticmethod
+    def _seq_event(seq):
+        """Key event for one complete CSI/SS3 sequence: up/down for the
+        arrow finals, None for everything else (modifiers, Home/PgUp,
+        mouse tails — consumed whole, never junk)."""
+        if len(seq) >= 3 and seq[1:2] in (b"[", b"O"):
+            return _RAW_KEY_ARROWS.get(seq[-1:])
         return None
-    if ch == b'\x03':
-        raise KeyboardInterrupt
-    try:
-        c = ch.decode("utf-8", "ignore")
-    except Exception:
-        return None
-    return c if c and c.isprintable() else None
+
+    def next_key(self):
+        """Block until one key event ('up'/'down'/'enter'/'space'/'esc'
+        or one printable char). None = a whole unknown sequence was
+        consumed (caller loops). Raises EOFError/KeyboardInterrupt."""
+        while True:
+            # Lone-ESC deferral (shared window): an ESC without a
+            # complete tail parks instead of guessing. A tail arriving
+            # inside the window completes the sequence (an arrow split
+            # by SSH delivers its [B tail late — resolving at 50ms
+            # cancelled whole pickers); only a window-expired ESC with
+            # no sequence behind it resolves as Escape.
+            if self._esc_at:
+                waited = time.monotonic() - self._esc_at
+                # Bytes behind the parked ESC: complete sequence?
+                _m = _CSI_SEQ_RE.match(self._buf)
+                if _m:
+                    seq = self._buf[:_m.end()]
+                    self._buf = self._buf[_m.end():]
+                    self._esc_at = 0.0
+                    _ev = self._seq_event(seq)
+                    if _ev is None:
+                        continue              # unknown sequence — gone whole
+                    return _ev
+                if _CSI_PREFIX_RE.match(self._buf):
+                    # In-flight prefix (lone ESC, ESC [, ESC [ 1;5 …):
+                    # keep waiting for the final byte, bounded by the
+                    # deferral window — never guess at 50ms.
+                    if waited >= _ESC_LONE_WINDOW:
+                        self._esc_at = 0.0
+                        self._esc_resolved_at = time.monotonic()
+                        if self._buf == b"\x1b":
+                            self._buf = b""   # consume the parked byte
+                            return "esc"      # a genuinely lone Escape
+                        # A sequence that never completed (ESC [ 1;5 …
+                        # with no final byte in the window): swallow it
+                        # whole — its bytes must not leak as junk keys.
+                        self._buf = b""
+                        continue
+                    self._read_chunk(max(0.0, _ESC_LONE_WINDOW - waited))
+                    continue
+                # ESC followed by a non-CSI byte: a deliberate Escape
+                # (Alt-combos land here too — a picker takes it as ESC).
+                self._esc_at = 0.0
+                self._esc_resolved_at = time.monotonic()
+                self._buf = self._buf[1:]      # drop the lone ESC
+                return "esc"
+
+            if not self._buf:
+                self._read_chunk(None)          # block for a keystroke
+                continue
+
+            # Orphan-tail grace (shared window with the interjection
+            # reader): right after a lone ESC resolved, a leading
+            # complete CSI/SS3 tail is the arrow's late tail — swallow
+            # it (even glued to the next keystroke in the same read) so
+            # it never leaks as junk keys into this picker or the next
+            # prompt.
+            if self._esc_resolved_at:
+                if time.monotonic() - self._esc_resolved_at <= _ESC_TAIL_GRACE:
+                    _m = _CSI_TAIL_ANY_RE.match(self._buf)
+                    if _m:
+                        self._buf = self._buf[_m.end():]
+                        if not self._buf:
+                            continue
+                else:
+                    self._esc_resolved_at = 0.0
+
+            # Complete CSI/SS3 sequence → exactly ONE event (or skipped)
+            _m = _CSI_SEQ_RE.match(self._buf)
+            if _m:
+                seq = self._buf[:_m.end()]
+                self._buf = self._buf[_m.end():]
+                _ev = self._seq_event(seq)
+                if _ev is None:
+                    continue          # unknown sequence — gone whole
+                return _ev
+
+            if self._buf[0:1] == b"\x1b":
+                # ESC without a complete tail yet — park it, never guess
+                self._esc_at = time.monotonic()
+                continue
+
+            ch = self._buf[0:1]
+            self._buf = self._buf[1:]
+            if ch in (b"\r", b"\n"):
+                return "enter"
+            if ch == b" ":
+                return "space"
+            if ch == b"\x03":
+                raise KeyboardInterrupt
+            if ch == b"\x7f" or ch == b"\x08" or ch[0] < 0x20:
+                continue              # backspace/control — no picker key
+            try:
+                c = ch.decode("utf-8", "ignore")
+            except Exception:
+                continue
+            if c and c.isprintable():
+                return c
+            continue
+
+    def drain_orphan_tails(self, grace=0.05):
+        """Teardown drain: swallow pending escape-sequence bytes (a
+        split arrow's late tail must never leak into the next prompt as
+        junk) while leaving plain keystrokes for whoever reads next.
+        Runs while the terminal is still in cbreak — nothing echoes."""
+        try:
+            _deadline = time.monotonic() + grace
+            while True:
+                if not self._buf:
+                    _left = _deadline - time.monotonic()
+                    if _left <= 0:
+                        return
+                    try:
+                        self._read_chunk(_left)
+                    except EOFError:
+                        return
+                    continue
+                _m = _CSI_SEQ_RE.match(self._buf) or _CSI_TAIL_ANY_RE.match(self._buf)
+                if not _m:
+                    return             # plain keys — not ours to eat
+                self._buf = self._buf[_m.end():]
+        except Exception:
+            pass
 
 
 def checklist_pick(title, rows, checked=None, multi=True, input_fn=input,
@@ -7310,6 +7701,8 @@ def checklist_pick(title, rows, checked=None, multi=True, input_fn=input,
     except Exception:
         _h = 24
     vis = max_visible or max(6, _h - 8)
+    if vis + 5 > _h:                    # block (rows+title+scroll+footer+hint)
+        vis = max(1, _h - 5)            # must fit — else every redraw scrolls
     top = 0
 
     def _keysrc():
@@ -7332,10 +7725,21 @@ def checklist_pick(title, rows, checked=None, multi=True, input_fn=input,
                     new[6][termios.VMIN] = 1
                     new[6][termios.VTIME] = 0
                     termios.tcsetattr(fd, termios.TCSADRAIN, new)
-                while True:
-                    k = _checklist_read_key_tty()
-                    if k is not None:
-                        yield k
+                reader = _RawKeyReader(fd)
+                try:
+                    while True:
+                        try:
+                            k = reader.next_key()
+                        except EOFError:
+                            yield "esc"
+                            return
+                        if k is not None:
+                            yield k
+                finally:
+                    # Split arrows still in flight when the picker exited
+                    # (Enter mid-burst): their late tails must never leak
+                    # into the next prompt — drain them while still cbreak.
+                    reader.drain_orphan_tails()
             finally:
                 if saved is not None:
                     try:
@@ -7355,9 +7759,22 @@ def checklist_pick(title, rows, checked=None, multi=True, input_fn=input,
                     yield k
 
     printed_lines = 0
+    _last_term = None
 
     def _draw(hint=""):
-        nonlocal printed_lines, top
+        nonlocal printed_lines, top, vis, _last_term
+        # tmux/SSH resize: the previous draw's cursor-up math no longer
+        # lines up with the screen — fall back to a fresh append draw
+        # (never mis-redraw over the wrong rows) and re-fit the window.
+        _ts = shutil.get_terminal_size((80, 24))
+        _term = (_ts.lines, _ts.columns)
+        if _term != _last_term:
+            _last_term = _term
+            printed_lines = 0
+            _vis = max_visible or max(6, _ts.lines - 8)
+            if _vis + 5 > _ts.lines:
+                _vis = max(1, _ts.lines - 5)
+            vis = _vis
         # window follows the cursor
         if cur < top:
             top = cur
@@ -7397,16 +7814,21 @@ def checklist_pick(title, rows, checked=None, multi=True, input_fn=input,
             buf.append(f"      {t['warn']}{hint}{RST}")
         # redraw in place when the terminal can do it, else append
         use_ansi = ansi_enabled() and sys.stdout.isatty()
+        # pad to the PREVIOUS draw's height: rows the old (taller)
+        # block left behind (a hint line disappearing) get blanked with
+        # the same \x1b[K pass — no stale rows, no scroll (the writes
+        # never exceed the height the terminal already absorbed).
+        out_lines = list(buf) + [""] * max(0, printed_lines - len(buf))
         with stdout_lock:
             if use_ansi and printed_lines:
                 sys.stdout.write("\x1b[%dA" % printed_lines)
-                for _ in buf:
-                    sys.stdout.write("\x1b[K" + _ + "\n")
+                for _ln in out_lines:
+                    sys.stdout.write("\x1b[K" + _ln + "\n")
             else:
-                for ln in buf:
-                    print(ln)
+                for _ln in buf:
+                    print(_ln)
             sys.stdout.flush()
-        printed_lines = len(buf)
+        printed_lines = len(out_lines) if (use_ansi and printed_lines) else len(buf)
 
     _src = _keysrc()
     try:
@@ -7420,6 +7842,8 @@ def checklist_pick(title, rows, checked=None, multi=True, input_fn=input,
                 j = top + int(k[3:]) - 1
                 if top <= j < min(n, top + vis):
                     cur = j
+                else:
+                    continue          # digit off-window: nothing moved
             elif k == "space":
                 if multi:
                     if cur in sel:
@@ -7439,7 +7863,10 @@ def checklist_pick(title, rows, checked=None, multi=True, input_fn=input,
                 return True, sorted(sel)
             elif k == "esc":
                 return False, []
-            # any other key: redraw (no-op state change, keeps loop simple)
+            else:
+                continue              # unknown key — no redraw (live
+                                         # report: junk keys re-rendering
+                                         # the screen over and over)
             _draw()
     except KeyboardInterrupt:
         print()
@@ -7538,6 +7965,41 @@ def cmd_swarm(args_str="", input_fn=input, scan_fn=None, models_fn=None):
     rows = []          # {"name","base","model","label","scanned"}
     seen_ep = set()
     scanned_any = False
+
+    # Models prefetch (live report 2026-12-21: "it's not detecting
+    # models it should" — (d) the per-row /v1/models fetches ran SERIALly
+    # and a timing-out one was skipped silently): fetch every scanned
+    # row's models upfront in a bounded thread pool (≤16), each with the
+    # cold-start retry. The merge loop below then reads from this map.
+    _prefetch_bases = []
+    _seen_pf = set()
+    for d in found:
+        _b = ((d.get("api_base") or "").strip() if isinstance(d, dict) else "")
+        _m = ((d.get("model") or "").strip() if isinstance(d, dict) else "")
+        if _b and _b not in _seen_pf and not _m and not d.get("needs_key"):
+            _seen_pf.add(_b)
+            _prefetch_bases.append(_b)
+
+    def _prefetch_one(b):
+        try:
+            return list(models_of(b) or [])
+        except Exception:
+            return []
+
+    _models_pre = {}
+    if _prefetch_bases:
+        if len(_prefetch_bases) == 1:
+            _models_pre[_prefetch_bases[0]] = _prefetch_one(_prefetch_bases[0])
+        else:
+            try:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=min(16, len(_prefetch_bases))) as ex:
+                    for b, ms in zip(_prefetch_bases,
+                                     ex.map(_prefetch_one, _prefetch_bases)):
+                        _models_pre[b] = ms
+            except Exception:
+                _models_pre = {b: _prefetch_one(b) for b in _prefetch_bases}
+
     for d in found:
         base = (d.get("api_base") or "").strip()
         if not base:
@@ -7551,11 +8013,14 @@ def cmd_swarm(args_str="", input_fn=input, scan_fn=None, models_fn=None):
         # ≥1 model or it is NOT an AI server (remote incident 2026-12-18:
         # web apps, tunnels and admin UIs on common ports joined the
         # swarm as dead workers). Rows pre-validated by the default scan
-        # carry their fetched model id; injected scans fetch here.
+        # carry their fetched model id; injected scans fetch here (from
+        # the parallel prefetch above).
         _scan_model = (d.get("model") or "").strip() if isinstance(d, dict) else ""
         needs_key = bool(d.get("needs_key"))
         if _scan_model and not needs_key:
             ms = [_scan_model]
+        elif base in _models_pre:
+            ms = _models_pre[base]
         else:
             try:
                 ms = list(models_of(base) or [])
@@ -7602,8 +8067,8 @@ def cmd_swarm(args_str="", input_fn=input, scan_fn=None, models_fn=None):
                       f"(add one later: /provider key {name} <key>){RST}")
                 continue
             try:
-                _fetched = [m["id"] for m in fetch_models_from(base, keyed_now,
-                                                                timeout=6)]
+                _fetched = [m["id"] for m in _fetch_models_with_retry(base, keyed_now,
+                                                                      timeout=6)]
                 if _fetched:
                     ms = _fetched
             except Exception:
@@ -7626,8 +8091,8 @@ def cmd_swarm(args_str="", input_fn=input, scan_fn=None, models_fn=None):
                 try:
                     _ks = _endpoint_stored_keys(base)
                     _full = [m["id"] for m in
-                             fetch_models_from(base, _ks[0] if _ks else "",
-                                               timeout=6)] or ms
+                             _fetch_models_with_retry(base, _ks[0] if _ks else "",
+                                                      timeout=6)] or ms
                 except Exception:
                     _full = ms
                 if model not in _full:
@@ -9460,13 +9925,16 @@ def get_session_path(session_id):
 # ── Session lifecycle (sessions run until you stop them) ─────────
 # A session is a durable thing: it never auto-expires and never
 # auto-deletes. Its lifecycle is:
-#   active      — attached to a living process (a <id>.live lock in
-#                 the sessions dir holds the owning pid)
+#   active      — attached to a living prism32 process (a <id>.live
+#                 lock in the sessions dir holds the owning pid)
 #   interrupted — the process died without a clean exit (crash, kill,
-#                 power loss). Detected by the NEXT startup: a stale
-#                 .live lock (dead pid) plus a recent last_seen
-#                 heartbeat ⇒ interrupted; persisted into the JSON.
-#   closed      — the operator ended it (/exit, q, EOF, /clear).
+#                 power loss, REBOOT). Detected by the NEXT startup: a
+#                 stale .live lock (dead pid — or a pid recycled onto
+#                 an unrelated process after a reboot) plus a recent
+#                 last_seen heartbeat ⇒ interrupted; persisted into
+#                 the JSON. Sessions survive reboots: only the
+#                 attachment dies, the session file persists.
+#   closed      — the operator ended it (/exit, q, EOF, /clear, /stop).
 # Closed and interrupted sessions stay listed in /resume until the
 # user deletes or archives them.
 SESSION_STATUS_ACTIVE = "active"
@@ -9495,8 +9963,9 @@ def _session_lock_path(session_id):
 
 def _write_session_lock(session_id):
     """Record the owning pid — the attachment marker. While this file
-    exists with a LIVE pid, the session is active; a stale one (dead
-    pid) is what the next startup reads as an interruption."""
+    exists with a LIVE prism32 pid, the session is active; a stale one
+    (dead pid, or a pid recycled onto a foreign process by a reboot)
+    is what the next startup reads as an interruption."""
     if not session_id:
         return False
     try:
@@ -9540,14 +10009,75 @@ def _pid_alive(pid):
     except (OSError, ValueError, TypeError):
         return False
 
+def _pid_cmdline(pid):
+    """Command line of a pid ("" when it cannot be read). Linux reads
+    /proc/<pid>/cmdline directly (NUL-separated); other POSIX uses
+    `ps -p <pid> -o command=`; Windows tries wmic. Never raises."""
+    try:
+        pid = int(pid or 0)
+        if pid <= 0:
+            return ""
+        if os.path.isdir("/proc"):
+            try:
+                with open("/proc/%d/cmdline" % pid, "rb") as f:
+                    raw = f.read().decode("utf-8", "replace")
+                return " ".join(p for p in raw.split("\x00") if p)
+            except OSError:
+                return ""
+        if os.name == "nt":
+            try:
+                out = subprocess.run(
+                    ["wmic", "process", "where", "processid=%d" % pid,
+                     "get", "commandline"],
+                    capture_output=True, timeout=5)
+                return out.stdout.decode("utf-8", "replace").strip()
+            except Exception:
+                return ""
+        try:
+            out = subprocess.run(["ps", "-p", str(pid), "-o", "command="],
+                                 capture_output=True, timeout=5)
+            return out.stdout.decode("utf-8", "replace").strip()
+        except Exception:
+            return ""
+    except Exception:
+        return ""
+
+def _pid_is_prism32(pid):
+    """True when the pid is alive AND is actually a prism32 process.
+
+    PID recycling after a reboot is the trap: the OS reuses old pids
+    for unrelated processes, so a LIVING pid alone must never pass as
+    a session's owner — the command line must name prism32 (/proc/<pid>/
+    cmdline on Linux, ps elsewhere). Our own pid is exempt by
+    definition: WE are prism32, running right now, so a lock naming
+    us is genuinely ours. When the command line cannot be inspected at
+    all (locked-down platform), liveness is the best available signal
+    and keeps the pre-reboot behavior."""
+    try:
+        pid = int(pid or 0)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if not _pid_alive(pid):
+        return False
+    cmdline = _pid_cmdline(pid)
+    if not cmdline:
+        return True   # not inspectable — liveness is all we have
+    return "prism32" in cmdline.lower()
+
 def _session_lock_is_live(session_id):
-    """True when the session's .live lock names a living process."""
+    """True when the session's .live lock names a living PRISM32
+    process — not merely a living pid: a reboot recycles pids onto
+    unrelated processes, and those must read as stale."""
     try:
         with open(_session_lock_path(session_id), "r", encoding="utf-8") as f:
             pid = int((f.read().strip() or "0"))
     except (OSError, ValueError):
         return False
-    return _pid_alive(pid)
+    return _pid_is_prism32(pid)
 
 def _parse_session_ts(value):
     """ISO timestamp string → epoch seconds (or None)."""
@@ -9611,11 +10141,12 @@ def _register_interrupted_bg_ops(ops):
             pass
 
 def _resolve_stale_locks():
-    """Crash detection, run on the next startup (or any session list):
-    every .live lock whose owning pid is dead marks a session that was
-    never cleanly closed. Recent last_seen ⇒ interrupted; old ⇒
-    closed-stale. The verdict is persisted into the session JSON and
-    the lock is removed (the JSON is now the record)."""
+    """Crash/reboot detection, run on the next startup (or any session
+    list): every .live lock whose owning pid is dead — or was recycled
+    onto an unrelated process by a reboot (alive, but not prism32) —
+    marks a session that was never cleanly closed. Recent last_seen ⇒
+    interrupted; old ⇒ closed-stale. The verdict is persisted into the
+    session JSON and the lock is removed (the JSON is now the record)."""
     ensure_session_dir()
     try:
         names = os.listdir(Config.SESSION_DIR)
@@ -9631,8 +10162,8 @@ def _resolve_stale_locks():
                 pid = int((f.read().strip() or "0"))
         except (OSError, ValueError):
             pid = 0
-        if pid and _pid_alive(pid):
-            continue   # owned by a living process — genuinely active
+        if pid and _pid_is_prism32(pid):
+            continue   # owned by a living prism32 — genuinely active
         jpath = os.path.join(Config.SESSION_DIR, "%s.json" % stem)
         data = load_session(stem) if os.path.isfile(jpath) else None
         if data is None:
@@ -9646,6 +10177,9 @@ def _resolve_stale_locks():
             last_seen = _parse_session_ts(
                 data.get("last_seen") or data.get("timestamp"))
             age = (time.time() - last_seen) if last_seen else None
+            # A NEGATIVE age (last_seen in the future — the system clock
+            # jumped backwards over a reboot) counts as recent: never
+            # misclassify a clock-skewed crash as closed-stale.
             if age is not None and age <= SESSION_INTERRUPT_GRACE:
                 data["status"] = SESSION_STATUS_INTERRUPTED
             else:
@@ -9683,7 +10217,7 @@ def _set_session_status(session_id, status):
 
 def _close_session_quietly(session_id):
     """Mark a saved session closed and drop its lock without a full
-    re-save (used when switching away: /clear, archive)."""
+    re-save (used when switching away: /clear, /stop, archive)."""
     if not session_id:
         return
     _set_session_status(session_id, SESSION_STATUS_CLOSED)
@@ -9873,6 +10407,33 @@ def delete_session(session_id):
         removed = True
     _release_session_lock(session_id)
     return removed
+
+def stop_session(session_id):
+    """STOP a session — gracefully close it WITHOUT deleting: status
+    closed in the JSON, .live lock released, file kept (listed as
+    ○ closed until deleted or archived).
+
+    Works on interrupted sessions (finalizes them as closed) and on
+    active sessions owned by OTHER processes: nothing is signalled to
+    a living foreign owner — the file is simply marked. A still-
+    running owner process re-marks itself active on its next save
+    (documented behavior: a stop is advisory for remote owners; to
+    hard-end a foreign session, delete it)."""
+    try:
+        path = get_session_path(session_id)
+    except ValueError:
+        return False
+    data = load_session(session_id)
+    if not data:
+        return False
+    data["status"] = SESSION_STATUS_CLOSED
+    data["closed_via"] = "stop"
+    try:
+        _atomic_write(path, lambda f: json.dump(data, f, indent=2))
+    except Exception:
+        return False
+    _release_session_lock(session_id)
+    return True
 
 # ── Session archive ─────────────────────────────────────────────
 # /resume's [a]rchive moves a session into ~/.prism32/sessions/archive/
@@ -10262,13 +10823,111 @@ def save_current_session(history, cmd_log, closing=False):
     except Exception:
         pass
 
+def cmd_session_stop_current(history, cmd_log):
+    """/stop — stop the CURRENT session without exiting prism32.
+
+    The session is saved (its latest turns persist), stopped (status
+    closed, .live lock released — it stays listed in /resume as ○ closed
+    until deleted or archived), and the operator lands in a brand-NEW
+    session: fresh history, fresh session id, same process. Returns a
+    status line for the caller to print."""
+    global _CURRENT_SESSION_ID
+    had_conversation = any(isinstance(m, dict) and m.get("role") != "system"
+                           for m in (history or []))
+    if not _CURRENT_SESSION_ID and not had_conversation:
+        return "No session to stop — you are already fresh."
+    # Persist the latest turns BEFORE closing: a stop ENDS the session,
+    # it never loses the work in it.
+    save_current_session(history, cmd_log)
+    sid = _CURRENT_SESSION_ID
+    if sid:
+        stop_session(sid)
+        _CURRENT_SESSION_ID = None
+    history[:] = [{"role": "system", "content": SYSTEM_PROMPT + "\n" + build_context()}]
+    _PluginHooks._history = history
+    cmd_log.clear()
+    _reset_session_cost()
+    clear_active_goal()
+    if sid:
+        return ("Session stopped: %s — saved, listed as ○ closed. "
+                "New session started." % sid)
+    return "Session stopped — new session started."
+
+def _stop_cmd_impl(args, history, who=None):
+    """/stop from execute blocks — agent-usable, MAIN agent only (a
+    subagent/shard must not close the operator's session).
+
+    The agent may stop its own session on operator request: the
+    session file closes (status=closed) and its lock is released; the
+    current session id is dropped so further saves mint a NEW session.
+    Mid-turn the live conversation is NOT yanked out from under the
+    running agent — this turn keeps its context, and the next save
+    after it starts a fresh session file."""
+    global _CURRENT_SESSION_ID
+    if who and who != "main":
+        return ("Stop: /stop stops THIS session and is main-agent only — "
+                "the operator can stop any session from the /resume "
+                "picker ([s]) or the prompt (/stop).")
+    sid = _CURRENT_SESSION_ID
+    if not sid:
+        if not any(isinstance(m, dict) and m.get("role") != "system"
+                   for m in (history or [])):
+            return "Stop: no session running."
+        # Un-named in-flight conversation: name it (a save), then stop.
+        save_current_session(history, list(_MAIN_CMD_LOG))
+        sid = _CURRENT_SESSION_ID
+        if not sid:
+            return "Stop: no session to stop."
+    if not stop_session(sid):
+        return "Stop: session %s could not be updated." % sid
+    _CURRENT_SESSION_ID = None
+    return ("Session stopped: %s — closed (○) and listed in /resume until "
+            "deleted or archived. Further saves start a NEW session; the "
+            "operator stays in prism32." % sid)
+
+_HEAP_RELEASE_TS = 0.0
+_HEAP_RELEASE_LOCK = threading.Lock()
+
+def release_heap_pages(force=False):
+    """Return freed interpreter heap pages to the OS (Linux/glibc only).
+
+    Compiling this 22k-line runtime peaks ~60MB of AST + code-object
+    memory at import; Python frees the objects but glibc keeps the
+    pages mapped, so an idle session sat at ~97MB RSS of which ~46MB
+    was dead arena (measured 2026-12-21: 78MB -> 32MB after one
+    malloc_trim). Called after boot and throttled to once a minute on
+    the turn path — the call walks the free lists (~1ms), so it must
+    not fire per keystroke. No-op on macOS/BSD (no malloc_trim) and on
+    glibc versions without the symbol."""
+    global _HEAP_RELEASE_TS
+    if not Platform.LINUX:
+        return
+    now = time.monotonic()
+    if not force:
+        with _HEAP_RELEASE_LOCK:
+            if now - _HEAP_RELEASE_TS < 60.0:
+                return
+            _HEAP_RELEASE_TS = now
+    try:
+        import ctypes
+        libc = ctypes.CDLL("libc.so.6")
+        if hasattr(libc, "malloc_trim"):
+            libc.malloc_trim(0)
+    except Exception:
+        pass
+
 def _session_autosave_loop():
     """Timed session saver — consumes Config.AUTO_SAVE_INTERVAL (>=10s).
     /autosave <sec> set the value for years, but nothing ever read it:
-    the command printed success while timed saving did not exist."""
+    the command printed success while timed saving did not exist.
+    Idle backoff: with timed saving off (the default) the loop used to
+    wake every 2s around the clock — 43k context switches a day to
+    re-read one config field. It now sleeps 15s while disabled (an
+    /autosave enable takes effect within 15s) and keeps the 2s cadence
+    only while saving actively."""
     last = time.time()
     while True:
-        time.sleep(2)
+        time.sleep(2 if (Config.AUTO_SAVE_INTERVAL or 0) >= 10 else 15)
         try:
             interval = Config.AUTO_SAVE_INTERVAL or 0
             if interval < 10:
@@ -10488,9 +11147,15 @@ def _session_picker_input(prompt):
     (single seam for tests to script)."""
     return input(rl_prompt(prompt))
 
-def render_session_table(sessions, page=0, per_page=9, archived=False):
+def render_session_table(sessions, page=0, per_page=9, archived=False,
+                         startup=False, quick_resume=None):
     """Render the managed session list. Pure function — no input, no
-    side effects; returns the printed lines (ANSI-themed)."""
+    side effects; returns the printed lines (ANSI-themed).
+
+    startup=True is the boot picker: [Enter] (empty input) is the
+    DEFAULT action — start a new session, no explicit choice needed.
+    quick_resume, when set, is the title of the most recent
+    interrupted session — the [g] quick-resume hint names it."""
     t = T()
     total = len(sessions)
     pages = max(1, (total + per_page - 1) // per_page)
@@ -10525,20 +11190,32 @@ def render_session_table(sessions, page=0, per_page=9, archived=False):
 
     if archived:
         keys = "[1-9] open (unarchives)  [d] delete  [u] unarchive  [r] refresh  [q] quit"
+    elif startup:
+        keys = ("[Enter] new session · [1-9] open · [d] delete · [s] stop"
+                " · [a] archive · [r] refresh · [q] quit")
     else:
-        keys = "[1-9] open  [n] new  [d] delete  [a] archive  [r] refresh  [q] quit"
+        keys = ("[Enter] cancel · [1-9] open · [d] delete · [s] stop"
+                " · [a] archive · [r] refresh · [q] quit")
     if total > per_page:
         keys += "  [m] more  [b] back"
     lines.append(f" {t['dim']}{keys}{RST}")
+    if quick_resume:
+        lines.append(f" {t['dim']}([g] resume last: "
+                     f"{str(quick_resume)[:40]}){RST}")
     return lines
 
-def session_manager_ui(archived=False):
+def session_manager_ui(archived=False, startup=False):
     """The managed session screen — /resume and the startup picker.
 
     Lists every saved session with its lifecycle status and manages
-    them: open by number, delete (with confirm), archive, refresh.
-    Returns the picked session's full data dict, or None (quit / new /
-    nothing picked)."""
+    them: open by number, stop, delete (with confirm), archive,
+    refresh. Returns the picked session's full data dict, or None
+    (quit / new / nothing picked).
+
+    startup=True (the boot picker): [Enter] — the default action —
+    starts a NEW session, and [g] quick-resumes the most recent
+    interrupted session (if any). Mid-session (/resume), [Enter]
+    dismisses the picker and keeps the current session."""
     t = T()
     page = 0
     while True:
@@ -10555,9 +11232,22 @@ def session_manager_ui(archived=False):
         pages = max(1, (total + per_page - 1) // per_page)
         page = max(0, min(page, pages - 1))
 
+        # [g] quick-resume: the most recent interrupted session (the
+        # list sorts interrupted-first, newest-first within the group,
+        # so the first interrupted row IS the most recent one).
+        quick_sid = None
+        quick_title = None
+        if startup and not archived:
+            for s in sessions:
+                if s.get("status") == SESSION_STATUS_INTERRUPTED:
+                    quick_sid = s.get("id")
+                    quick_title = str(s.get("title") or quick_sid or "untitled")
+                    break
+
         print()
         for ln in render_session_table(sessions, page=page, per_page=per_page,
-                                       archived=archived):
+                                       archived=archived, startup=startup,
+                                       quick_resume=quick_title):
             print(ln)
 
         try:
@@ -10570,7 +11260,12 @@ def session_manager_ui(archived=False):
 
         if low in ("q", "quit"):
             return None
-        if low == "n" and not archived:
+        if not low:
+            # [Enter] — the default action. At startup: a NEW session
+            # (None = the caller starts fresh). Mid-session (/resume):
+            # dismiss the picker, keep the current session.
+            return None
+        if low == "n":
             # new session — leave the picker, the caller proceeds fresh
             return None
         if low == "r":
@@ -10585,14 +11280,23 @@ def session_manager_ui(archived=False):
                 page -= 1
             continue
 
+        # [g] quick-resume: open the most recent interrupted session.
+        if low == "g" and quick_sid:
+            data = load_session(quick_sid)
+            if not data:
+                print(f"  {t['err']}Failed to load session {quick_sid}.{RST}")
+                continue
+            print(f"\n  {t['warn']}⤻ resuming: {quick_sid}{RST}")
+            return data
+
         act, num = None, None
         if low.isdigit():
             act, num = "open", int(low)
         else:
-            m = re.match(r"^([dau])\s*(\d{1,3})$", low)
+            m = re.match(r"^([dasu])\s*(\d{1,3})$", low)
             if m:
                 act, num = m.group(1), int(m.group(2))
-            elif low in ("d", "a", "u"):
+            elif low in ("d", "s", "a", "u"):
                 act, num = low, None
 
         if act == "open" and num is not None:
@@ -10612,7 +11316,7 @@ def session_manager_ui(archived=False):
             print(f"\n  {t['warn']}⤻ loading: {s['id']}{RST}")
             return data
 
-        if act in ("d", "a", "u"):
+        if act in ("d", "s", "a", "u"):
             if num is None:
                 try:
                     sub = _session_picker_input(
@@ -10641,6 +11345,35 @@ def session_manager_ui(archived=False):
                         viz.status(f"Session not found: {s['id']}", "error")
                 else:
                     print(f"  {t['dim']}Cancelled.{RST}")
+            elif act == "s":
+                if archived:
+                    print(f"  {t['dim']}Already archived — [u] unarchives.{RST}")
+                    continue
+                # Capture attachment BEFORE stopping (stop drops the lock).
+                was_live = _session_lock_is_live(s["id"])
+                try:
+                    confirm = _session_picker_input(
+                        f"  {t['warn']}Stop '{(s.get('title') or s['id'])[:40]}'?{RST}"
+                        f" {t['primary']}(y/N){RST} ").strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    return None
+                if confirm in ("y", "yes"):
+                    if stop_session(s["id"]):
+                        viz.status(f"Stopped session: {s['id']} — saved, "
+                                   f"listed as ○ closed", "success")
+                        if was_live:
+                            # The lock named a living process (another
+                            # terminal's prism32, or this one): nothing was
+                            # signalled to it — its next save re-marks the
+                            # session active (a stop is advisory for
+                            # remote owners).
+                            print(f"  {t['dim']}note: a still-running owner "
+                                  f"process may re-mark it active on its "
+                                  f"next save.{RST}")
+                    else:
+                        viz.status(f"Session not found: {s['id']}", "error")
+                else:
+                    print(f"  {t['dim']}Cancelled.{RST}")
             elif act == "a":
                 if archived:
                     print(f"  {t['dim']}Already archived — [u] unarchives.{RST}")
@@ -10662,8 +11395,9 @@ def session_manager_ui(archived=False):
             continue
 
         if low:
-            print(f"  {t['dim']}Keys: 1-9 open | n new | d<N> delete |"
-                  f" a<N> archive | r refresh | q quit{RST}")
+            print(f"  {t['dim']}Keys: [Enter] %s | 1-9 open | s<N> stop |"
+                  f" d<N> delete | a<N> archive | r refresh | q quit{RST}"
+                  % ("new session" if startup else "cancel"))
 
 def cmd_session_resume(archived=False):
     """Interactive session manager -- the redesigned /resume screen
@@ -10673,10 +11407,14 @@ def cmd_session_resume(archived=False):
 def session_startup_pick():
     """Offer the session manager at boot, before the REPL starts.
 
-    Sessions run until you stop them — a crash or kill leaves the
-    session interrupted and it surfaces here, first, for a full-context
-    restore. Returns the picked session's data dict, or None (start a
-    new session)."""
+    Sessions run until you stop them — a crash, kill, or reboot leaves
+    the session interrupted and it surfaces here, first, for a
+    full-context restore. [Enter] (empty input) starts a NEW session —
+    the default; no explicit choice is needed. Returns the picked
+    session's data dict, or None (start a new session).
+
+    Non-tty runs (piped/tests/scripts), --goal, and --resume-mission
+    skip this entirely (the caller guards on isatty — see main())."""
     try:
         sessions = list_sessions()
     except Exception:
@@ -10684,7 +11422,7 @@ def session_startup_pick():
     if not sessions:
         return None
     try:
-        return session_manager_ui()
+        return session_manager_ui(startup=True)
     except Exception:
         return None
 
@@ -10723,7 +11461,7 @@ def banner():
     c = t['bright']
     d = t['dim']
     if _LOW_RAM:
-        print(f"\n{c}Prism32 v7.10.4 — MegaDyne Systems{RST}")
+        print(f"\n{c}Prism32 v7.10.6 — MegaDyne Systems{RST}")
         return
     art = [
         " ____  ____  ___ ____  __  __ _________  ",
@@ -10734,12 +11472,12 @@ def banner():
         "                                         ",
     ]
     print(c + "\n".join(f"  {line}" for line in art) + RST)
-    print(f"{d}  v7.10.4 - MegaDyne Systems MDS{RST}")
+    print(f"{d}  v7.10.6 - MegaDyne Systems MDS{RST}")
     print(f"{d}  {'='*80}{RST}")
 def boot_sequence():
     t = T()
     if _LOW_RAM:
-        print(f"\n {t['dim']}Prism32 v7.10.4 — MegaDyne Systems (low-RAM mode){RST}")
+        print(f"\n {t['dim']}Prism32 v7.10.6 — MegaDyne Systems (low-RAM mode){RST}")
         return
     model_str = str(Config.MODEL or "")
     subagent_str = str(Config.SUBAGENT_MODEL or "")
@@ -11030,7 +11768,18 @@ def _split_plugin_block(block):
     never ran and the agent saw only the fox line; remote session
     2026-12). First-segment-only plugin matches stay whole so plugin
     arguments may legitimately contain top-level `;` (`/fox js
-    alert(1); console.log(2)`)."""
+    alert(1); console.log(2)`).
+
+    MIXED multi-line blocks (some shell lines, some /command lines)
+    split into their lines when any line leads with a REGISTERED
+    plugin command ('sleep 3' + '/fox shot eiffel' used to run as one
+    /bin/sh script — '/fox: No such file or directory' — and the
+    screenshot never happened; live incident 2026-12-21). Guards keep
+    real shell scripts whole: a heredoc marker ('<<') anywhere (python
+    heredoc bodies can legitimately contain lines starting with '/'),
+    or a line ending in a backslash continuation. The plugin-lead regex
+    requires whitespace (or end-of-line) after the command word so
+    shell paths like /usr/bin/tool never match."""
     lines = [ln.strip() for ln in (block or '').splitlines() if ln.strip()]
     # /file write heredoc: the lines after the command are FILE DATA
     # (until the lone EOF marker) — never split them, even when every
@@ -11040,6 +11789,45 @@ def _split_plugin_block(block):
         return [block.strip()] if (block or '').strip() else []
     if len(lines) > 1 and all(ln.startswith('/') for ln in lines):
         return lines
+    if len(lines) > 1 and not any('<<' in ln for ln in lines) \
+            and not any(ln.endswith('\\') for ln in lines):
+        # Any line leading with a REGISTERED plugin command -> this is a
+        # command list, not a shell script. (Also covers plugin-first
+        # blocks whose later shell lines would otherwise be swallowed
+        # as plugin arguments: '/fox shot x' + 'sleep 3'.)
+        try:
+            _names = {n.lower() for n in registry.names()}
+        except Exception:
+            _names = set()
+        if _names:
+            def _plugin_lead(ln):
+                m = re.match(r'^/([A-Za-z0-9_\-]+)(?:\s|$)', ln)
+                return bool(m and m.group(1).lower() in _names)
+            def _line_has_plugin(ln):
+                # A line IS a command-list entry when it leads with a
+                # plugin command, or chains one after a top-level ';'
+                # ('sleep 480; /mixpoll status' — without this the
+                # whole-block semicolon split glued the NEXT line onto
+                # the plugin segment as extra args).
+                if _plugin_lead(ln):
+                    return True
+                segs = _split_top_level_semicolons(ln)
+                # None = structurally unsafe to split (unbalanced
+                # quotes/parens — an apostrophe in French street names
+                # took down two live sessions via segs[1:] on None,
+                # 2026-12-21). No split evidence -> not a command list.
+                if not segs:
+                    return False
+                return any(_plugin_lead(s.strip()) for s in segs[1:])
+            if any(_line_has_plugin(ln) for ln in lines):
+                out = []
+                for ln in lines:
+                    # Recurse per line: a line like 'sleep 3; /subagents'
+                    # still gets its single-line semicolon split, and
+                    # '/fox js alert(1); console.log(2)' keeps the
+                    # first-segment plugin-args protection.
+                    out.extend(_split_plugin_block(ln))
+                return out
     if not (block or '').strip():
         return []
     segs = _split_top_level_semicolons(block.strip())
@@ -11883,6 +12671,12 @@ def _try_plugin_cmd(c, history=None, who=None):
     # persistent shell so state matches.
     if cmd_name in ('/cwd', 'cwd'):
         return _cwd_cmd_impl(cmd_args)
+    # /stop — stop THIS session (agent-usable, main agent only): the
+    # operator asked for the session to end. The file closes
+    # (status=closed) and its lock is released; further saves mint a
+    # NEW session. This is the graceful close — not an app exit.
+    if cmd_name in ('/stop', 'stop'):
+        return _stop_cmd_impl(cmd_args, history, who=who)
     # /file — structured file commands (no shell parsing; direct
     # open/read/write with encoding fallback and sane-bounds guards).
     if cmd_name in ('/file', 'file'):
@@ -13179,6 +13973,13 @@ def _update_latest_turn(text):
     """Publish the main agent's newest turn output to quantum as
     `latest_turn` (Feature 4). Called whenever the main agent completes a
     turn/step so subagents can read it via /quantum latest_turn:"""
+    # End-of-turn housekeeping: give dead arenas back to the OS. Throttled
+    # to once a minute inside release_heap_pages — long streaming turns
+    # churn megabytes of parse buffers that glibc otherwise holds mapped.
+    try:
+        release_heap_pages()
+    except Exception:
+        pass
     return _quantum.set_latest_turn(text)
 _SUBAGENTS = {}  # id -> SubAgent instance
 # RLock (deadlock fix, live report 2026-12-21): subagent_color() ->
@@ -13791,7 +14592,13 @@ class SubAgent:
                     command_cancelled = False
                     _expanded = []
                     for c in commands:
-                        _expanded.extend(_split_plugin_block(c))
+                        # Guarded split: a splitter exception used to
+                        # propagate out of run() and kill the SUBAGENT
+                        # thread's result; degrade to the whole block.
+                        try:
+                            _expanded.extend(_split_plugin_block(c))
+                        except Exception:
+                            _expanded.append(c)
                     if not _expanded:
                         self._history.append({"role": "user", "content": "Your execute block was empty. Emit a non-empty ```execute block or give your final answer."})
                         continue
@@ -14180,10 +14987,11 @@ LONG-TERM MEMORY:
 Use /remember to save important discoveries, configurations, and solutions for future sessions.
 
 SESSION PERSISTENCE (sessions run until the operator stops them):
-Conversations are durable — they auto-save every turn and persist across restarts, crashes, and power loss until the operator explicitly deletes or archives them.
-- Lifecycle: active (attached to a running process), interrupted (the process died without a clean exit — crash, kill, power loss), closed (the operator ended it: /exit, q, or EOF).
+Conversations are durable — they auto-save every turn and persist across restarts, crashes, reboots, and power loss until the operator explicitly deletes or archives them.
+- Lifecycle: active (attached to a running process), interrupted (the process died without a clean exit — crash, kill, power loss, reboot), closed (the operator ended it: /exit, q, EOF, /clear, or /stop).
+- /stop — stop the CURRENT session at the operator's request: it is saved, marked closed, and its lock released; you stay in prism32 and further saves start a NEW session. Works from execute blocks (main agent only — subagents must not stop the operator's session).
 - Resuming an interrupted session restores the FULL working context: conversation history, working directory, and token metrics. A mission linked to the session is reattached with /mission resume (its mid-run steps are marked uncertain). Background operations that died with the process are re-registered as UNCERTAIN ops (/ops list) — inspect their effects before re-running anything.
-- The /resume screen (also shown at startup) manages all sessions: open by number, delete, archive. Interrupted sessions sort first so they get restored.
+- The /resume screen (also shown at startup — there, Enter starts a NEW session and [g] resumes the most recent interrupted one) manages all sessions: open by number, stop, delete, archive. Interrupted sessions sort first so they get restored.
 - Treat a resumed session as CONTINUING work, not a new conversation — verify anything that was mid-flight (uncertain ops, uncertain mission steps) before proceeding.
 
 SELF-EXTENSION:
@@ -14214,6 +15022,7 @@ Prism32 automatically manages conversation context. When context gets large (>75
 
 Commands you can use inside execute blocks (full usage notes in the sections above — this list covers only what they did NOT already describe):
 - Any shell command (the normal path).
+- /stop (stop the current session on operator request — closes it gracefully; main agent only).
 - /json <file> [--key <path>] [--compact] (read JSON files with pretty-printing, smart summary for large files, key path navigation).
 - /memory path, /memory paths (locate memory files).
 - Any plugin-registered command listed in context (see Available plugin commands).
@@ -16779,9 +17588,11 @@ def get_cmd_help():
  {bold}Session{reset}
    /save [title]        Save current session
    /load <id>           Load a saved session
-   /resume              Session manager: open/delete/archive sessions
-                         (interrupted ones surface first and resume with
-                         full context; --archived shows the archive)
+   /resume              Session manager: open/stop/delete/archive sessions
+                          (interrupted ones surface first and resume with
+                          full context; --archived shows the archive)
+   /stop                Stop the current session (saved, listed as ○
+                          closed) and start a new one — no exit needed
    /sessions            List all sessions
    /session <id>        Show session info
    /delete <id>         Delete a session
@@ -17413,7 +18224,7 @@ def main():
     _check_stale_pyc()
 
     if args.version:
-        print("Prism32 v7.10.4 — MegaDyne Systems")
+        print("Prism32 v7.10.6 — MegaDyne Systems")
         sys.exit(0)
 
     # Auto-load saved config, then CLI args override
@@ -17678,6 +18489,11 @@ def main():
     print(f"  {t['dim']}Prism32 MDS terminal ready. Type /help for commands. Talk to the AI naturally.{RST}")
     print(f"  {t['dim']}Prism32 by MegaDyne Systems. Use /mission <goal> for orchestrated autonomous work.{RST}\n")
 
+    # Post-boot heap release: the import-time AST peak leaves ~46MB of
+    # dead glibc arenas mapped (idle RSS ~97MB -> ~51MB measured).
+    # Throttled elsewhere; this one is unconditional.
+    release_heap_pages(force=True)
+
     # Session panel (Left/Right full-panel switch): the main view redraws
     # the conversation history — keep a stable ref for the panel builder.
     _MAIN_HISTORY_REF = history
@@ -17771,7 +18587,7 @@ def main():
 
         if cmd == 'version':
             box("VERSION", "\n".join([
-                f"{t['bright']}Prism32 v7.10.4 — MegaDyne Systems{RST}",
+                f"{t['bright']}Prism32 v7.10.6 — MegaDyne Systems{RST}",
                 f"Python {sys.version.split()[0]} on {platform.system()} {platform.release()} ({platform.machine()})",
                 f"{t['dim']}Runtime dir: {_PRISM32_HOME}{RST}",
                 f"{t['dim']}Config: {os.path.join(_PRISM32_HOME, 'config.json')}{RST}",
@@ -17792,6 +18608,14 @@ def main():
             _reset_session_cost()
             clear_active_goal()
             print(f"  {t['bright']}+ History cleared{RST}\n")
+            continue
+
+        if cmd == 'stop':
+            # /stop: end the CURRENT session without exiting prism32 —
+            # it is saved and closed gracefully (status=closed, lock
+            # released, listed as ○ closed until deleted or archived)
+            # and the operator lands in a NEW session.
+            print(f"  {t['bright']}+ {cmd_session_stop_current(history, cmd_log)}{RST}\n")
             continue
 
         if cmd == 'arch':
@@ -19905,7 +20729,17 @@ def main():
                     loop_guard_tripped = False
                     _expanded = []
                     for c in commands:
-                        _expanded.extend(_split_plugin_block(c))
+                        # Guarded split: an exception here used to
+                        # propagate out of main() and kill the WHOLE
+                        # REPL (live incident 2026-12-21: two sessions
+                        # died mid-task from segs[1:] on None). Degrade
+                        # to running the block whole — a splitter bug
+                        # must never cost the session.
+                        try:
+                            _expanded.extend(_split_plugin_block(c))
+                        except Exception as _split_exc:
+                            viz.status(f"Command split failed ({_split_exc}) — running block whole", "error")
+                            _expanded.append(c)
                     if not _expanded:
                         # Whitespace-only blocks must not leave the history
                         # ending on an assistant turn (audit 2026-11: some

@@ -24,7 +24,7 @@ AGENT_COMMANDS = [
     "quantum", "board", "delegate", "spawn", "collect", "wait", "subagents",
     "bg", "remember", "recall", "memories", "forget",
     "auto", "skill-list", "skill-load", "shard",
-    "harness", "evolve", "extend", "memory", "json",
+    "harness", "evolve", "extend", "memory", "json", "stop",
 ]
 
 

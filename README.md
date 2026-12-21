@@ -1,4 +1,4 @@
-# Prism32 v7.10.4
+# Prism32 v7.10.6
 The Easiest agent to use, You never have to learn how to use prism32
 Prism32 is a self-extending, self-repairing, self-evolving hivemind program with a AI super-agent from MegaDyne Systems. One Python file, stdlib-only. A real Jarvis. It auto-detects its platform, absorbs external AI harnesses, generates plugins on the fly for missing capabilities, delegates to subagents running different models, synchronizes state through quantum context, persists everything it learns, and becomes more powerful every time you use it. There is no fixed feature ceiling — every task expands what the agent can do. it can turn any PC or low end hardware SBC or laptop etc into a robotic assistant that can control external peripherals and can also run on robots and IOT devices with shell and python on bare metal. Prism32 is the first polymorphic AI assistant and coding harness
 Prism32 uses MegadyneSystem's Tesseract hivemind technology to maximize intelligence and efficiency removing bloated A2A communication and addressing the issues with multi agent systems
@@ -785,7 +785,7 @@ Prism32 sends OpenAI-style `/chat/completions` requests (protocol is routed by e
 
 All commands require the `/` prefix. Bare text is sent to the AI.
 
-Not all commands are available to both the operator and the model. Commands that manage the session, config, providers, models, and system state (`/config`, `/savecfg`, `/provider`, `/model`, `/theme`, `/stream`, `/help`, `/quit`, `/clear`, `/save`, `/load`, `/resume`, `/sessions`, `/skill-create`, `/auto delete|pause|resume|show`, `/shard reset`, `/memory edit`, `/plugins`, `/usage`, and similar session/config commands) are operator-side only. The model cannot issue them from `execute` blocks. (`/delegate`, `/spawn`, `/subagents`, `/collect`, `/wait`, `/bg`, `/interject`, `/board`, `/remember`, `/recall`, `/memories`, `/forget`, `/json`, `/quantum`, and plugin commands are exceptions — they work for both the operator and from execute blocks.)
+Not all commands are available to both the operator and the model. Commands that manage the session, config, providers, models, and system state (`/config`, `/savecfg`, `/provider`, `/model`, `/theme`, `/stream`, `/help`, `/quit`, `/clear`, `/save`, `/load`, `/resume`, `/sessions`, `/skill-create`, `/auto delete|pause|resume|show`, `/shard reset`, `/memory edit`, `/plugins`, `/usage`, and similar session/config commands) are operator-side only. The model cannot issue them from `execute` blocks. (`/delegate`, `/spawn`, `/subagents`, `/collect`, `/wait`, `/bg`, `/interject`, `/board`, `/remember`, `/recall`, `/memories`, `/forget`, `/json`, `/quantum`, `/stop` (stops the *current* session, main agent only), and plugin commands are exceptions — they work for both the operator and from execute blocks.)
 
 Core:
 
@@ -872,10 +872,12 @@ Sessions:
 
 ```text
 /save [title]         Save current session
-/resume              Session manager: open (1-9), delete, archive —
+/resume              Session manager: open (1-9), stop, delete, archive —
                       interrupted sessions surface first and resume
                       with full context
 /resume --archived    Browse archived sessions (u to unarchive)
+/stop                Stop the current session — saved and closed
+                      (listed as ○ closed), new session starts in-place
 /sessions             List sessions
 /load <id>            Load a session
 /session <id>         Show session details
@@ -1228,17 +1230,19 @@ Op states: `running → done | failed | cancelled`. Cancelling kills mid-run, so
 
 ## Sessions
 
-**Sessions run until you stop them.** A conversation never auto-expires and never auto-deletes: it is saved every turn and persists across restarts, crashes, and power loss until *you* delete or archive it. Sessions live as JSON files in `~/.prism32/sessions/`.
+**Sessions run until you stop them.** A conversation never auto-expires and never auto-deletes: it is saved every turn and persists across restarts, crashes, reboots, and power loss until *you* stop, delete, or archive it. Sessions live as JSON files in `~/.prism32/sessions/`.
 
 Every session has a lifecycle status:
 
 | Status | Icon | Meaning |
 |---|---|---|
 | `active` | ● | Attached to a running Prism32 process (a `<id>.live` lock file in the sessions dir holds the owning pid) |
-| `interrupted` | ◔ | The process died without a clean exit — crash, kill, power loss. Detected on the next startup: a stale `.live` lock (dead pid) plus a recent `last_seen` heartbeat means the session was never closed. |
-| `closed` | ○ | You ended it: `/exit`, `q`, EOF, or `/clear`. It stays listed until deleted or archived. |
+| `interrupted` | ◔ | The process died without a clean exit — crash, kill, power loss, or reboot. Detected on the next startup: a stale `.live` lock (dead pid — or a pid recycled onto an unrelated process by the reboot) plus a recent `last_seen` heartbeat means the session was never closed. |
+| `closed` | ○ | You ended it: `/exit`, `q`, EOF, `/clear`, or `/stop`. It stays listed until deleted or archived. |
 
-Clean exits (`/exit`, `q`, Ctrl+D) mark the session `closed` and drop its lock. A crash can't run any code — so the *next* startup does the detection: every stale lock is matched against its session's heartbeat, and a recently-alive one is marked `interrupted` (persisted into the session JSON). A stale lock on a session last seen more than 24h ago is treated as closed-stale, not interrupted.
+Clean exits (`/exit`, `q`, Ctrl+D, `/stop`) mark the session `closed` and drop its lock. A crash can't run any code — so the *next* startup does the detection: every stale lock is matched against its session's heartbeat, and a recently-alive one is marked `interrupted` (persisted into the session JSON). A stale lock on a session last seen more than 24h ago is treated as closed-stale, not interrupted.
+
+**Surviving reboots.** Sessions are files, so a reboot only kills the *attachment*, never the conversation. The subtle reboot trap is PID recycling: after a restart the OS hands old pids to unrelated processes, so liveness alone would wrongly read a recycled pid as "the session's owner still running". The stale-lock resolver therefore verifies the lock's pid is an actual Prism32 process — it reads `/proc/<pid>/cmdline` on Linux (`ps -p <pid> -o command=` elsewhere) and requires the command line to name prism32. An alive-but-foreign pid is stale: a recently-seen session becomes `◔ interrupted` (ready for a full-context resume), an old one closed-stale. A system clock that jumped *backwards* over the reboot (future-dated `last_seen`) is treated as recent — never misclassified as closed-stale.
 
 ### The /resume screen
 
@@ -1253,20 +1257,35 @@ Clean exits (`/exit`, `q`, Ctrl+D) mark the session `closed` and drop its lock. 
  │  4  ○ closed       swarm bugtest                   18 msg   5d ago │
  └─────────────────────────────────────────────────────────────────┘
  ● active   ◔ interrupted   ○ closed
- [1-9] open  [n] new  [d] delete  [a] archive  [r] refresh  [q] quit
+ [Enter] new session · [1-9] open · [d] delete · [s] stop · [a] archive · [r] refresh · [q] quit
+ ([g] resume last: netshare cloud build)
 ```
 
 Columns: index, status icon and label, topic (derived from the first user message, or the title given to `/save <title>`), message count, and age. Interrupted sessions sort **first** — they surface so you restore them — then everything else newest-first.
 
-Keys:
+Keys (startup picker; the `/resume` mid-session view shows `[Enter] cancel` instead — Enter dismisses the picker and keeps the current session):
 
+- **`Enter`** — the default action: start a **new session**, no explicit choice needed. (At startup, this is what just pressing Enter does.)
 - **`1-9`** — resume that session. Mid-session, `/resume` saves the current one first and switches (history, working directory, and token metrics all come back). At startup, the picked session boots straight into the REPL with its conversation replayed.
-- **`n`** — new session (leave the picker; at startup this starts fresh).
+- **`g`** — quick-resume the **most recent interrupted** session (only offered at startup, only when one exists — the hint line under the keybar names it).
 - **`d`** — delete (`d 3` or bare `d` then the number; asks for confirmation). Deleting is the only way a session disappears.
+- **`s`** — **stop** (`s 3` or bare `s` then the number; asks "stop session 'X'? [y/N]"). See below.
 - **`a`** — archive: moves the session into `~/.prism32/sessions/archive/` — out of the default list, but not gone. View with `/resume --archived`.
 - **`r`** — refresh (re-scans statuses).
 - **`q`** — quit the picker.
 - In the archived view (`/resume --archived`): **`u`** unarchives, and opening a session brings it back to the live list automatically. Lists longer than nine rows paginate with `[m]` more / `[b]` back.
+
+Non-tty runs (piped output, scripts, tests) and `--goal` / `--resume-mission` launches skip the startup picker entirely and start fresh.
+
+### Stopping a session
+
+**Stop** is the graceful end that isn't delete: the session is marked `closed` (○), its `.live` lock is released, and the file stays listed until you delete or archive it.
+
+- **From the picker:** `s` (or `s<N>`) with a confirm prompt. Works on `● active`, `◔ interrupted` (finalizes as closed), and `○ closed` sessions.
+- **From the prompt:** `/stop` — stops the **current** session (saved first, so the latest turns persist) and immediately starts a **new** session in the same process. You never have to exit Prism32 to end a session.
+- **From execute blocks:** `/stop` is agent-usable (main agent only — subagents cannot stop the operator's session). The agent may stop its own session on operator request; the file closes and further saves start a new session.
+
+**Stopping a session owned by another process** (another terminal's Prism32): nothing is signalled to the living owner — the *file* is simply marked closed and its lock dropped. If that owner process is still running, its next save re-marks the session `active` (a stop is advisory for remote owners — to hard-end a foreign session, delete it). Sessions you stop from the terminal where they run (or via `/stop`) close for good.
 
 ### Crash recovery (resuming an interrupted session)
 
@@ -1278,7 +1297,9 @@ Resuming an `◔ interrupted` session restores the **full working context** and 
 - **Mission link** — if a mission state file exists for that session (`~/.prism32/missions/<session-stem>.json`), the banner prompts: `mission '<goal>' has uncertain steps — /mission resume`. The mission itself resumes with its mid-run-death steps marked uncertain (see *Mission Persistence* below).
 - **Background operations** — ops that were still running when the process died are re-registered as `uncertain` records in `/ops list`, with the uncertain-effect marker. They did not survive the crash; inspect their effects before re-running anything.
 
-Nothing is auto-discarded: an interrupted session stays interrupted (listed first) until you resume, delete, or archive it.
+At startup, the most recent interrupted session gets a one-keystroke affordance: the hint line `([g] resume last: <title>)` under the picker's keybar — press `g` to reopen it instead of hunting for its row number.
+
+Nothing is auto-discarded: an interrupted session stays interrupted (listed first) until you resume, stop, delete, or archive it.
 
 ## Mission Persistence
 
