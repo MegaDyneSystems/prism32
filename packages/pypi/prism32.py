@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Prism32 v7.9.11 - MegaDyne Systems Terminal Agent
+Prism32 v7.10.0 - MegaDyne Systems Terminal Agent
 Orange phosphor vibes. Pure terminal energy.
 """
 import urllib.request
@@ -2952,6 +2952,15 @@ def _cleanup():
         print("\r" + SHOW + RST, end="", flush=True)
 atexit.register(_cleanup)
 
+# Persistent shell teardown: the shell is ours — it dies with the
+# session (/exit, EOF, SIGTERM, any interpreter exit).
+def _pshell_atexit():
+    try:
+        _pshell_shutdown()
+    except Exception:
+        pass
+atexit.register(_pshell_atexit)
+
 _shutdown_flag = False
 def _do_git_update(project_dir=None):
     t = T()
@@ -4759,6 +4768,100 @@ def _tolerant_int(val, fallback):
         return fallback
 
 
+# ── Credential hardening (libsecret via secret-tool) ─────────
+# /provider key <name> <key> --secure keeps real keys OUT of
+# config.json: the file stores only the marker "secret-tool:<name>",
+# and the request path resolves the marker through libsecret at use
+# time (cached per session). Degrades cleanly when secret-tool is
+# missing: the plain config.json store (chmod 0600) is used instead.
+
+SECRET_TOOL_MARKER = "secret-tool:"
+_subprocess_run = subprocess.run   # test seam (fake secret-tool backends)
+_SECRET_TOOL_BIN = None            # detected once: path str, or False when absent
+_SECRET_TOOL_CACHE = {}            # account name -> resolved key (session cache)
+_SECRET_TOOL_FAILED = set()       # names whose lookup already errored (print once)
+
+
+def _secret_tool_detect():
+    """Path of libsecret's secret-tool CLI, or None when absent.
+    Detected once per session (shutil.which); missing binary is not an
+    error — callers degrade to the plain config store."""
+    global _SECRET_TOOL_BIN
+    if _SECRET_TOOL_BIN is None:
+        try:
+            _SECRET_TOOL_BIN = shutil.which("secret-tool") or False
+        except Exception:
+            _SECRET_TOOL_BIN = False
+    return _SECRET_TOOL_BIN or None
+
+
+def _secret_tool_lookup(name):
+    """Fetch one stored credential from libsecret:
+    `secret-tool lookup service prism32 account <name>`.
+    Successful lookups are cached per session. Returns "" on any
+    failure — with an honest inline error printed ONCE per name so a
+    locked keyring doesn't spam every request."""
+    name = (name or "").strip()
+    if not name or not _secret_tool_detect():
+        return ""
+    if name in _SECRET_TOOL_CACHE:
+        return _SECRET_TOOL_CACHE[name]
+    key = ""
+    try:
+        proc = _subprocess_run(
+            ["secret-tool", "lookup", "service", "prism32", "account", name],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+        if proc.returncode == 0:
+            key = (proc.stdout or b"").decode("utf-8", errors="replace").strip()
+    except Exception:
+        key = ""
+    if key:
+        _SECRET_TOOL_CACHE[name] = key
+        return key
+    if name not in _SECRET_TOOL_FAILED:
+        _SECRET_TOOL_FAILED.add(name)
+        print("  stored credential unavailable (is secret-tool/unlocked keyring present?) "
+              f"— libsecret lookup failed for '{SECRET_TOOL_MARKER}{name}'")
+    return ""
+
+
+def _secret_tool_store(name, key):
+    """Store one credential in libsecret:
+    `secret-tool store --label="Prism32 <name>" service prism32 account
+    <name>` with the key fed on stdin (never on the command line).
+    Returns (ok, error_detail)."""
+    if not _secret_tool_detect():
+        return False, "libsecret (secret-tool) not found"
+    try:
+        proc = _subprocess_run(
+            ["secret-tool", "store", f"--label=Prism32 {name}",
+             "service", "prism32", "account", name],
+            input=((key or "") + "\n").encode("utf-8"),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+        if proc.returncode == 0:
+            _SECRET_TOOL_CACHE.pop(name, None)  # drop any stale cached value
+            return True, ""
+        detail = (proc.stdout or b"").decode("utf-8", errors="replace").strip()
+        detail += " " + (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+        return False, (detail.strip()[:120] or f"secret-tool exited {proc.returncode}")
+    except Exception as e:
+        return False, str(e)[:120]
+
+
+def _secret_tool_clear(name):
+    """Remove one credential from libsecret (best-effort):
+    `secret-tool clear service prism32 account <name>`."""
+    if not _secret_tool_detect():
+        return True  # nothing was ever stored there
+    try:
+        proc = _subprocess_run(
+            ["secret-tool", "clear", "service", "prism32", "account", name],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
 class Config:
     API_BASE = "http://127.0.0.1:8080"
     CUSTOM_API_BASE = False  # True when the user explicitly overrode the provider's API base URL.
@@ -5127,6 +5230,42 @@ class Config:
         if key not in existing:
             existing.append(key)
         return cls.set_provider_entry(name, api_key=existing)
+
+    @classmethod
+    def resolve_api_key(cls, value):
+        """Resolve an api_key value to real key(s) at use time.
+
+        Values stored by `/provider key <name> <key> --secure` are the
+        marker "secret-tool:<name>" on disk (and in the registry /
+        Config.API_KEY); the real key is fetched from libsecret here,
+        cached per session. Plain keys pass through unchanged. Accepts:
+        a key string, a list of key strings, or a provider entry dict
+        (config-style {"api_key": ...} or registry-style
+        {"default_key"/"api_keys"}). Returns a resolved string for
+        str/dict input, a list for list input, "" when nothing
+        resolves. Never raises — a failed lookup yields "" and callers
+        show their own auth diagnostics."""
+        def _resolve_str(k):
+            k = k.strip() if isinstance(k, str) else ""
+            if k.startswith(SECRET_TOOL_MARKER):
+                return _secret_tool_lookup(k[len(SECRET_TOOL_MARKER):])
+            return k
+        if value is None:
+            return ""
+        if isinstance(value, dict):
+            # Provider entry: config.json shape first, registry row second.
+            keys = _as_key_list(value.get("api_key"))
+            if not keys:
+                keys = _row_key_list(value)
+            return _resolve_str(keys[0]) if keys else ""
+        if isinstance(value, (list, tuple)):
+            out = []
+            for k in value:
+                rk = _resolve_str(k)
+                if rk and rk not in out:
+                    out.append(rk)
+            return out
+        return _resolve_str(value)
 
     @classmethod
     def remove_provider_entry(cls, name):
@@ -9251,6 +9390,9 @@ def save_session(session_id, history, cmd_log, metadata=None):
         # Per-turn metrics (tokens, elapsed, tok/s, ctx) so resumed sessions
         # keep the speed history (user request 2026-12).
         "turn_metrics": list(_TURN_METRICS_LOG),
+        # Agent working directory (/cwd set) — restored on session resume
+        # so the agent continues where it left off.
+        "cwd": os.getcwd(),
         "history": history,
         "cmd_log": cmd_log,
     }
@@ -9677,6 +9819,15 @@ def cmd_session_load(session_id):
         return None, None
     history = session_data.get("history", [])
     cmd_log = session_data.get("cmd_log", [])
+    # Restore the agent working directory (/cwd set) so the session
+    # continues in the directory it was left in.
+    _scwd = session_data.get("cwd")
+    if _scwd and isinstance(_scwd, str) and os.path.isdir(_scwd):
+        try:
+            os.chdir(_scwd)
+            viz.status(f"CWD restored: {_scwd}", "load")
+        except OSError:
+            pass
     # Restore the per-turn metrics history (Bug 5) so the resumed session
     # keeps its token-speed context.
     _tm = session_data.get("turn_metrics")
@@ -9883,7 +10034,7 @@ def banner():
     c = t['bright']
     d = t['dim']
     if _LOW_RAM:
-        print(f"\n{c}Prism32 v7.9.11 — MegaDyne Systems{RST}")
+        print(f"\n{c}Prism32 v7.10.0 — MegaDyne Systems{RST}")
         return
     art = [
         " ____  ____  ___ ____  __  __ _________  ",
@@ -9894,12 +10045,12 @@ def banner():
         "                                         ",
     ]
     print(c + "\n".join(f"  {line}" for line in art) + RST)
-    print(f"{d}  v7.9.11 - MegaDyne Systems MDS{RST}")
+    print(f"{d}  v7.10.0 - MegaDyne Systems MDS{RST}")
     print(f"{d}  {'='*80}{RST}")
 def boot_sequence():
     t = T()
     if _LOW_RAM:
-        print(f"\n {t['dim']}Prism32 v7.9.11 — MegaDyne Systems (low-RAM mode){RST}")
+        print(f"\n {t['dim']}Prism32 v7.10.0 — MegaDyne Systems (low-RAM mode){RST}")
         return
     model_str = str(Config.MODEL or "")
     subagent_str = str(Config.SUBAGENT_MODEL or "")
@@ -10192,6 +10343,12 @@ def _split_plugin_block(block):
     arguments may legitimately contain top-level `;` (`/fox js
     alert(1); console.log(2)`)."""
     lines = [ln.strip() for ln in (block or '').splitlines() if ln.strip()]
+    # /file write heredoc: the lines after the command are FILE DATA
+    # (until the lone EOF marker) — never split them, even when every
+    # line starts with '/' (the all-slash-command split below would
+    # shred the body and run each line as a command).
+    if lines and re.match(r'^/?file\s+write\b', lines[0]):
+        return [block.strip()] if (block or '').strip() else []
     if len(lines) > 1 and all(ln.startswith('/') for ln in lines):
         return lines
     if not (block or '').strip():
@@ -10343,6 +10500,12 @@ def _notify_bg_done(job):
                          f"cmd: {job.cmd}", job.result or job.error or "")
 
 class BackgroundJob:
+    """A background operation (op). Tracked in the unified _BG_JOBS
+    store that both /bg and /ops read — /ops list|status|output|cancel
+    is the structured view over the SAME records (no duplicate store).
+
+    Op states: running → done | failed | cancelled. Cancel is BY PID
+    (SIGTERM → SIGKILL escalation, never a broad pkill)."""
     def __init__(self, cmd, timeout=None):
         global _next_bg_id
         with _bg_lock:
@@ -10357,6 +10520,12 @@ class BackgroundJob:
         self.result = None
         self.error = None
         self.done = False
+        self.state = "running"     # running | done | failed | cancelled
+        self.cancelled = False     # set by /ops cancel before the kill
+        self.pid = None            # live command pid (for by-pid cancel)
+        self.exit_code = None      # filled from run_cmd when available
+        self._proc_info = {}       # run_cmd fills pid/returncode here
+        self._sink = bytearray()  # live partial output for /ops output
         self._thread = None
         self._started = time.time()
         self._finished = None
@@ -10365,13 +10534,24 @@ class BackgroundJob:
         elapsed = int((self._finished or time.time()) - self._started)
         if not self.done:
             return f"[{self.id}] RUNNING ({elapsed}s)  cmd: {self.cmd[:60]}"
+        if self.state == "cancelled":
+            return f"[{self.id}] CANCELLED ({elapsed}s)  cmd: {self.cmd[:60]}"
         if self.error:
             return f"[{self.id}] ERROR ({elapsed}s)  cmd: {self.cmd[:60]}  err: {self.error[:40]}"
         return f"[{self.id}] DONE ({elapsed}s)  cmd: {self.cmd[:60]}  result: {(self.result or '?')[:40]}"
 
+    def op_state(self):
+        if not self.done:
+            return "running"
+        return self.state if self.state in ("done", "failed", "cancelled") else (
+            "failed" if self.error else "done")
+
     def _worker(self):
         try:
-            self.result = run_cmd(self.cmd, self.timeout)
+            self.result = run_cmd(self.cmd, self.timeout,
+                                  proc_info=self._proc_info, output_sink=self._sink)
+            self.pid = self._proc_info.get("pid")
+            self.exit_code = self._proc_info.get("returncode")
             if (self.result or "").startswith("[CANCELLED]"):
                 self.error = "cancelled"
         except Exception as e:
@@ -10379,6 +10559,16 @@ class BackgroundJob:
         finally:
             self.done = True
             self._finished = time.time()
+            if self.cancelled:
+                self.state = "cancelled"
+                # Killed mid-run: the effect is uncertain — say so in the
+                # result so agents inspect before retrying.
+                self.result = _mark_uncertain(self.result or "")
+                self.error = None
+            elif self.error:
+                self.state = "failed"
+            else:
+                self.state = "done"
             try:
                 _notify_bg_done(self)
             except Exception:
@@ -10390,6 +10580,108 @@ class BackgroundJob:
             _BG_JOBS[self.id] = self
         self._thread.start()
         return self.id
+
+    def cancel(self):
+        """/ops cancel: SIGTERM → SIGKILL the command BY PID, mark the op
+        cancelled. Never a broad pkill."""
+        if self.done:
+            return f"Op {self.id} already finished ({self.op_state()}) — nothing to cancel."
+        self.cancelled = True
+        pid = self.pid or self._proc_info.get("pid")
+        killed = False
+        if pid:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                killed = True
+            except OSError:
+                killed = False
+            if killed:
+                # Give the SIGTERM a moment to land; escalate to SIGKILL
+                # by the same pid if the process survives.
+                for _ in range(20):
+                    if self.done:
+                        break
+                    time.sleep(0.1)
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+        else:
+            # No pid yet (spawning) — the worker will see the flag as
+            # soon as run_cmd returns.
+            pass
+        return (f"Op {self.id} cancel requested (SIGTERM→SIGKILL by pid {pid or 'n/a'}). "
+                f"Killing a running command mid-run leaves an UNCERTAIN effect — inspect "
+                f"state before retrying.")
+
+# ── /ops — structured async operation records ─────────────────────
+# /bg registers ops; /ops is the inspect/cancel surface over the SAME
+# store (_BG_JOBS). list: id, command, state, elapsed, exit code;
+# status: one op in detail; output: partial stdout/stderr so far;
+# cancel: SIGTERM→SIGKILL by pid.
+
+def _ops_get(op_id):
+    with _bg_lock:
+        job = _BG_JOBS.get(op_id)
+    return job
+
+def _ops_cmd_impl(cmd_args):
+    """/ops list|status <id>|output <id>|cancel <id> — returns a string."""
+    args = (cmd_args or "").strip()
+    parts = args.split(None, 1)
+    sub = (parts[0].lower() if parts else "list")
+    rest = parts[1].strip() if len(parts) > 1 else ""
+    if sub in ("", "list"):
+        with _bg_lock:
+            jobs = list(_BG_JOBS.values())
+        if not jobs:
+            return "No operations. Start one with /bg <command>."
+        jobs.sort(key=lambda j: j._started)
+        lines = ["%-10s %-9s %8s %5s  %s" % ("op", "state", "elapsed", "exit", "command")]
+        for j in jobs:
+            elapsed = int((j._finished or time.time()) - j._started)
+            ec = "-" if j.exit_code is None else str(j.exit_code)
+            lines.append("%-10s %-9s %7ds %5s  %s" % (j.id, j.op_state(), elapsed, ec,
+                                                      (j.cmd or "")[:70]))
+        return "\n".join(lines)
+    if not rest:
+        return "Usage: /ops [list] | /ops status <id> | /ops output <id> | /ops cancel <id>"
+    if sub == "status":
+        job = _ops_get(rest)
+        if job is None:
+            return f"No op with id '{rest}'. /ops list shows all."
+        elapsed = int((job._finished or time.time()) - job._started)
+        ec = "unknown" if job.exit_code is None else str(job.exit_code)
+        live_pid = job.pid or job._proc_info.get("pid")
+        lines = [f"Op:      {job.id}",
+                 f"Command: {job.cmd}",
+                 f"State:   {job.op_state()}  (elapsed {elapsed}s)",
+                 f"Pid:     {live_pid if live_pid is not None else 'n/a'}  Exit code: {ec}",
+                 f"Timeout: {job.timeout}s (idle-based)"]
+        if job.done:
+            preview = (job.result if job.result is not None else job.error or "")[:600]
+            lines.append(f"Result (tail):\n{preview}")
+        else:
+            partial = bytes(job._sink).decode("utf-8", "replace")
+            lines.append("Still running. Partial output:\n" + (partial[-600:] or "(none yet)"))
+        return "\n".join(lines)
+    if sub == "output":
+        job = _ops_get(rest)
+        if job is None:
+            return f"No op with id '{rest}'. /ops list shows all."
+        text = bytes(job._sink).decode("utf-8", "replace")
+        if not text:
+            return (f"(no output captured yet for {job.id}"
+                    + (")" if job.done else " — still running)"))
+        return text[-4000:]
+    if sub == "cancel":
+        job = _ops_get(rest)
+        if job is None:
+            return f"No op with id '{rest}'. /ops list shows all."
+        return job.cancel()
+    return ("Usage: /ops [list] | /ops status <id> | /ops output <id> | /ops cancel <id> "
+            f"(unknown subcommand '{sub}')")
+
 
 def _cleanup_bg_jobs():
     """Reap finished bg jobs after 1h — results live on in quantum."""
@@ -10648,6 +10940,204 @@ def _wait_for_work(cmd_args, who=None):
                  "subagent_<id>_result / bg_<id>_result.)")
     return "\n".join(lines)
 
+# ── /cwd — the agent's working directory ───────────────────────────
+# /cwd            → print the current working directory
+# /cwd set <path> → validate (isdir), os.chdir, sync the persistent
+#                   shell (`cd` through it so its state matches), and
+#                   persist in the session file (restored on resume).
+# Execute blocks inherit the process cwd — they already run in it.
+
+def _cwd_cmd_impl(cmd_args):
+    args = (cmd_args or "").strip()
+    if not args or args.lower() in ("get", "show"):
+        return f"CWD: {os.getcwd()}"
+    parts = args.split(None, 1)
+    if parts[0].lower() == "set":
+        if len(parts) < 2 or not parts[1].strip():
+            return "Usage: /cwd set <path>"
+        path = os.path.expanduser(parts[1].strip().strip('"').strip("'"))
+        if not os.path.isdir(path):
+            return (f"Refused: '{path}' is not a directory. /cwd set requires an "
+                    f"existing directory.")
+        try:
+            os.chdir(path)
+        except OSError as e:
+            return f"Refused: cannot chdir to '{path}': {e}"
+        # Keep the persistent shell's state in sync (if it is on):
+        # route a cd through it so both agree.
+        if _PSHELL_MODE and _pshell_alive() and os.name == "posix":
+            import shlex as _shlex
+            _ps = _pshell_block("cd %s" % _shlex.quote(path), 10)
+            if _ps is not None and _result_is_uncertain(_ps):
+                return (f"CWD set to {path} (process), but the persistent shell's cd "
+                        f"failed — its state may differ. {_ps}")
+        return f"CWD set to: {os.getcwd()}"
+    return "Usage: /cwd [get] | /cwd set <path>"
+
+# ── /file — structured file commands (no shell parsing) ──────────
+# /file read <path> [--limit N] [--offset N]  → numbered lines; a
+#   non-text file falls back to binary-hex mode.
+# /file write <path> [--text "..."]  → heredoc form reads content from
+#   the NEXT line until a lone `EOF` marker line (execute blocks);
+#   creates parent dirs; refuses /dev/, /proc/ and block devices.
+# /file exists <path> | /file isdir <path> → True/False.
+
+_FILE_REFUSED_PREFIXES = ("/dev/", "/proc/")
+
+def _file_write_refused(path):
+    """Sane-bounds check for writes: kernel pseudo-filesystems and block
+    devices are refused via path prefix / mode checks."""
+    try:
+        p = os.path.abspath(os.path.expanduser(path))
+    except Exception:
+        return None
+    for pref in _FILE_REFUSED_PREFIXES:
+        if p == pref.rstrip("/") or p.startswith(pref):
+            return f"Refused: '{path}' is under {pref.rstrip('/')} (kernel pseudo-filesystem — not writable here)."
+    if os.path.exists(p):
+        try:
+            st = os.stat(p)
+            # S_IFBLK = 0o060000 within S_IFMT = 0o170000
+            if (st.st_mode & 0o170000) == 0o060000:
+                return f"Refused: '{path}' is a block device."
+        except OSError:
+            pass
+    return None
+
+def _file_read_impl(path, offset=0, limit=None):
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except FileNotFoundError:
+        return f"File not found: {path}"
+    except IsADirectoryError:
+        return f"Is a directory: {path} (use /file isdir or /ls)"
+    except OSError as e:
+        return f"Error reading {path}: {e}"
+    try:
+        text = data.decode("utf-8")
+        # Valid UTF-8 is not automatically TEXT: NUL bytes mean binary
+        # (git's heuristic). Control-char-heavy content that decodes is
+        # still dumped as hex so terminals stay clean.
+        binary = "\x00" in text
+    except UnicodeDecodeError:
+        binary = True
+    if binary:
+        # Binary-hex fallback: 16 bytes per numbered line.
+        if offset > 0:
+            data = data[offset * 16:]
+        if limit is not None:
+            data = data[:limit * 16]
+        lines = []
+        for i in range(0, len(data), 16):
+            chunk = data[i:i + 16]
+            hexpart = " ".join("%02x" % b for b in chunk)
+            lines.append("%7d| %s" % (i // 16 + 1 + offset, hexpart))
+        if not lines:
+            return "(empty file)"
+        out = "\n".join(lines)
+        return "[binary file — hex mode]\n" + out
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines = lines[:-1]
+    total = len(lines)
+    if offset > 0:
+        lines = lines[offset:]
+    if limit is not None:
+        lines = lines[:limit]
+    if not lines:
+        return "(empty file)"
+    out = "\n".join("%7d| %s" % (i + 1 + offset, ln) for i, ln in enumerate(lines))
+    return out + "\n(%d of %d lines)" % (len(lines), total)
+
+def _file_cmd_impl(cmd_args):
+    args = (cmd_args or "").strip()
+    if not args:
+        return ("Usage: /file read <path> [--limit N] [--offset N] | "
+                "/file write <path> [--text \"...\"] (heredoc until EOF line) | "
+                "/file exists <path> | /file isdir <path>")
+    parts = args.split(None, 1)
+    sub = parts[0].lower()
+    rest = parts[1] if len(parts) > 1 else ""
+    if sub == "read":
+        # Path is the first token; remaining tokens are flags.
+        toks = rest.split()
+        if not toks:
+            return "Usage: /file read <path> [--limit N] [--offset N]"
+        path = toks[0]
+        offset, limit = 0, None
+        i = 1
+        while i < len(toks):
+            if toks[i] == "--limit" and i + 1 < len(toks):
+                try:
+                    limit = max(0, int(toks[i + 1]))
+                except ValueError:
+                    return "--limit needs an integer"
+                i += 2
+            elif toks[i] == "--offset" and i + 1 < len(toks):
+                try:
+                    offset = max(0, int(toks[i + 1]))
+                except ValueError:
+                    return "--offset needs an integer"
+                i += 2
+            else:
+                return f"Unknown flag: {toks[i]}"
+        return _file_read_impl(os.path.expanduser(path), offset=offset, limit=limit)
+    if sub == "write":
+        # Heredoc: '/file write <path>' followed by content lines until
+        # a lone EOF marker line (the whole execute block arrives as one
+        # command string). Or '--text "..."' inline.
+        m = re.match(r'(\S+)\s*(.*)$', rest, re.DOTALL)
+        if not m:
+            return "Usage: /file write <path> [--text \"...\"]"
+        path = os.path.expanduser(m.group(1))
+        remainder = m.group(2)
+        inline = None
+        tm = re.match(r'--text\s+(.+)$', remainder or "", re.DOTALL)
+        if tm:
+            inline = tm.group(1).strip()
+            if len(inline) >= 2 and inline[0] == inline[-1] and inline[0] in ("'", '"'):
+                inline = inline[1:-1]
+        else:
+            # Heredoc: remainder = content lines until the EOF marker.
+            body_lines = (remainder or "").split("\n")
+            # First line after the command is empty (newline after path).
+            content_lines = []
+            found_marker = False
+            for ln in body_lines:
+                if ln.strip() == "EOF":
+                    found_marker = True
+                    break
+                content_lines.append(ln)
+            if not found_marker:
+                return ("Refused: /file write needs content terminated by a lone "
+                        "EOF marker line, or use --text \"...\"")
+            content = "\n".join(content_lines)
+            if content.startswith("\n"):
+                content = content[1:]
+            inline = content
+        refuse = _file_write_refused(path)
+        if refuse:
+            return refuse
+        try:
+            parent = os.path.dirname(os.path.abspath(path))
+            if parent and not os.path.isdir(parent):
+                os.makedirs(parent, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(inline if inline is not None else "")
+        except OSError as e:
+            return f"Write failed: {e}"
+        return f"Wrote {len(inline or '')} chars to {path}"
+    if sub in ("exists", "isdir"):
+        if not rest:
+            return f"Usage: /file {sub} <path>"
+        path = os.path.expanduser(rest.strip().strip('"').strip("'"))
+        if sub == "exists":
+            return "True" if os.path.exists(path) else "False"
+        return "True" if os.path.isdir(path) else "False"
+    return (f"Unknown /file subcommand '{sub}'. Usage: /file read|write|exists|isdir ...")
+
+
 def _try_plugin_cmd(c, history=None, who=None):
     """Check if c is a plugin command and dispatch it, returning result or None."""
     c_stripped = c.strip()
@@ -10697,6 +11187,50 @@ def _try_plugin_cmd(c, history=None, who=None):
             except OSError as e:
                 return f"Board: clear failed ({e})."
         return mission_board_append(arg, who=(who or "agent"))
+    # /cwd — the agent's working directory (get, set). Execute blocks
+    # inherit the process cwd; /cwd set moves it and syncs the
+    # persistent shell so state matches.
+    if cmd_name in ('/cwd', 'cwd'):
+        return _cwd_cmd_impl(cmd_args)
+    # /file — structured file commands (no shell parsing; direct
+    # open/read/write with encoding fallback and sane-bounds guards).
+    if cmd_name in ('/file', 'file'):
+        return _file_cmd_impl(cmd_args)
+    # /ops — async operation records over the /bg store: list, status,
+    # output (partial while running), cancel (SIGTERM→SIGKILL by pid).
+    if cmd_name in ('/ops', 'ops'):
+        return _ops_cmd_impl(cmd_args)
+    # /missionask — a mission shard asks the operator a yes/no
+    # question; it persists in the mission file (survives restart,
+    # re-presented on /mission resume) until the operator answers
+    # (/mission answer <todo-id> <text>).
+    if cmd_name in ('/missionask', 'missionask'):
+        question = cmd_args.strip()
+        if not question:
+            return "Usage: /missionask <question for the operator>"
+        m = _ACTIVE_MISSION
+        if not m or m.state != "active":
+            return "Missionask: no active mission (mission shards only)."
+        shard_id = (who or "").replace("shard_", "", 1) if who else ""
+        tid = None
+        for t in m.todos.values():
+            if t.state == "running" and t.shard is not None and getattr(t.shard, "id", None) == shard_id:
+                tid = t.id
+                break
+        if tid is None:
+            # Fallback: first running step (missionask outside shards).
+            running = [t for t in m.todos.values() if t.state == "running"]
+            if running:
+                tid = running[0].id
+        if tid is None:
+            return "Missionask: no running mission step to attach the question to."
+        entry = {"todo": tid, "todo_label": m.todos[tid].label,
+                 "question": question[:500], "asked_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+        with _MISSION_LOCK:
+            m.pending_approvals.append(entry)
+            _mission_autosave(m)
+        return ("Missionask: question recorded and pending operator approval "
+                f"(step {tid}). Continue other work; check /board for the answer.")
     # Long-term memory from execute blocks — the SYSTEM_PROMPT advertises
     # /remember /recall /memories /forget as agent-usable; without routing
     # here they fell through to the shell (subagent audit finding).
@@ -11204,7 +11738,441 @@ def _maybe_cap_sleep(cmd):
             f"restarts, reboots) is fine and uncapped up to 300s.")
     return "sleep 300", note
 
-def run_cmd(cmd, timeout=None):
+# ── Persistent shell (terminal parity) ─────────────────────────────
+# One long-lived shell process whose state (cwd, exports, env vars,
+# background daemons) survives across execute blocks. Opt-in via
+# `/shell persistent on`; default OFF keeps the historic one-Popen-
+# per-command path untouched. Blocks are sentinel-framed:
+#   <cmd>
+#   echo "__P32_EXIT_$?"
+#   echo "__P32_SENTINEL_<uuid>__"
+# Output is read until the sentinel line appears (per-block IDLE
+# timeout; output resets the clock like run_cmd's deadline). Escape/
+# watchdog cancellation kills the BLOCK by signalling the command's
+# own process group (bash runs with `set -m` + `trap ':' INT` so
+# foreground jobs get their own pgid AND the shell survives the job's
+# SIGINT death) — never the shell itself. Degradation: without job
+# control (plain sh fallback, PowerShell) a cancel kills the shell,
+# which respawns cleanly on the next block; the killed block is
+# marked UNCERTAIN either way (see UNCERTAIN_EFFECT_MARKER).
+_PSHELL = None                    # live subprocess.Popen for the shell
+_PSHELL_MODE = False              # /shell persistent on|off (default off)
+_PSHELL_LOCK = threading.RLock()  # one block at a time through the shell
+_PSHELL_BLOCK_IDLE_TIMEOUT = 30.0  # idle read timeout per block (tests patch)
+_PSHELL_SHELL_EXE = None          # chosen shell executable
+_PSHELL_IS_BASH = False           # job-control tricks available
+_PSHELL_IS_PWSH = False           # Windows PowerShell framing
+_PSHELL_SINK = bytearray()        # rolling stdout accumulator (reader thread)
+_PSHELL_SINK_LOCK = threading.Lock()
+_PSHELL_READER_EOF = threading.Event()
+
+UNCERTAIN_EFFECT_MARKER = ("[UNCERTAIN EFFECT — the command was killed "
+                           "mid-run; inspect state before retrying]")
+
+def _result_is_uncertain(result):
+    """True when a command result carries the uncertain-effect marker
+    (killed by TIMEOUT or Escape mid-run — the change may or may not
+    have applied; inspect before re-running)."""
+    return UNCERTAIN_EFFECT_MARKER in (result or "")
+
+def _mark_uncertain(result):
+    out = (result or "").rstrip()
+    if UNCERTAIN_EFFECT_MARKER in out:
+        return out
+    return (out + "\n" + UNCERTAIN_EFFECT_MARKER) if out else UNCERTAIN_EFFECT_MARKER
+
+def _pshell_pick():
+    """Choose the persistent shell executable. bash > sh on POSIX
+    (bash gets job control for clean block-cancels); PowerShell on
+    Windows."""
+    if Platform.WINDOWS:
+        for exe in ("powershell.exe", "pwsh.exe", "powershell", "pwsh"):
+            path = shutil.which(exe)
+            if path:
+                return path, False, True
+        return None, False, False
+    for exe in ("bash", "sh"):
+        path = shutil.which(exe)
+        if path:
+            return path, (os.path.basename(path) == "bash"), False
+    return None, False, False
+
+def _pshell_reader_loop(proc, eof_event):
+    """Read the shell's stdout forever into the rolling sink. One thread
+    per shell (cross-platform: no select-on-pipe needed; the sentinel
+    scan happens in the block loop). Sets ITS OWN eof event — a stale
+    reader from a dead shell must never trip the replacement's event.
+
+    Never trims the sink — trimming would shift block positions
+    mid-flight; _pshell_block trims between blocks instead (it owns the
+    lock and no block is reading then)."""
+    while True:
+        try:
+            data = os.read(proc.stdout.fileno(), 65536)
+        except (OSError, ValueError):
+            data = b""
+        if data:
+            with _PSHELL_SINK_LOCK:
+                _PSHELL_SINK.extend(data)
+        if not data:
+            eof_event.set()
+            break
+
+def _pshell_spawn():
+    """(Re)start the persistent shell. Lazy: first persistent block, or
+    after the previous shell died. Returns the Popen or None."""
+    global _PSHELL, _PSHELL_SHELL_EXE, _PSHELL_IS_BASH, _PSHELL_IS_PWSH, _PSHELL_SINK, _PSHELL_READER_EOF
+    exe, is_bash, is_pwsh = _pshell_pick()
+    if not exe:
+        return None
+    kwargs = {
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.PIPE,
+        # stderr merges into stdout — same contract as run_cmd's
+        # stderr=subprocess.STDOUT, and job-control notices stay visible.
+        "stderr": subprocess.STDOUT,
+        "bufsize": 0,
+        "env": _child_env(),
+    }
+    if os.name == "posix":
+        # Own session/group: SIGINT to a command's group can never hit
+        # us, and killing the shell on shutdown never hits the parent.
+        kwargs["start_new_session"] = True
+    try:
+        if is_pwsh:
+            proc = subprocess.Popen([exe, "-NoProfile", "-NoLogo", "-NoExit",
+                                     "-Command", "-"], **kwargs)
+        else:
+            proc = subprocess.Popen([exe], **kwargs)
+    except OSError:
+        return None
+    if is_bash:
+        # Job control: each foreground job gets its OWN process group
+        # (cancellable by pgid), and the INT trap keeps bash alive when
+        # a foreground job dies from SIGINT (non-interactive bash
+        # otherwise exits with the job — verified experimentally).
+        try:
+            proc.stdin.write(b"set -m\ntrap ':' INT\n")
+            proc.stdin.flush()
+        except (OSError, ValueError):
+            pass
+    with _PSHELL_SINK_LOCK:
+        del _PSHELL_SINK[:]
+    # Fresh EOF event per shell: the previous shell's reader thread may
+    # still be waking up from its broken pipe — its event must not be
+    # mistaken for THIS shell dying.
+    _PSHELL_READER_EOF = threading.Event()
+    _reader = threading.Thread(target=_pshell_reader_loop, args=(proc, _PSHELL_READER_EOF), daemon=True)
+    _reader.start()
+    _PSHELL = proc
+    _PSHELL_SHELL_EXE = exe
+    _PSHELL_IS_BASH = is_bash
+    _PSHELL_IS_PWSH = is_pwsh
+    return proc
+
+def _pshell_alive():
+    return _PSHELL is not None and _PSHELL.poll() is None
+
+def _pshell_ensure():
+    """Return a live shell Popen, spawning lazily; None if impossible."""
+    if _pshell_alive():
+        return _PSHELL
+    _pshell_kill()
+    return _pshell_spawn()
+
+def _pshell_kill():
+    """Kill the persistent shell (it is ours — always was)."""
+    global _PSHELL
+    proc = _PSHELL
+    _PSHELL = None
+    if proc is None:
+        return
+    try:
+        if os.name == "posix":
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except (OSError, PermissionError):
+                proc.terminate()
+        else:
+            proc.terminate()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=2)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        proc.stdin.close()
+    except Exception:
+        pass
+    try:
+        proc.stdout.close()
+    except Exception:
+        pass
+
+def _pshell_shutdown():
+    """Session-end hook: /exit, EOF, SIGTERM, atexit."""
+    with _PSHELL_LOCK:
+        _pshell_kill()
+
+def _pshell_set_mode(enabled):
+    """/shell persistent on|off — toggle routing. Returns the new mode."""
+    global _PSHELL_MODE
+    _PSHELL_MODE = bool(enabled)
+    if not _PSHELL_MODE:
+        # Off restores the old path exactly: no shell lingers.
+        _pshell_shutdown()
+    return _PSHELL_MODE
+
+def _pshell_status():
+    """/shell persistent status line: pid, cwd, env count."""
+    if not _PSHELL_MODE:
+        return ("Persistent shell: OFF (execute blocks run one Popen per "
+                "command). /shell persistent on to enable.")
+    if not _pshell_alive():
+        return ("Persistent shell: ON (idle — starts on the first execute "
+                f"block). Shell: {_PSHELL_SHELL_EXE or 'auto'}")
+    proc = _PSHELL
+    cwd = "(unknown)"
+    env_count = "(unknown)"
+    try:
+        cwd = os.readlink("/proc/%d/cwd" % proc.pid)
+    except Exception:
+        pass
+    try:
+        with open("/proc/%d/environ" % proc.pid, "rb") as f:
+            env_count = str(len([e for e in f.read().split(b"\0") if e]))
+    except Exception:
+        pass
+    return (f"Persistent shell: ON — pid {proc.pid}, shell "
+            f"{_PSHELL_SHELL_EXE}, cwd {cwd}, env vars {env_count}, "
+            f"block idle timeout {_PSHELL_BLOCK_IDLE_TIMEOUT}s")
+
+def _pshell_frame(cmd, sentinel):
+    """Sentinel-framed command text for the current shell dialect."""
+    if _PSHELL_IS_PWSH:
+        return ("%s\nWrite-Output \"__P32_EXIT_$LASTEXITCODE\"\n"
+                "Write-Output \"%s\"\n" % (cmd, sentinel))
+    return ("%s\necho \"__P32_EXIT_$?\"\necho \"%s\"\n" % (cmd, sentinel))
+
+def _pshell_find_cmd_pgids(shell_pid):
+    """Process groups of the shell's live children that are NOT the
+    shell's own group = the currently running block's job (bash `set
+    -m`). Returns a list of pgids. Linux /proc first, then ps(1)."""
+    pgids = []
+    try:
+        import glob as _glob
+        for stat_path in _glob.glob("/proc/[0-9]*/stat"):
+            try:
+                pid = int(stat_path.split("/")[2])
+                with open(stat_path, "r") as f:
+                    stat = f.read()
+                rp = stat.rindex(")")
+                fields = stat[rp + 2:].split()
+                ppid, pgrp = int(fields[1]), int(fields[2])
+                if ppid == shell_pid and pgrp != shell_pid:
+                    pgids.append(pgrp)
+            except (ValueError, IndexError, OSError):
+                continue
+        if pgids:
+            return pgids
+    except Exception:
+        pass
+    # ps(1) fallback (BSD/macOS/Solaris)
+    try:
+        out = subprocess.run(["ps", "-o", "pid,ppid,pgid", "-ax"],
+                             capture_output=True, text=True, timeout=5).stdout
+        for ln in out.splitlines()[1:]:
+            parts = ln.split()
+            if len(parts) >= 3 and parts[1] == str(shell_pid) and parts[2] != str(shell_pid):
+                pgids.append(int(parts[2]))
+    except Exception:
+        pass
+    return pgids
+
+def _pshell_interrupt_block(proc):
+    """Kill the RUNNING BLOCK, not the shell: SIGINT the command's own
+    process group (bash job control gives it one), escalating to
+    SIGKILL. Without job control (sh fallback / PowerShell) the block
+    cannot be separated — kill the shell; it respawns on next use and
+    the block is marked uncertain either way."""
+    if os.name != "posix":
+        _pshell_kill()
+        return True  # shell sacrificed
+    try:
+        pgids = _pshell_find_cmd_pgids(proc.pid)
+    except Exception:
+        pgids = []
+    if not pgids:
+        # No separate group (no job control): the job runs in the
+        # shell's group — signalling it would kill the shell. Kill the
+        # direct children by pid, sparing the shell itself.
+        sacrificed = False
+        killed_any = False
+        try:
+            out = subprocess.run(["ps", "-o", "pid,ppid", "-ax"],
+                                 capture_output=True, text=True, timeout=5).stdout
+            for ln in out.splitlines()[1:]:
+                parts = ln.split()
+                if len(parts) >= 2 and parts[1] == str(proc.pid):
+                    try:
+                        os.kill(int(parts[0]), signal.SIGKILL)
+                        killed_any = True
+                    except OSError:
+                        pass
+        except Exception:
+            pass
+        if not killed_any:
+            _pshell_kill()
+            sacrificed = True
+        return sacrificed
+    for pgid in pgids:
+        try:
+            os.kill(-pgid, signal.SIGINT)
+        except OSError:
+            pass
+    return False
+
+def _pshell_block(cmd, timeout=None):
+    """Run one command through the persistent shell. Returns the framed
+    output (sentinels stripped) or None when the persistent shell is
+    unavailable (caller falls back to the normal run_cmd path)."""
+    global _PSHELL
+    with _PSHELL_LOCK:
+        proc = _pshell_ensure()
+        if proc is None:
+            return None
+        import uuid as _uuid
+        sentinel = "__P32_SENTINEL_%s__" % _uuid.uuid4().hex
+        frame = _pshell_frame(cmd, sentinel)
+        try:
+            proc.stdin.write(frame.encode("utf-8", "replace"))
+            proc.stdin.flush()
+        except (OSError, ValueError):
+            # Shell died since last block (operator `exit`, crash):
+            # respawn once and retry; state was lost with it.
+            _pshell_kill()
+            proc = _pshell_spawn()
+            if proc is None:
+                return None
+            try:
+                proc.stdin.write(frame.encode("utf-8", "replace"))
+                proc.stdin.flush()
+            except (OSError, ValueError):
+                return None
+        is_main = threading.current_thread() is threading.main_thread()
+        use_interjection = _can_cancel_foreground_input()
+        # Mirror run_cmd: only the main thread may clear a pending
+        # cancel at block start (a subagent clearing it would wipe the
+        # operator's Escape for the main agent).
+        if is_main:
+            clear_agent_cancel()
+        idle = float(_PSHELL_BLOCK_IDLE_TIMEOUT)
+        if timeout:
+            idle = min(idle, float(timeout))
+        sentinel_bytes = sentinel.encode("utf-8")
+        exit_re = re.compile(r'^__P32_EXIT_(-?\d+)$')
+        with _PSHELL_SINK_LOCK:
+            # Trim BETWEEN blocks (we hold the shell lock — no reader
+            # position can shift): drop everything but the last 64KB so
+            # daemon chatter never grows memory unbounded.
+            if len(_PSHELL_SINK) > 262144:
+                del _PSHELL_SINK[:len(_PSHELL_SINK) - 65536]
+            start_pos = len(_PSHELL_SINK)
+        killed_reason = None      # None | 'timeout' | 'escape' | 'died'
+        if use_interjection:
+            _interjection_start()
+        if is_main:
+            _footer_animate_start(state="executing", tool_name=cmd[:40])
+        try:
+            last_len = start_pos
+            deadline = time.time() + idle
+            while True:
+                if use_interjection and select is not None:
+                    readable, _, _ = select.select([sys.stdin], [], [], 0.05)
+                    if readable:
+                        inj = _interjection_poll()
+                        if inj is _INTERJECTION_CANCEL:
+                            request_agent_cancel()
+                            killed_reason = "escape"
+                            break
+                if agent_cancel_requested():
+                    killed_reason = "escape"
+                    break
+                with _PSHELL_SINK_LOCK:
+                    cur_len = len(_PSHELL_SINK)
+                    tail = bytes(_PSHELL_SINK[max(start_pos, cur_len - 1024):])
+                if cur_len != last_len:
+                    # IDLE-based timeout: any output resets the clock.
+                    last_len = cur_len
+                    deadline = time.time() + idle
+                if sentinel_bytes in tail:
+                    break
+                if _PSHELL_READER_EOF.is_set():
+                    killed_reason = "died"
+                    break
+                if time.time() > deadline:
+                    killed_reason = "timeout"
+                    break
+                time.sleep(0.05)
+        finally:
+            if is_main:
+                _footer_animate_stop()
+            if use_interjection:
+                _interjection_stop()
+        shell_died = False
+        if killed_reason in ("timeout", "escape"):
+            _pshell_interrupt_block(proc)
+            # Grace-read: the shell should print the job's exit status
+            # and the sentinel after the interrupt.
+            grace = time.time() + 5.0
+            while time.time() < grace:
+                with _PSHELL_SINK_LOCK:
+                    cur_len = len(_PSHELL_SINK)
+                    tail = bytes(_PSHELL_SINK[max(start_pos, cur_len - 1024):])
+                if sentinel_bytes in tail:
+                    break
+                if _PSHELL_READER_EOF.is_set():
+                    break
+                time.sleep(0.05)
+        if not _pshell_alive():
+            shell_died = True
+        with _PSHELL_SINK_LOCK:
+            cur_len = len(_PSHELL_SINK)
+            if sentinel_bytes in bytes(_PSHELL_SINK[max(start_pos, cur_len - 1024):]):
+                end_hint = bytes(_PSHELL_SINK).find(sentinel_bytes, start_pos)
+                if end_hint == -1:
+                    end_hint = cur_len
+                raw = bytes(_PSHELL_SINK[start_pos:end_hint])
+            else:
+                raw = bytes(_PSHELL_SINK[start_pos:cur_len])
+        text = raw.decode("utf-8", "replace")
+        # Strip frame plumbing: the sentinel line and __P32_EXIT_N lines.
+        lines = [ln for ln in text.split("\n")
+                 if ln.strip() != sentinel and not exit_re.match(ln.strip())]
+        text = "\n".join(lines).strip("\n")
+        if killed_reason in ("timeout", "escape", "died") or shell_died:
+            reason_txt = {"timeout": "[TIMEOUT] persistent-shell block idle-killed",
+                          "escape": "[CANCELLED] persistent-shell block stopped by Escape",
+                          "died": "[ERROR] persistent shell died mid-block"}[killed_reason or "died"]
+            if shell_died and killed_reason is None:
+                reason_txt = "[ERROR] persistent shell died mid-block"
+            text = _mark_uncertain((text + "\n" + reason_txt).strip())
+            if shell_died:
+                # Next block respawns it cleanly.
+                _pshell_kill()
+        return _tail_cmd_output(bytearray(text, "utf-8"))
+
+def run_cmd(cmd, timeout=None, proc_info=None, output_sink=None):
+    """Run a shell command and return its captured output.
+
+    proc_info: optional dict run_cmd fills with live process facts
+        ("pid", "returncode") — /ops uses it to cancel ops BY PID.
+    output_sink: optional bytearray that receives output AS IT ARRIVES
+        (partial output is readable while the command runs)."""
     global _INTERJECTION_RESULT
     if timeout is None:
         timeout = Config.CMD_TIMEOUT
@@ -11224,6 +12192,20 @@ def run_cmd(cmd, timeout=None):
     try:
         if Config.ROOT_PASS and re.match(r'\s*(sudo|su)\b', cmd) and not Platform.WINDOWS:
             return _pty_su_root(cmd, timeout)
+
+        # Persistent shell routing (/shell persistent on): the block
+        # goes through the long-lived shell so cd/export/env/daemons
+        # survive across execute blocks. None = shell unavailable →
+        # the normal path below (default mode never reaches this).
+        if _PSHELL_MODE:
+            _ps = _pshell_block(cmd, timeout)
+            if _ps is not None:
+                if output_sink is not None:
+                    try:
+                        output_sink.extend(_ps.encode("utf-8", "replace"))
+                    except Exception:
+                        pass
+                return _ps
 
         is_main = threading.current_thread() is threading.main_thread()
         use_interjection = _can_cancel_foreground_input()
@@ -11255,6 +12237,8 @@ def run_cmd(cmd, timeout=None):
             if os.name == 'posix' and is_main:
                 popen_kwargs["start_new_session"] = True
             proc = subprocess.Popen(cmd, **popen_kwargs)
+            if proc_info is not None:
+                proc_info["pid"] = proc.pid
             _start_t = time.time()
             deadline = _start_t + timeout
             # Runaway ceiling: idle-based timeouts make a chatty build
@@ -11285,7 +12269,7 @@ def run_cmd(cmd, timeout=None):
                             _terminate_process(proc, use_killpg=is_main)
                             output = _tail_cmd_output(out)
                             suffix = ("\n" + output) if output else ""
-                            return f"[CANCELLED] Command stopped by Escape{suffix}"
+                            return _mark_uncertain(f"[CANCELLED] Command stopped by Escape{suffix}")
 
                     # Check for cancel request (works for both main and subagent)
                     if agent_cancel_requested():
@@ -11293,13 +12277,18 @@ def run_cmd(cmd, timeout=None):
                         _terminate_process(proc, use_killpg=is_main)
                         output = _tail_cmd_output(out)
                         suffix = ("\n" + output) if output else ""
-                        return f"[CANCELLED] Command stopped by Escape{suffix}"
+                        return _mark_uncertain(f"[CANCELLED] Command stopped by Escape{suffix}")
 
                     # Handle command output
                     if proc.stdout in readable:
                         data = os.read(proc.stdout.fileno(), 4096)
                         if data:
                             out.extend(data)
+                            if output_sink is not None:
+                                try:
+                                    output_sink.extend(data)
+                                except Exception:
+                                    pass
                             # IDLE-based timeout (timers audit 2026-11): a
                             # healthy streaming build is effectively unbounded
                             # — the old total-wall deadline killed `make -j`,
@@ -11319,6 +12308,11 @@ def run_cmd(cmd, timeout=None):
                                 if not data:
                                     break
                                 out.extend(data)
+                                if output_sink is not None:
+                                    try:
+                                        output_sink.extend(data)
+                                    except Exception:
+                                        pass
                         break
                     if time.time() > deadline or time.time() > _hard_ceiling:
                         _terminate_process(proc, use_killpg=is_main)
@@ -11326,7 +12320,7 @@ def run_cmd(cmd, timeout=None):
                         suffix = ("\n" + output) if output else ""
                         _why = "went silent for" if time.time() > deadline else "hit the hard ceiling of"
                         _lim = timeout if time.time() > deadline else (_hard_ceiling - _start_t)
-                        return f"[TIMEOUT] Command {_why} {_lim}s{suffix}"
+                        return _mark_uncertain(f"[TIMEOUT] Command {_why} {_lim}s{suffix}")
             finally:
                 if is_main:
                     _footer_animate_stop()
@@ -11346,13 +12340,25 @@ def run_cmd(cmd, timeout=None):
                     proc.wait(timeout=5)
                 except Exception:
                     pass
+                if proc_info is not None:
+                    try:
+                        proc_info["returncode"] = proc.returncode
+                    except Exception:
+                        pass
             return _tail_cmd_output(out)
         result = subprocess.run(cmd, shell=True, capture_output=True, text=True,
                                 timeout=timeout, env=_child_env())
         out = result.stdout + result.stderr
+        if proc_info is not None:
+            proc_info["returncode"] = result.returncode
+        if output_sink is not None:
+            try:
+                output_sink.extend(out.encode("utf-8", "replace"))
+            except Exception:
+                pass
         return out[-4000:] if len(out) > 4000 else out
     except subprocess.TimeoutExpired:
-        return f"[TIMEOUT] Command exceeded {timeout}s"
+        return _mark_uncertain(f"[TIMEOUT] Command exceeded {timeout}s")
     except Exception as e:
         return f"[ERROR] {e}"
 
@@ -11542,6 +12548,10 @@ Commands available inside execute blocks:
 - /memory path, /memory paths (locate memory files).
 - /json <file> [--key <path>] [--compact] (read JSON files with pretty-printing).
 - /board <text> (mission shards only — post/read the shared mission info board).
+- /cwd [get] | /cwd set <path> (show or move the agent working directory; execute blocks inherit it).
+- /file read <path> [--limit N] [--offset N] | /file write <path> (heredoc until EOF line, or --text) | /file exists <path> | /file isdir <path>.
+- /ops [list] | /ops status <id> | /ops output <id> | /ops cancel <id> (async operation records over /bg jobs).
+- /missionask <question> (mission shards — ask the operator; persists across restarts).
 
 Detected external AI harnesses are listed in context. If useful, inspect their help first and use them through execute blocks.
 
@@ -11770,7 +12780,7 @@ class SubAgent:
         """Resolve this run's start provider + runtime BEFORE the thread
         starts (spawn-time, synchronous).
 
-        Bug fix (live report 2026-12-21, v7.9.11): the pool rotation claim
+        Bug fix (live report 2026-12-21, v7.10.0): the pool rotation claim
         ran inside _run_loop (thread body), so (a) the spawn banner raced
         the routing and printed the MAIN provider's inherited model name
         (plus no Provider line) for a subagent that actually started on a
@@ -12458,6 +13468,19 @@ When your context contains a MISSION CONTEXT block, you are one shard of a large
 - /board — read everything posted so far.
 Post anything another step might need; do not keep discoveries to yourself. The board expires when the mission completes.
 
+UNCERTAIN-EFFECT MARKING (commands killed mid-run):
+When a command is killed by a TIMEOUT or by the operator's Escape mid-execution, its result ends with:
+[UNCERTAIN EFFECT — the command was killed mid-run; inspect state before retrying]
+Commands marked uncertain MUST be inspected before re-running: the change they were making may or may not have applied (check the underlying state — file existence, service status, process liveness — with a read-only command first). Never blindly re-run an uncertain command. Mission steps killed mid-run are marked uncertain (?) and refuse blind requeue for the same reason.
+
+STRUCTURED TOOLS (execute blocks):
+- /cwd — print the working directory. /cwd set <path> — move it (execute blocks inherit it; it persists in the session).
+- /file read <path> [--limit N] [--offset N] — numbered lines; binary files fall back to hex mode.
+- /file write <path> — heredoc form: content follows on the next lines until a lone EOF marker line (or --text "..." inline). Creates parent dirs.
+- /file exists <path> / /file isdir <path> — True/False.
+- /ops list | /ops status <id> | /ops output <id> | /ops cancel <id> — inspect background operations (started with /bg); output shows partial stdout/stderr while running; cancel kills BY PID.
+- /missionask <question> — mission shards: ask the operator a yes/no question (persists across restarts; answered via /mission answer).
+
 LONG-TERM MEMORY:
 - /remember <text> — store findings in long-term memory (persists across sessions, shared by all agents).
 - /recall <query> — search past memories from any session.
@@ -12740,6 +13763,11 @@ def _ask_anthropic_native(message_list, stream, retry, base_delay, cancel_event,
     _t0 = time.monotonic()   # metrics: non-stream turns measure the whole call
     # Multi-key fallback (Feature 1): rotate the key on 429/402
     _key_chain = key_fallback_chain(_api_key) or [_api_key]
+    # Credential hardening: chain entries may be libsecret markers
+    # ("secret-tool:<name>") — resolve them to real keys here so
+    # _build_anthropic_headers never sees a marker.
+    _key_chain = [Config.resolve_api_key(_k) for _k in _key_chain if _k] or [""]
+    _api_key = _key_chain[0]
     _key_idx = 0
     for attempt in range(retry + 2 + max(0, len(_key_chain) - 1)):
         if agent_cancel_requested(cancel_event):
@@ -13073,6 +14101,12 @@ def ask_ai(messages, stream=None, retry=2, base_delay=2, cancel_event=None,
     # Multi-key fallback (Feature 1): the provider's key chain (primary
     # first). A 429/402 with keys left retries on the NEXT key immediately.
     _key_chain = key_fallback_chain(_api_key) or [_api_key]
+    # Credential hardening (/provider key --secure): entries may be
+    # libsecret markers ("secret-tool:<name>") — resolve them to real
+    # keys at request time so build_headers never sends a marker.
+    # Plain keys pass through unchanged.
+    _key_chain = [Config.resolve_api_key(_k) for _k in _key_chain if _k] or [""]
+    _api_key = _key_chain[0]
     _key_idx = 0
     # Filter empty messages
     clean_messages = []
@@ -14145,16 +15179,18 @@ _MISSION_LOCK = threading.Lock()
 _ACTIVE_MISSION = None
 
 class MissionTodo:
-    __slots__ = ("id", "label", "state", "parent", "children", "result", "attempts", "shard")
+    __slots__ = ("id", "label", "state", "parent", "children", "result", "attempts",
+                 "shard", "uncertain")
     def __init__(self, tid, label, parent=None):
         self.id = tid
         self.label = label
-        self.state = "pending"     # pending | running | done | failed
+        self.state = "pending"     # pending | running | done | failed | uncertain
         self.parent = parent
         self.children = []
         self.result = ""
         self.attempts = 0
         self.shard = None          # live SubAgent reference
+        self.uncertain = False     # killed mid-run (timeout/Escape/crash) — inspect before requeue
 
 # ── Mission workspace: shared, mission-scoped, self-expiring files ──
 # Every mission gets exactly two temporary files under
@@ -14167,8 +15203,291 @@ class MissionTodo:
 # Both expire (directory deleted) the moment the mission completes — they
 # are scratch space, not durable state. Orphaned dirs from crashed runs
 # are wiped on startup (missions do not survive process death).
+#
+# Mission PERSISTENCE (crash/restart recovery) is separate and durable:
+# every mutation of an active mission also writes the full mission tree
+# (steps, states, results, pending approvals) to
+# ~/.prism32/missions/<session-stem>.json (atomic tmp+rename), so
+# `/mission resume` / `--resume-mission` can restore an interrupted
+# mission after a crash. The file is removed when the mission completes.
 MISSIONS_DIR = os.path.join(_PRISM32_HOME, "missions")
 _MISSION_WS_LOCK = threading.Lock()
+
+def _mission_state_stem(mission=None):
+    """File stem for the mission state json: the current session id
+    (so resume restores into the same session), else the mission id."""
+    stem = _CURRENT_SESSION_ID
+    if not stem and mission is not None:
+        stem = getattr(mission, "_state_stem", None) or mission.id
+    if not stem and mission is not None:
+        stem = mission.id
+    if not stem:
+        stem = "default"
+    return re.sub(r'[^A-Za-z0-9_.-]', '_', str(stem))
+
+def _mission_state_path(stem=None, mission=None):
+    stem = stem or _mission_state_stem(mission)
+    return os.path.join(MISSIONS_DIR, "%s.json" % stem)
+
+def mission_to_dict(m):
+    """Full mission tree → JSON-safe dict (steps, statuses, results,
+    assigned shard ids, pending approvals)."""
+    todos = {}
+    for tid, t in m.todos.items():
+        todos[tid] = {
+            "id": t.id, "label": t.label, "state": t.state, "parent": t.parent,
+            "children": list(t.children), "result": t.result,
+            "attempts": t.attempts, "uncertain": bool(t.uncertain),
+            "shard_id": (getattr(t.shard, "id", None) if t.shard is not None else None),
+        }
+    return {
+        "id": m.id, "goal": m.goal, "root_id": m.root_id, "state": m.state,
+        "paused": bool(m.paused), "created": m.created,
+        "notes": list(m.notes),
+        "reports": [[label, output] for label, output in m.reports],
+        "todos": todos,
+        "pending_approvals": [dict(p) for p in getattr(m, "pending_approvals", [])],
+        "session_stem": _mission_state_stem(m),
+        "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+def mission_from_dict(data):
+    """Rebuild a Mission from mission_to_dict output (resume path).
+    Live SubAgent handles cannot persist — shard links are dropped;
+    steps that were running at save time are marked `uncertain`
+    (their commands died mid-run with the process)."""
+    m = Mission(data.get("goal", ""))
+    # Mission(goal) made a workspace under a fresh random id — adopt
+    # the persisted id and drop the stray dir from construction.
+    stray = os.path.join(MISSIONS_DIR, m.id)
+    m.id = data.get("id") or m.id
+    m.state = data.get("state", "active")
+    m.paused = bool(data.get("paused", False))
+    m.created = data.get("created", m.created)
+    m.notes = list(data.get("notes", []))
+    m.reports = [(str(label), str(output)) for label, output in data.get("reports", [])]
+    m.pending_approvals = list(data.get("pending_approvals", []))
+    todos = {}
+    for tid, td in (data.get("todos") or {}).items():
+        t = MissionTodo(tid, td.get("label", tid), td.get("parent"))
+        t.state = td.get("state", "pending")
+        t.children = list(td.get("children", []))
+        t.result = td.get("result", "") or ""
+        t.attempts = int(td.get("attempts", 0) or 0)
+        t.uncertain = bool(td.get("uncertain", False))
+        t.shard = None
+        todos[tid] = t
+    if not todos:
+        return None
+    m.todos = todos
+    m.root_id = data.get("root_id") or "root"
+    if m.root_id not in m.todos:
+        m.todos[m.root_id] = MissionTodo(m.root_id, m.goal, None)
+        m.todos[m.root_id].state = "done"
+    # Steps that were RUNNING when the process died: their shard
+    # commands died mid-run → mark uncertain (inspection before requeue).
+    resumed_uncertain = []
+    for t in m.todos.values():
+        if t.state == "running":
+            t.state = "uncertain"
+            t.uncertain = True
+            resumed_uncertain.append(t.id)
+    m._resumed_uncertain = resumed_uncertain
+    if not os.path.isdir(os.path.join(MISSIONS_DIR, m.id)):
+        _mission_ws_init(m)
+    else:
+        try:
+            shutil.rmtree(stray, ignore_errors=True)
+        except Exception:
+            pass
+    return m
+
+def _mission_autosave(mission=None):
+    """Persist the active mission tree to ~/.prism32/missions/<stem>.json
+    (atomic tmp+rename). Called on every mission mutation + /mission save."""
+    m = mission or _ACTIVE_MISSION
+    if m is None or m.state != "active":
+        return False
+    try:
+        os.makedirs(MISSIONS_DIR, exist_ok=True)
+        path = _mission_state_path(mission=m)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(mission_to_dict(m), f, indent=2)
+        os.replace(tmp, path)
+        m._state_file = path
+        # Track EVERY path this mission ever saved under (the session
+        # stem can change across a resume — all of them must be removed
+        # at completion so a finished mission cannot be resurrected).
+        files = getattr(m, "_state_files", None)
+        if files is None:
+            files = set()
+            m._state_files = files
+        files.add(path)
+        return True
+    except OSError:
+        return False
+
+def _mission_state_remove(mission):
+    """Delete the mission's state file(s) — mission completed or
+    deliberately discarded; nothing left to resume."""
+    paths = set(getattr(mission, "_state_files", None) or set())
+    for attr in ("_state_file", "_resumed_from"):
+        p = getattr(mission, attr, None)
+        if p:
+            paths.add(p)
+    paths.add(_mission_state_path(mission=mission))
+    for p in paths:
+        try:
+            if os.path.exists(p):
+                os.remove(p)
+        except OSError:
+            pass
+
+def _mission_state_candidates():
+    """Resume candidate files, best first: the current session's file,
+    then the most recently modified mission state json (a restarted
+    process gets a NEW session id — the crashed mission is found by
+    timestamp, not session match)."""
+    cands = []
+    cur = _mission_state_path()
+    if os.path.isfile(cur):
+        cands.append(cur)
+    try:
+        entries = []
+        for name in os.listdir(MISSIONS_DIR):
+            if name.endswith(".json"):
+                p = os.path.join(MISSIONS_DIR, name)
+                if p not in cands:
+                    entries.append((os.path.getmtime(p), p))
+        entries.sort(reverse=True)
+        cands.extend(p for _, p in entries)
+    except OSError:
+        pass
+    return cands
+
+def _mission_load_latest():
+    for path in _mission_state_candidates():
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            m = mission_from_dict(data)
+            if m is not None:
+                return m, path
+        except (OSError, ValueError):
+            continue
+    return None, None
+
+def mission_resume(stem=None, start_monitor=True):
+    """Restore an interrupted mission after crash/restart: reload the
+    state file, reattach to the current session, mark mid-run-death
+    steps uncertain, restart the monitor. Returns a status string."""
+    global _ACTIVE_MISSION
+    with _MISSION_LOCK:
+        if _ACTIVE_MISSION and _ACTIVE_MISSION.state == "active":
+            return ("A mission is already active — /mission status first. "
+                    "(Resume replaces nothing; finish or inspect the active one.)")
+    if stem:
+        path = _mission_state_path(stem)
+        if not os.path.isfile(path):
+            return f"No saved mission state at {path}."
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            m = mission_from_dict(data)
+        except (OSError, ValueError) as e:
+            return f"Resume failed: cannot load {path} ({e})."
+        if m is None:
+            return f"Resume failed: {path} has no steps."
+    else:
+        m, path = _mission_load_latest()
+        if m is None:
+            return ("No saved mission state found in ~/.prism32/missions/ "
+                    "— nothing to resume.")
+    # Reattach: future autosaves go to the CURRENT session stem.
+    m._resumed_from = path
+    uncertain_ids = list(getattr(m, "_resumed_uncertain", []))
+    with _MISSION_LOCK:
+        _ACTIVE_MISSION = m
+    set_active_goal(m.goal)
+    _mission_autosave(m)
+    _mission_ws_sync(m)
+    lines = [f"MISSION RESUMED [{m.id}]: {m.goal[:100]}",
+             f"Restored from {path}",
+             f"Steps: {len(m.todos) - 1} (paused={m.paused})"]
+    if uncertain_ids:
+        lines.append("Mid-run-death steps marked UNCERTAIN (inspect before requeue):")
+        for tid in uncertain_ids:
+            t = m.todos.get(tid)
+            if t is not None:
+                lines.append(f"  ? {tid}  {t.label[:70]}")
+        lines.append("Requeue after inspection: /mission requeue <step-id> confirm")
+    pending = getattr(m, "pending_approvals", [])
+    if pending:
+        lines.append("PENDING APPROVALS (the operator never answered — please decide):")
+        for p in pending:
+            lines.append(f"  [{p.get('todo')}] {p.get('question', '')[:150]}")
+        lines.append("Answer with: /mission answer <todo-id> <yes/no + note>")
+    box("MISSION RESUMED", "\n".join(lines), "accent")
+    if not m.paused and start_monitor:
+        m._monitor = threading.Thread(target=_mission_monitor, args=(m,), daemon=True)
+        m._monitor.start()
+    return "\n".join(lines)
+
+def mission_requeue(m, tid, confirm=False):
+    """Requeue a step. UNCERTAIN steps refuse blind requeue: the first
+    call prints the step's last output (the inspection), and only
+    `confirm` requeues it."""
+    todo = m.todos.get(tid)
+    if todo is None:
+        return f"No step with id '{tid}'. Steps: {', '.join(sorted(m.todos))}"
+    if todo.state == "uncertain" or todo.uncertain:
+        if not confirm:
+            last = (todo.result or "(no output captured)")
+            return (f"Step {tid} is marked UNCERTAIN — its command was killed mid-run "
+                    f"(timeout/escape/crash). INSPECT before requeueing:\n"
+                    f"--- last output of '{todo.label[:70]}' ---\n{last[:1200]}\n"
+                    f"--- end of last output ---\n"
+                    f"Check whether the step's change actually applied, then requeue "
+                    f"with: /mission requeue {tid} confirm")
+        todo.uncertain = False
+        todo.state = "pending"
+        todo.attempts = 0
+        _mission_autosave(m)
+        _mission_ws_sync(m)
+        return f"Step {tid} requeued (uncertain flag cleared) — it dispatches when ready."
+    todo.state = "pending"
+    _mission_autosave(m)
+    _mission_ws_sync(m)
+    return f"Step {tid} requeued."
+
+def mission_answer(m, tid, answer_text):
+    """Operator answers a pending approval: recorded into mission notes
+    (next shards see it) and removed from the pending list."""
+    pending = getattr(m, "pending_approvals", [])
+    match = None
+    for p in pending:
+        if p.get("todo") == tid:
+            match = p
+            break
+    if match is None:
+        if not pending:
+            return "No pending approvals on this mission."
+        return (f"No pending approval for step '{tid}'. Pending: " +
+                ", ".join(str(p.get("todo")) for p in pending))
+    pending.remove(match)
+    note = (f"operator answered step {tid} ({match.get('todo_label', '')[:60]}): "
+            f"{answer_text[:300]}")
+    m.notes.append(note)
+    try:
+        with _MISSION_WS_LOCK:
+            with open(mission_board_path(m.id), "a", encoding="utf-8") as f:
+                f.write(f"\n[{time.strftime('%H:%M:%S')} operator] approval for {tid}: "
+                        f"{answer_text[:300]}\n")
+    except OSError:
+        pass
+    _mission_autosave(m)
+    return f"Approval answered — noted for the next dispatched shards: {answer_text[:200]}"
 
 def mission_board_path(mission_id):
     return os.path.join(MISSIONS_DIR, mission_id, "board.md")
@@ -14196,7 +15515,8 @@ def _mission_ws_sync(mission):
         lines = [f"# Mission {mission.id}", "", f"Goal: {mission.goal}", ""]
         def _walk(tid, depth):
             todo = mission.todos[tid]
-            marks = {"pending": "[ ]", "running": "[~]", "done": "[x]", "failed": "[!]"}
+            marks = {"pending": "[ ]", "running": "[~]", "done": "[x]", "failed": "[!]",
+                     "uncertain": "[?]"}
             lines.append(f"{'  ' * depth}{marks.get(todo.state, '[?]')} {todo.label}")
             for child in todo.children:
                 _walk(child, depth + 1)
@@ -14250,13 +15570,31 @@ def _mission_ws_expire(mission):
 
 def _mission_ws_cleanup_orphans():
     """Remove leftover mission dirs (e.g. from crashed runs). Called at
-    startup — no mission can be running yet at that point."""
+    startup — no mission can be running yet at that point.
+
+    Mission PERSISTENCE exception: a dir whose mission has a saved
+    state json (resumable) is KEPT — its board/goals survive so
+    /mission resume restores the full context. Only truly orphaned
+    dirs (no state file references them) are wiped."""
     try:
         if not os.path.isdir(MISSIONS_DIR):
             return
+        import shutil
+        saved_ids = set()
         for name in os.listdir(MISSIONS_DIR):
-            import shutil
-            shutil.rmtree(os.path.join(MISSIONS_DIR, name), ignore_errors=True)
+            if name.endswith(".json"):
+                try:
+                    with open(os.path.join(MISSIONS_DIR, name), "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    mid = (data or {}).get("id")
+                    if mid:
+                        saved_ids.add(str(mid))
+                except (OSError, ValueError):
+                    continue
+        for name in os.listdir(MISSIONS_DIR):
+            full = os.path.join(MISSIONS_DIR, name)
+            if os.path.isdir(full) and name not in saved_ids:
+                shutil.rmtree(full, ignore_errors=True)
     except Exception:
         pass
 
@@ -14279,6 +15617,10 @@ class Mission:
         self.paused = False
         self.notes = []            # team/user notes, injected into next shards
         self.reports = []          # [(label, output)] completed-step log
+        # Pending operator approvals/feedback requests (mission steps
+        # waiting for a yes/no). Persisted in the mission state file so
+        # a paused mission survives restart; re-presented on resume.
+        self.pending_approvals = []
         self.created = time.time()
         self._monitor = None
         _mission_ws_init(self)     # shared board.md + goals.md (expire on completion)
@@ -14354,13 +15696,22 @@ class Mission:
         lines = [f"MISSION {self.id} [{self.state}{' paused' if self.paused else ''}]: {self.goal}"]
         def _walk(tid, depth):
             todo = self.todos[tid]
-            marks = {"pending": "·", "running": "▶", "done": "✓", "failed": "✗"}
+            marks = {"pending": "·", "running": "▶", "done": "✓", "failed": "✗",
+                     "uncertain": "?"}
             lines.append(f"  {'  ' * depth}{marks.get(todo.state, '?')} {todo.label[:70]}"
-                         f"{t['dim']} [{todo.state}]{RST}")
+                         f"{t['dim']} [{todo.state}{'?' if todo.uncertain else ''}]{RST}")
             for child in todo.children:
                 _walk(child, depth + 1)
         for child in self.todos[self.root_id].children:
             _walk(child, 0)
+        if self.pending_approvals:
+            lines.append(f"  {t['warn']}pending approvals:{RST}")
+            for p in self.pending_approvals:
+                lines.append(f"    [{p.get('todo')}] {p.get('question', '')[:110]}")
+            lines.append(f"  {t['dim']}answer with: /mission answer <todo-id> <text>{RST}")
+        if any(t2.state == "uncertain" or t2.uncertain for t2 in self.todos.values()):
+            lines.append(f"  {t['warn']}? = uncertain (killed mid-run) — inspect, then "
+                         f"/mission requeue <step-id> confirm; blind requeue refused.{RST}")
         if self.notes:
             lines.append(f"  {t['dim']}notes: {'; '.join(self.notes[-3:])}{RST}")
         return "\n".join(lines)
@@ -14444,6 +15795,12 @@ def _mission_plan(goal):
 def _mission_report(mission, todo, ok, output):
     """Completion callback — mirrors Captain.report: advance the tree."""
     todo.shard = None
+    # Cross-reference the uncertain cmd_log marking (#5): a shard whose
+    # commands were killed mid-run (TIMEOUT/Escape) carries the marker
+    # in its result — the step's effect is unknown and must be INSPECTED
+    # before any requeue.
+    if _result_is_uncertain(output):
+        todo.uncertain = True
     if ok:
         todo.state = "done"
         todo.result = output
@@ -14453,7 +15810,16 @@ def _mission_report(mission, todo, ok, output):
             print(f"  {t['bright']}✓ mission step done:{RST} {todo.label[:70]}")
     else:
         todo.attempts += 1
-        if todo.attempts < Mission.MAX_RETRY:
+        if todo.uncertain:
+            # UNCERTAIN steps refuse BLIND requeue: park them with the
+            # `?` state; the operator inspects the last output and
+            # requeues explicitly (/mission requeue <id> confirm).
+            todo.state = "uncertain"
+            todo.result = output
+            with stdout_lock:
+                viz.status(f"mission step UNCERTAIN (killed mid-run) — inspection "
+                           f"required before requeue: {todo.label[:60]}", "warning")
+        elif todo.attempts < Mission.MAX_RETRY:
             todo.state = "pending"   # requeue once
             with stdout_lock:
                 viz.status(f"mission step failed, requeueing ({todo.attempts}/{Mission.MAX_RETRY}): {todo.label[:60]}", "warning")
@@ -14463,6 +15829,7 @@ def _mission_report(mission, todo, ok, output):
             with stdout_lock:
                 print(f"  {T()['warn']}✗ mission step FAILED:{RST} {todo.label[:70]}")
     _mission_ws_sync(mission)   # goals.md mirrors the live tree state
+    _mission_autosave(mission)  # ... and the durable state file too
 
 
 def _mission_monitor(mission):
@@ -14496,6 +15863,9 @@ def _mission_monitor(mission):
                 # and each parked shard hoarded a concurrency slot.
                 if not mission.paused and not agent_pause_requested():
                     for todo in mission.next_ready():
+                        # next_ready() only yields `pending` steps —
+                        # `uncertain` steps never auto-dispatch (they
+                        # wait for /mission requeue <id> confirm).
                         todo.state = "running"
                         # Per-todo shard budget (default 25) — the old
                         # min(GOAL_MAX_STEPS, 25) made 25 an unraisable
@@ -14509,6 +15879,7 @@ def _mission_monitor(mission):
                         with stdout_lock:
                             t = T()
                             print(f"  {t['accent']}▶ mission step dispatched [{sa.id}]:{RST} {todo.label[:64]}")
+                    _mission_autosave(mission)   # dispatch changed the tree
                 if mission.leaves_terminal() and not mission.any_running() and not mission.next_ready():
                     mission.state = "complete"
                     break
@@ -14540,6 +15911,10 @@ def _mission_monitor(mission):
         # Workspace expiry: the shared board + goals files existed only for
         # this mission. Final content is preserved in the summary above.
         _mission_ws_expire(mission)
+        # The mission is complete — its saved state file has nothing left
+        # to resume; remove it so /mission resume cannot resurrect a
+        # finished mission.
+        _mission_state_remove(mission)
         global _ACTIVE_MISSION
         with _MISSION_LOCK:
             if _ACTIVE_MISSION is mission:
@@ -14564,13 +15939,15 @@ def mission_take(goal, wait=False):
     for label in labels:
         mission.add_todo(label)
     _mission_ws_sync(mission)      # goals.md now lists every planned step
+    _mission_autosave(mission)      # durable state file: resumable from here on
     set_active_goal(goal)
     box("MISSION STARTED",
         f"Goal: {goal}\nSteps ({len(labels)}):\n" +
         "\n".join(f"  {i + 1}. {l}" for i, l in enumerate(labels)) +
         f"\n\nShared board: {mission_board_path(mission.id)}\n"
         f"Shards append findings with /board <text>; it is injected into every shard context."
-        "\n\nShards dispatch in parallel; completion is structural (all leaves done).",
+        "\n\nShards dispatch in parallel; completion is structural (all leaves done). "
+        "State auto-saves — /mission resume recovers after a crash/restart.",
         "accent")
     mission._monitor = threading.Thread(target=_mission_monitor, args=(mission,), daemon=True)
     mission._monitor.start()
@@ -14606,14 +15983,25 @@ def get_cmd_help():
     return f"""{bold}== Prism32 by MegaDyne Systems (MDS) =={reset}
  All commands require the / prefix.
 
- {bold}AI Interaction{reset}
-   <anything>           Talk to AI - it runs commands automatically
-   /mission <goal>      Orchestrated missions: plan decomposes the goal into steps,
-                        shards run as parallel subagents, completes structurally
-   /extend <goal>       AI-generate/load a temporary plugin
-   /extend permanent <g> AI-generate/load persistent plugin
+  {bold}AI Interaction{reset}
+    <anything>           Talk to AI - it runs commands automatically
+    /mission <goal>      Orchestrated missions: plan decomposes the goal into steps,
+                         shards run as parallel subagents, completes structurally
+    /mission save        Save the active mission's state explicitly (also auto-saves)
+    /mission resume      Restore the interrupted mission after crash/restart
+                         (mid-run-death steps are marked uncertain — inspect first)
+    /mission requeue <id> [confirm]
+                         Requeue a step; uncertain steps require confirm after inspection
+    /mission answer <id> <text>
+                         Answer a pending mission-step approval
+    /extend <goal>       AI-generate/load a temporary plugin
+    /extend permanent <g> AI-generate/load persistent plugin
 
- {bold}Configuration{reset}
+  {bold}Configuration{reset}
+    /shell persistent [on|off]
+                         One long-lived shell for execute blocks: cd, exports, env
+                         vars and background daemons persist across blocks
+                         (status shows shell pid, cwd, env count)
     /setup               One-command first-run: provider → key → model → live
     /swarm               One-command swarm: scan local+LAN + configured
                         providers → pick main → rest = subagent pool
@@ -14647,26 +16035,34 @@ def get_cmd_help():
    /maxsteps sub <n>    Set max steps for /spawn & /delegate subagents
    /subagent-model [m]  Show/set default subagent model (/sam <m>)
    /wait [id] [--timeout s] Block until subagents/bg jobs finish
-   /bg <cmd>            Run a long command in the background (result pushed when done)
-   /interject <id> <msg> Steer a running subagent mid-task (no restart)
-   /interject <msg>     Steer the session currently viewed with Left/Right
-   /pause | /unpause    Freeze/resume the swarm (Ctrl+P during AI activity)
-   /compact             Manually compact the session context now
-   /rootpass <pw>       Set root password (auto-fed to agent su/sudo)
-   /verify-ssl [on|off] Toggle HTTPS certificate verification
-    /prompt_caching [on|off] Toggle provider prompt caching (Anthropic/OpenAI/DeepSeek)
-    /json <file>          Read/pretty-print JSON files (smart summary for large)
-                          Use: /json file.json --key data.users --compact
+    /bg <cmd>            Run a long command in the background (result pushed when done)
+    /ops [list]          Async operation records: list | status <id> | output <id>
+                         (partial while running) | cancel <id> (SIGTERM→SIGKILL by pid)
+    /interject <id> <msg> Steer a running subagent mid-task (no restart)
+    /interject <msg>     Steer the session currently viewed with Left/Right
+    /pause | /unpause    Freeze/resume the swarm (Ctrl+P during AI activity)
+    /compact             Manually compact the session context now
+    /rootpass <pw>       Set root password (auto-fed to agent su/sudo)
+    /verify-ssl [on|off] Toggle HTTPS certificate verification
+     /prompt_caching [on|off] Toggle provider prompt caching (Anthropic/OpenAI/DeepSeek)
+     /json <file>          Read/pretty-print JSON files (smart summary for large)
+                           Use: /json file.json --key data.users --compact
 
- {bold}Manual Tools{reset}
-   /bash <cmd>          Run shell command
-   /edit <file> <text>  Append text to file
-   /cat <file>          Show file contents
-   /ls [path]           List directory
-   /find <pattern>      Find files by name pattern
-   /grep <pat> <file>   Search in file
-   /git                 Git status + diff summary
-   /image <path> [txt]  Send image (file or URL) to AI
+  {bold}Manual Tools{reset}
+    /bash <cmd>          Run shell command
+    /cwd [get]           Show the agent working directory
+    /cwd set <path>      Move it (validate + chdir + sync persistent shell; restored on resume)
+    /file read <path>    Read a file with numbered lines (--limit N --offset N;
+                         binary files fall back to hex mode)
+    /file write <path>   Write a file (--text "..." inline; execute blocks: heredoc
+                         until a lone EOF line). /file exists <p> / /file isdir <p>
+    /edit <file> <text>  Append text to file
+    /cat <file>          Show file contents
+    /ls [path]           List directory
+    /find <pattern>      Find files by name pattern
+    /grep <pat> <file>   Search in file
+    /git                 Git status + diff summary
+    /image <path> [txt]  Send image (file or URL) to AI
 
  {bold}System{reset}
    /sysinfo             System information
@@ -15302,6 +16698,10 @@ def main():
     parser.add_argument("--update", help="Update prism32 from a URL or file path and exit")
     parser.add_argument("--resume-session", dest="resume_session", metavar="ID",
                         help="Resume a session id (used by hot update to keep the conversation)")
+    parser.add_argument("--resume-mission", dest="resume_mission", nargs="?", const=True,
+                        metavar="STEM",
+                        help="Restore the interrupted mission from saved state "
+                             "(after crash/restart); optional state-file stem")
     parser.add_argument("--setup-runtime", action="store_true", help="Refresh startup memory, harness scan, and evolve baseline, then exit")
     parser.add_argument("--harness-scan", action="store_true", help="Scan for external AI harness CLIs, then exit")
     parser.add_argument("--evolve-setup", action="store_true", help="Create evolve docs/baseline/tool scan, then exit")
@@ -15313,7 +16713,7 @@ def main():
     _check_stale_pyc()
 
     if args.version:
-        print("Prism32 v7.9.11 — MegaDyne Systems")
+        print("Prism32 v7.10.0 — MegaDyne Systems")
         sys.exit(0)
 
     # Auto-load saved config, then CLI args override
@@ -15538,6 +16938,14 @@ def main():
             print(SHOW)  # cursor-show escape only on a terminal, not piped output
         return
 
+    if getattr(args, 'resume_mission', None):
+        # Crash/restart recovery: restore the interrupted mission from
+        # its saved state file (running steps were marked uncertain at
+        # save time — they require inspection before requeue).
+        _rm_out = mission_resume(args.resume_mission if args.resume_mission is not True else None)
+        if _rm_out and "No saved mission state" in _rm_out:
+            print(f"  {t['dim']}{_rm_out}{RST}")
+
     print(f"  {t['dim']}Prism32 MDS terminal ready. Type /help for commands. Talk to the AI naturally.{RST}")
     print(f"  {t['dim']}Prism32 by MegaDyne Systems. Use /mission <goal> for orchestrated autonomous work.{RST}\n")
 
@@ -15561,6 +16969,7 @@ def main():
             print()
             reset_scroll_region()
             print(f"  {t['bright']}Shutting down...{RST}")
+            _pshell_shutdown()   # ours since we spawned it
             break
 
         if not user_input:
@@ -15584,6 +16993,7 @@ def main():
         print(f" {t['primary']}You:{RST} {user_input}")
 
         if cmd in ("quit", "exit", "q"):
+            _pshell_shutdown()   # the persistent shell dies with the session
             save_current_session(history, cmd_log)
             learn_session(len(history), len(cmd_log))
             suggestions = get_memory_suggestions()
@@ -15626,7 +17036,7 @@ def main():
 
         if cmd == 'version':
             box("VERSION", "\n".join([
-                f"{t['bright']}Prism32 v7.9.11 — MegaDyne Systems{RST}",
+                f"{t['bright']}Prism32 v7.10.0 — MegaDyne Systems{RST}",
                 f"Python {sys.version.split()[0]} on {platform.system()} {platform.release()} ({platform.machine()})",
                 f"{t['dim']}Runtime dir: {_PRISM32_HOME}{RST}",
                 f"{t['dim']}Config: {os.path.join(_PRISM32_HOME, 'config.json')}{RST}",
@@ -15899,9 +17309,11 @@ def main():
                             print(f"  {t['dim']}Fix a provider: {t['bright']}provider api <name> <url>{RST}"
                                   f"{t['dim']} | main base: {t['bright']}provider api <url> | reset{RST}")
                 elif subcmd == 'key':
-                    # /provider key <name> <key>     → per-provider key (persisted)
-                    # /provider key <name> add <key> → append a fallback key (Feature 1)
-                    # /provider key <key>            → main key (legacy)
+                    # /provider key <name> <key>            → per-provider key (persisted)
+                    # /provider key <name> add <key>       → append a fallback key (Feature 1)
+                    # /provider key <key>                  → main key (legacy)
+                    # /provider key <name> <key> --secure  → libsecret store (marker on disk)
+                    # /provider key <name> --clear-secure  → remove from both stores
                     cmd_provider_key(_p_parts[1:])
                 elif subcmd in ('autoscan', 'scan', 'lan'):
                     # /provider autoscan — subnet sweep for OpenAI-compatible
@@ -16139,15 +17551,48 @@ def main():
             elif _sub == "pause":
                 if _am:
                     _am.paused = True
+                    _mission_autosave(_am)
                     print(f"  {t['bright']}+ Mission paused (running shards finish; new dispatch waits).{RST}")
+                    print(f"  {t['dim']}State saved — /mission resume recovers it after a crash/restart.{RST}")
                 else:
                     print(f"  {t['dim']}No active mission to pause.{RST}")
             elif _sub == "resume":
                 if _am:
                     _am.paused = False
+                    _mission_autosave(_am)
+                    if _am._monitor is None or not _am._monitor.is_alive():
+                        _am._monitor = threading.Thread(target=_mission_monitor, args=(_am,), daemon=True)
+                        _am._monitor.start()
                     print(f"  {t['bright']}+ Mission resumed.{RST}")
                 else:
-                    print(f"  {t['dim']}No active mission to resume.{RST}")
+                    # No active mission: resume = crash recovery — restore
+                    # the last saved mission state from disk.
+                    print(mission_resume())
+            elif _sub == "save":
+                if _am:
+                    if _mission_autosave(_am):
+                        print(f"  {t['bright']}+ Mission state saved to {_mission_state_path(mission=_am)}{RST}")
+                    else:
+                        print(f"  {t['warn']}Mission state save failed (disk/permissions?).{RST}")
+                else:
+                    print(f"  {t['dim']}No active mission to save.{RST}")
+            elif _sub == "requeue" and len(_mparts) > 1:
+                if _am:
+                    _rp = _mparts[1].split()
+                    _rtid = _rp[0]
+                    _rconfirm = len(_rp) > 1 and _rp[1].lower() == "confirm"
+                    print(mission_requeue(_am, _rtid, confirm=_rconfirm))
+                else:
+                    print(f"  {t['dim']}No active mission — /mission resume first.{RST}")
+            elif _sub == "answer" and len(_mparts) > 1:
+                if _am:
+                    _ap = _mparts[1].split(None, 1)
+                    if len(_ap) < 2:
+                        print("  Usage: mission answer <todo-id> <yes/no + note>")
+                    else:
+                        print(mission_answer(_am, _ap[0], _ap[1]))
+                else:
+                    print(f"  {t['dim']}No active mission to answer into.{RST}")
             elif _sub == "board" and not args_str.lower().startswith("board "):
                 # bare "/mission board" shows the active mission's shared board
                 if _am:
@@ -16159,6 +17604,7 @@ def main():
             elif _sub == "interject" and len(_mparts) > 1:
                 if _am:
                     _am.notes.append(f"user: {' '.join(_mparts[1:])[:300]}")
+                    _mission_autosave(_am)
                     print(f"  {t['bright']}+ Note added — it reaches the next dispatched shards.{RST}")
                 else:
                     print(f"  {t['dim']}No active mission to interject into.{RST}")
@@ -16170,6 +17616,13 @@ def main():
                             # A paused mission with idle shards would otherwise
                             # wedge the REPL forever with no way to type /resume.
                             print(f"  {t['warn']}Mission is paused with no running shards — /mission resume to continue.{RST}")
+                            break
+                        if not _am.any_running() and not _am.next_ready() and any(
+                                x.state == "uncertain" for x in _am.todos.values()):
+                            # Uncertain steps block completion by design —
+                            # waiting forever would wedge the REPL with no hint.
+                            print(f"  {t['warn']}Mission has UNCERTAIN steps (? in /mission status) "
+                                  f"needing inspection — /mission requeue <id> confirm, or they stay parked.{RST}")
                             break
                         time.sleep(0.5)
                     if _am.state == "complete":
@@ -16747,6 +18200,7 @@ def main():
                 print(f"  {t['warn']}│{RST}  {t['bright']}Cmd:{RST} {job.cmd[:100]}")
                 print(f"  {t['warn']}╰{'─' * 50}{RST}")
                 print(f"  {t['dim']}Result is pushed to the agent when it finishes; /wait {job.id} to block.{RST}")
+                print(f"  {t['dim']}Structured view: /ops list | /ops status {job.id} | /ops output {job.id} | /ops cancel {job.id}{RST}")
             else:
                 with _bg_lock:
                     if not _BG_JOBS:
@@ -16754,6 +18208,53 @@ def main():
                     else:
                         for jid, job in list(_BG_JOBS.items()):
                             print(f"  {job.status_str()}")
+            print()
+            continue
+
+        if cmd == 'ops':
+            # /ops — async operation records over the /bg store.
+            print(_ops_cmd_impl(args_str))
+            print()
+            continue
+
+        if cmd == 'shell':
+            # /shell persistent on|off — one long-lived shell so cd,
+            # exports, env vars and background daemons persist across
+            # the agent's execute blocks (terminal parity).
+            _sh_args = (args_str or "").strip()
+            _sh_parts = _sh_args.split(None, 1)
+            _sh_sub = _sh_parts[0].lower() if _sh_parts else ""
+            if _sh_sub == "persistent" and len(_sh_parts) > 1:
+                _want = _sh_parts[1].strip().lower()
+                if _want in ("on", "true", "1", "yes"):
+                    _pshell_set_mode(True)
+                    print(f"  {t['bright']}+ Persistent shell ENABLED.{RST}")
+                    print(f"  {t['dim']}Execute blocks now share one shell: cd, exports, env vars and")
+                    print(f"  {t['dim']}background daemons persist across blocks. {_pshell_status()}{RST}")
+                elif _want in ("off", "false", "0", "no"):
+                    _pshell_set_mode(False)
+                    print(f"  {t['bright']}+ Persistent shell DISABLED — execute blocks use the "
+                          f"normal one-command-per-Popen path.{RST}")
+                else:
+                    print("  Usage: shell persistent on|off")
+            elif _sh_sub == "persistent" or not _sh_args:
+                print(f"  {_pshell_status()}")
+            else:
+                print("  Usage: /shell persistent [on|off]")
+            print()
+            continue
+
+        if cmd == 'cwd':
+            # /cwd [get] | /cwd set <path> — the agent's working directory.
+            print(_cwd_cmd_impl(args_str))
+            if args_str.strip().lower().startswith("set"):
+                save_current_session(history, cmd_log)
+            print()
+            continue
+
+        if cmd == 'file':
+            # /file read|write|exists|isdir — structured file commands.
+            print(_file_cmd_impl(args_str))
             print()
             continue
 
@@ -17374,7 +18875,7 @@ def main():
         pending_notice_given = False  # one bg-work hold-open nudge per turn
         nudge_marks = []  # marked announce/nudge exchanges added this turn
 
-        # Bug fix (live report 2026-12-21, v7.9.11): keystrokes echoed
+        # Bug fix (live report 2026-12-21, v7.10.0): keystrokes echoed
         # as literal ^[[C/^[[D junk while the agent's synchronous command
         # batch ran (/spawn banners, /subagents, /collect...) — the
         # interjection reader was only owned during streaming
@@ -17715,7 +19216,14 @@ def main():
                         success = _cmd_succeeded(result)
                         viz.tool_result(success, result[:100])
                         cmd_result(c, result, success)
-                        cmd_log.append(("ai", c))
+                        # Uncertain-effect log flag (killed mid-run by
+                        # TIMEOUT/Escape): a 3rd element on the cmd_log
+                        # entry — cross-referenced by /mission resume when
+                        # deciding which steps died mid-run.
+                        if _result_is_uncertain(result):
+                            cmd_log.append(("ai", c, {"uncertain": True}))
+                        else:
+                            cmd_log.append(("ai", c))
 
                         exec_msg = f"Executed: {c}\nResult:\n{_cap_result_for_model(result)}"
                         continuation = "Command output above. Continue with your task or give final answer."
@@ -17980,7 +19488,10 @@ def resolve_runtime(provider=None, model=None):
     """
     prov = (provider or Config.PROVIDER or "").strip()
     base = Config.API_BASE
-    key = Config.API_KEY
+    # Credential hardening: Config.API_KEY / registry keys may be libsecret
+    # markers ("secret-tool:<name>") — resolve at read time so subagent and
+    # request paths always receive a real key (or "" with an honest error).
+    key = Config.resolve_api_key(Config.API_KEY)
     mdl = model or Config.MODEL
     reg = PROVIDER_REGISTRY.get(prov) if prov else None
     if prov and reg:
@@ -17999,7 +19510,7 @@ def resolve_runtime(provider=None, model=None):
             # foreign provider HAD one — a keyless foreign endpoint still
             # received the main provider's credential.
             if _rk:
-                key = _rk
+                key = Config.resolve_api_key(_rk)
             else:
                 key = ""
         elif _rk:
@@ -18074,6 +19585,9 @@ def fetch_models_from(api_base, api_key=None, timeout=15):
     _base = normalize_api_base(api_base)
     h = {"Content-Type": "application/json", "User-Agent": "Prism32/7.9"}
     _key = api_key if api_key is not None else Config.API_KEY
+    # Credential hardening: markers ("secret-tool:<name>") resolve to the
+    # real key at request time (libsecret, cached per session).
+    _key = Config.resolve_api_key(_key)
     if isinstance(_key, str):
         _key = _key.strip()
     if _key:
@@ -18106,6 +19620,9 @@ def fetch_models_from(api_base, api_key=None, timeout=15):
 def build_headers(extra=None, api_key=None, api_base=None):
     h = {"Content-Type": "application/json", "User-Agent": "Prism32/7.9"}
     _key = api_key if api_key is not None else Config.API_KEY
+    # Credential hardening: markers ("secret-tool:<name>") resolve to the
+    # real key here (single choke point for Authorization headers).
+    _key = Config.resolve_api_key(_key)
     if isinstance(_key, str):
         _key = _key.strip()
     if _key:
@@ -18646,16 +20163,133 @@ def reset_api_base():
     print(f"  {t['bright']}+ Custom API base cleared.{RST}")
     print(f"  {t['dim']}Reverted to {Config.PROVIDER} default: {default_base}{RST}")
 
+def _chmod_config_private():
+    """Best-effort chmod 0600 on config.json after any key write — the
+    file now holds a credential, so group/world read is unacceptable.
+    Never fatal (read-only FS, Windows, exotic ACLs all tolerated)."""
+    try:
+        os.chmod(Config.CONFIG_FILE, 0o600)
+    except Exception:
+        pass
+
+
+def _display_key_state(key):
+    """Marker-aware mask for display. libsecret markers show as their
+    account name (nothing secret — the real key never touches disk);
+    plain keys stay first4...last4 via mask_key. NEVER the full key."""
+    k = (key or "").strip() if isinstance(key, str) else ""
+    if k.startswith(SECRET_TOOL_MARKER):
+        return f"libsecret:{k[len(SECRET_TOOL_MARKER):]}"
+    return mask_key(k)
+
+
+def _provider_key_secure_store(pname, pkey):
+    """/provider key <name> <key> --secure — store the real key in
+    libsecret (secret-tool), leave only the marker
+    "secret-tool:<name>" in config.json. Degrades to the plain store
+    (chmod 0600) when secret-tool is absent."""
+    t = T()
+    pkey = (pkey or "").strip()
+    if not pkey:
+        print(f"  {t['err']}Empty key — nothing to store.{RST}")
+        return
+    if not _secret_tool_detect():
+        # Degrade: plain config.json store, locked to owner-only.
+        print(f"  {t['warn']}libsecret (secret-tool) not found — "
+              f"storing in config.json (0600){RST}")
+        Config.set_provider_entry(pname, api_key=pkey)
+        if pname == (Config.PROVIDER or "").strip():
+            Config.API_KEY = pkey
+            Config.API_KEYS = [pkey]
+            Config.SESSION_ONLY_KEYS.discard("api_key")
+        _chmod_config_private()
+        print(f"  {t['bright']}+ {pname} key set: {mask_key(pkey)}{RST}")
+        return
+    ok, detail = _secret_tool_store(pname, pkey)
+    if not ok:
+        print(f"  {t['err']}secret-tool store failed: {detail}{RST}")
+        print(f"  {t['dim']}Fix libsecret, or store in config.json: "
+              f"/provider key {pname} <key>{RST}")
+        return
+    marker = f"{SECRET_TOOL_MARKER}{pname}"
+    Config.set_provider_entry(pname, api_key=marker)
+    if pname == (Config.PROVIDER or "").strip():
+        # Active provider: the marker must reach the request path NOW —
+        # ask_ai/build_headers resolve it at request time.
+        Config.API_KEY = marker
+        Config.API_KEYS = [marker]
+        Config.SESSION_ONLY_KEYS.discard("api_key")
+        Config.save_config()
+    _chmod_config_private()
+    print(f"  {t['bright']}+ {pname} key stored in libsecret (secret-tool){RST}")
+    print(f"  {t['dim']}config.json keeps only the marker {marker} — the real key "
+          f"resolves at request time.{RST}")
+
+
+def _provider_key_clear_secure(pname):
+    """/provider key <name> --clear-secure — remove the credential from
+    BOTH stores: libsecret (secret-tool clear) and the marker in
+    config.json. A plain (non-marker) key is left alone with a note —
+    use the edit wizard's '-' to clear those."""
+    t = T()
+    if pname not in PROVIDER_REGISTRY:
+        viz.status(f"Unknown provider: {pname}", "warning")
+        return
+    cleared_libsecret = _secret_tool_clear(pname)
+    _SECRET_TOOL_CACHE.pop(pname, None)
+    _SECRET_TOOL_FAILED.discard(pname)
+    reg = PROVIDER_REGISTRY.get(pname) or {}
+    _rk = (reg.get("default_key") or "").strip() if isinstance(reg.get("default_key"), str) else ""
+    if _rk.startswith(SECRET_TOOL_MARKER):
+        Config.set_provider_entry(pname, api_key="")
+        if pname == (Config.PROVIDER or "").strip():
+            Config.API_KEY = ""
+            Config.API_KEYS = []
+        _chmod_config_private()
+        print(f"  {t['bright']}+ {pname} libsecret credential and marker cleared.{RST}")
+        if not cleared_libsecret:
+            print(f"  {t['warn']}secret-tool clear failed — the keyring entry may remain.{RST}")
+        return
+    if cleared_libsecret:
+        print(f"  {t['bright']}+ {pname} libsecret credential cleared.{RST}")
+        if _rk:
+            print(f"  {t['dim']}config.json holds a plain key ({mask_key(_rk)}) — "
+                  f"clear it with /provider edit {pname} → key '-'{RST}")
+    else:
+        print(f"  {t['warn']}No libsecret marker found for {pname}.{RST}")
+        if _rk:
+            print(f"  {t['dim']}config.json holds a plain key ({mask_key(_rk)}) — "
+                  f"clear it with /provider edit {pname} → key '-'{RST}")
+
+
 def cmd_provider_key(tokens):
     """API-key management behind `/provider key ...`:
         key                      → show every stored key (with fallback counts)
         key <key>                → set the MAIN session key (legacy)
         key <name> <key>         → set/replace one provider's key
         key <name> add <key>     → append a FALLBACK key (Feature 1: the chain
-                                   auto-rotates on 429/402 usage limits)"""
+                                   auto-rotates on 429/402 usage limits)
+        key <name> <key> --secure     → store via libsecret; config.json keeps
+                                   only the marker "secret-tool:<name>"
+        key <name> --clear-secure     → remove from libsecret AND config.json"""
     t = T()
     toks = [str(x) for x in (tokens or [])]
+    # Trailing --secure flag (the documented form is key <name> <key> --secure)
+    secure = bool(toks) and toks[-1] == "--secure"
+    if secure:
+        toks = toks[:-1]
+    if len(toks) == 2 and toks[1] == "--clear-secure":
+        # /provider key <name> --clear-secure → drop both stores
+        _provider_key_clear_secure(toks[0])
+        return
+    if secure and len(toks) < 2:
+        print(f"  {t['dim']}Usage: provider key <name> <key> --secure{RST}")
+        return
     if len(toks) >= 3 and toks[1].lower() in ('add', 'append'):
+        if secure:
+            print(f"  {t['dim']}--secure applies to the primary key only — "
+                  f"usage: provider key <name> <key> --secure{RST}")
+            return
         _pname = toks[0]
         _pkey = " ".join(toks[2:])
         if Config.add_provider_key(_pname, _pkey):
@@ -18663,10 +20297,15 @@ def cmd_provider_key(tokens):
             print(f"  {t['bright']}+ {_pname} fallback key added: {mask_key(_pkey)} "
                   f"({len(_chain)} keys total){RST}")
             print(f"  {t['dim']}On 429/402 the next key in the chain is tried automatically.{RST}")
+            _chmod_config_private()
         else:
             print(f"  {t['err']}Could not add a key for f'{_pname}' (empty key?){RST}")
         return
     if len(toks) >= 2:
+        if secure:
+            # key <name> <key> --secure → libsecret store + on-disk marker
+            _provider_key_secure_store(toks[0], " ".join(toks[1:]))
+            return
         # key <name> <key> → per-provider key (persisted, replaces the chain)
         _pname, _pkey = toks[0], " ".join(toks[1:])
         Config.set_provider_entry(_pname, api_key=_pkey)
@@ -18682,6 +20321,7 @@ def cmd_provider_key(tokens):
             print(f"  {t['bright']}+ {_pname} key set: {mask_key(_pkey)} (active — applies now){RST}")
         else:
             print(f"  {t['bright']}+ {_pname} key set: {mask_key(_pkey)}{RST}")
+        _chmod_config_private()
         return
     if len(toks) == 1:
         # key <key> → main key (legacy)
@@ -18690,18 +20330,22 @@ def cmd_provider_key(tokens):
         Config.API_KEYS = [_pkey.strip()] if _pkey.strip() else []
         Config.SESSION_ONLY_KEYS.discard("api_key")
         Config.save_config()
+        _chmod_config_private()
         print(f"  {t['bright']}+ Main API key set: {mask_key(_pkey)}{RST}")
         return
-    print(f"  Main key:   {t['bright']}{mask_key(Config.API_KEY)}{RST}")
+    print(f"  Main key:   {t['bright']}{_display_key_state(Config.API_KEY)}{RST}")
     _sorted = sorted(PROVIDER_REGISTRY.items())
     for _pn, _pr in _sorted:
         _ks = _row_key_list(_pr)
         if _ks:
             _cnt = f" ({len(_ks)} keys)" if len(_ks) > 1 else ""
-            print(f"  {_pn:<14} {mask_key(_ks[0])}{_cnt}")
+            print(f"  {_pn:<14} {_display_key_state(_ks[0])}{_cnt}")
     print(f"  {t['dim']}Set: provider key <name> <key>  (per-provider){RST}")
     print(f"  {t['dim']}Add: provider key <name> add <key>  (fallback key){RST}")
     print(f"  {t['dim']}     provider key <key>  (main){RST}")
+    print(f"  {t['dim']}     provider key <name> <key> --secure  (libsecret — "
+          f"key stays off disk){RST}")
+    print(f"  {t['dim']}     provider key <name> --clear-secure  (remove both stores){RST}")
 
 
 def cmd_provider_list():
@@ -18715,7 +20359,7 @@ def cmd_provider_list():
         _kcnt = f" {t['dim']}({len(_ks)} keys){RST}" if len(_ks) > 1 else ""
         lines.append(f"{marker} {t['primary']}{key:<12}{RST}{_kcnt} "
                      f"{t['dim']}{prov.get('display_name', prov.get('name', ''))}{RST}")
-        key_state = mask_key(_ks[0]) + (f" (+{len(_ks) - 1} fallback)" if len(_ks) > 1 else "") if _ks else "(no stored key)"
+        key_state = _display_key_state(_ks[0]) + (f" (+{len(_ks) - 1} fallback)" if len(_ks) > 1 else "") if _ks else "(no stored key)"
         base_state = prov.get('api_base', '') or "(not set — /provider api {} <url>)".format(key)
         lines.append(f"   {t['dim']}Key: {key_state}   API: {base_state}{RST}")
         lines.append(f"   {t['dim']}Model: {prov.get('model', '')[:40]}{RST}")
@@ -19045,6 +20689,8 @@ def cmd_provider_edit(name, input_fn=input):
                                   api_base=base or None,
                                   model=model or None,
                                   api_key=key if key_changed else None)
+        if key_changed:
+            _chmod_config_private()
         print(f"  {t['bright']}+ Saved: {name}{RST}")
         print(f"    {t['dim']}base={base or 'unset'}  key={mask_key(key) if key else 'none'}"
               f"  model={model or 'unset'}{RST}")

@@ -1,4 +1,4 @@
-# Prism32 v7.9.11
+# Prism32 v7.10.0
 The Easiest agent to use, You never have to learn how to use prism32
 Prism32 is a self-extending, self-repairing, self-evolving hivemind program with a AI super-agent from MegaDyne Systems. One Python file, stdlib-only. A real Jarvis. It auto-detects its platform, absorbs external AI harnesses, generates plugins on the fly for missing capabilities, delegates to subagents running different models, synchronizes state through quantum context, persists everything it learns, and becomes more powerful every time you use it. There is no fixed feature ceiling — every task expands what the agent can do. it can turn any PC or low end hardware SBC or laptop etc into a robotic assistant that can control external peripherals and can also run on robots and IOT devices with shell and python on bare metal. Prism32 is the first polymorphic AI assistant and coding harness
 Prism32 uses MegadyneSystem's Tesseract hivemind technology to maximize intelligence and efficiency removing bloated A2A communication and addressing the issues with multi agent systems
@@ -565,6 +565,17 @@ Useful controls:
 
 Arrow keys are handled as escape sequences, so normal arrow-key editing does not trigger bare-Escape cancellation. Double-Escape also cancels.
 
+### Uncertain-Effect Marking
+
+When a command is killed mid-run — by a **timeout** (the idle-based command watchdog) or by your **Escape** — the change it was making may or may not have applied. Such results are marked:
+
+```text
+[TIMEOUT] Command went silent for 600s
+[UNCERTAIN EFFECT — the command was killed mid-run; inspect state before retrying]
+```
+
+The marker is appended to the command result the agent sees, the command is flagged `uncertain: true` in the session's command log, and mission steps killed mid-run are parked in an `uncertain` state that refuses blind requeue. The system prompt instructs the agent to **inspect the underlying state first** (file existence, service status, process liveness) before re-running any uncertain command. `/ops cancel` applies the same marker to the cancelled operation.
+
 ## Session Browsing (Left/Right Arrows)
 
 When swarms are running, **Left/Right arrow keys cycle the viewed session** through the main agent session and every active subagent session — each one's current context/output is visible while it works:
@@ -670,6 +681,8 @@ Provider management examples:
 /provider add openrouter https://openrouter.ai/api/v1
 /provider key openrouter sk-or-v1-...
 /provider key openrouter add sk-or-v1-backup-...   # multi-key fallback chain
+/provider key openrouter sk-or-v1-new... --secure # store via libsecret (keyring)
+/provider key openrouter --clear-secure           # remove from keyring + config
 /provider api llamacpp-remote http://192.168.1.60:8080/v1
 /provider edit myserver          # prefilled edit wizard (base/key/model)
 /provider autoscan               # subnet sweep for OpenAI-compatible servers
@@ -680,13 +693,30 @@ Provider management examples:
 ```
 
 - `add <name> <base> [model]` registers a provider; with no arguments it runs an interactive wizard (base → key → live reachability/auth test → model pick).
-- `key <name> <key>` stores a per-provider key under `providers.<name>.api_key` (a bare `/provider key <key>` still sets the main key).
+- `key <name> <key>` stores a per-provider key under `providers.<name>.api_key` (a bare `/provider key <key>` still sets the main key). After any key write, `config.json` is chmod'd to `0600` (owner-only) — best-effort on exotic filesystems.
 - `key <name> add <key>` appends a **fallback key** to that provider's key chain (multi-key fallback). Usage limits are per key: when the primary key hits a rate limit (429) or billing limit (402), the request retries immediately on the next key in the chain — add as many as you have. Each fallback is tried in order before the request fails.
+- `key <name> <key> --secure` stores the key in your OS keyring via **libsecret** instead of config.json — see [Credential hardening](#credential-hardening-secure-keys).
 - `edit <name>` opens the prefilled edit wizard for an existing provider (base URL, key, default model) — the same wizard the interactive menu's `[e]dit` row runs.
 - `autoscan` (also `scan`, or the standalone `/lan scan`) sweeps the local subnet for OpenAI-compatible servers (llama.cpp, ollama, vLLM, ...) and lists the models each one exposes so you can add a find directly.
 - `api <name> <url>` fixes that provider's base URL.
 - `test [name]` runs a 3-step diagnostic: reachability → auth → model-in-catalog, with the exact fix command for each failure.
 - Switching models and providers happens in `/model` — it lists every provider's models and assigns the right base+key per pick.
+
+### Credential hardening (secure keys)
+
+`/provider key <name> <key> --secure` keeps real API keys **off disk**. The key is stored in your desktop keyring through libsecret (`secret-tool`), and `config.json` keeps only a marker:
+
+```text
+"api_key": "secret-tool:openrouter"
+```
+
+At request time — `ask_ai`, model-list fetches, subagent routing, anywhere a key is read — the marker resolves through `secret-tool lookup service prism32 account <name>` (cached per session), so nothing secret is ever read from disk or printed. Output always masks keys to the first/last few characters.
+
+- Store: `/provider key openrouter sk-or-v1-... --secure`
+- Remove from both stores: `/provider key openrouter --clear-secure`
+- Optional dependency: the `secret-tool` binary (package `libsecret-tools` / `libsecret` / `seahorse` ecosystem). Prism32 detects it on first use — nothing to configure.
+- Degradation: without secret-tool, `--secure` prints `libsecret (secret-tool) not found — storing in config.json (0600)` and stores the key in config.json with owner-only permissions instead. A locked keyring or failed lookup is reported honestly (`stored credential unavailable (is secret-tool/unlocked keyring present?)`) and never crashes the request — fix the keyring, or re-store the key plainly.
+- `--clear-secure` removes the keyring entry and the config marker; a plain (non-marker) key is left alone with a note (clear those via `/provider edit <name>` → key `-`).
 
 Model selection — browse every configured provider's catalog in one list, then assign a pick to the main agent or the subagent slot (mixing providers is fine):
 
@@ -776,6 +806,9 @@ Core:
                       (also: status | main <name> | add <name> | remove <name> | reset)
 /lan scan             Sweep the local subnet for OpenAI-compatible servers
                       (llama.cpp/ollama/vLLM/...; same as /provider autoscan)
+/mcp add|list|tools|call|remove
+                      MCP client: register Model Context Protocol servers
+                      (STDIO command or HTTP url) and call their tools
 ```
 
 AI and task execution:
@@ -1123,6 +1156,91 @@ prism32 --mission "audit this server and write a report to /tmp/audit.md"
 # --goal is an alias for --mission
 ```
 
+## Persistent Shell
+
+By default every execute block runs as a fresh `sh -c` one-shot — exactly like the historic behavior. Turn on the persistent shell to get terminal parity instead: **one long-lived shell process** whose state survives across execute blocks.
+
+```text
+/shell persistent on
+```
+
+With it on, `cd`, `export`, env vars, and background daemons **persist across execute blocks** — the agent can `cd` into a build dir, set `CC=clang`, start a dev server in the background, and all of it is still there on the next block. `/shell persistent` shows the shell pid, its cwd, and its env-var count; `/shell persistent off` restores the default one-command-per-Popen path (and kills the shell). The shell dies with the session (`/exit`, EOF, SIGTERM — it is ours, it always was).
+
+Mechanics and degradation:
+
+- Commands are sentinel-framed: Prism32 writes your command plus an `echo __P32_SENTINEL_<uuid>__` wrapper and reads output until the sentinel line appears. Sentinels are stripped from what the model sees.
+- Each block has a **30s idle read timeout** (output resets the clock, like `/timeout`). A block killed by the idle timeout or by Escape gets the *uncertain-effect* marker (below).
+- **Cancel kills the BLOCK, not the shell**: the shell runs bash with job control (`set -m` + an INT trap), so the running command has its own process group and receives the SIGINT; the shell — and its state — survives.
+- Degradation: needs **bash** for clean block-cancels; without bash it falls back to **sh** (blocks then cancel by killing the shell, which respawns cleanly on the next block — state like cwd is lost, and the killed block is marked uncertain). On Windows it uses **PowerShell** with the same sentinel framing.
+- Commands share the shell's stdin — an interactive command that reads stdin (like a bare `cat`) will swallow following frames, same as a real terminal.
+
+## /cwd and /file
+
+`/cwd` manages the agent's working directory; `/file` is a set of structured file commands (direct `open()`/`read()` — no shell parsing, no quoting games). Both work at the operator prompt **and** from execute blocks.
+
+```text
+/cwd                     # print the current working directory
+/cwd set /srv/www        # validate (isdir), chdir, sync the persistent
+                         # shell (cd through it so state matches), and
+                         # persist in the session — restored on resume
+```
+
+Execute blocks inherit the process cwd, so after `/cwd set` every command the agent runs lands in the new directory.
+
+```text
+/file read app.py --offset 40 --limit 20   # numbered lines, tail of file
+/file write /tmp/notes.md                  # heredoc form (execute blocks):
+                                           #   content on the next lines
+                                           #   until a lone EOF marker line
+/file write /tmp/x.conf --text "key=val"   # inline form
+/file exists /etc/passwd                   # → True
+/file isdir /etc                            # → True
+```
+
+- `/file read` numbers every line (`N| text`) with `--offset`/`--limit` slicing; a non-text file (invalid UTF-8 or NUL bytes) falls back to **binary-hex mode** (16 bytes per numbered line).
+- `/file write` creates parent directories and refuses kernel pseudo-filesystems (`/dev/`, `/proc/`) and block devices by path/mode checks — everything else is fair game, it is an agent tool.
+- From execute blocks, `/file write` uses the heredoc form:
+
+```execute
+/file write /srv/www/index.html
+<html><body>hello</body></html>
+EOF
+```
+
+## /ops
+
+`/ops` is the structured view over the async operation records that `/bg` creates — the same store, no duplicates. Every `/bg <command>` op automatically appears in `/ops`.
+
+```text
+/ops                     # (or /ops list) table: op id, command, state,
+                         #   elapsed, exit code
+/ops status bg_3         # one op in detail (cmd, state, pid, exit code)
+/ops output bg_3         # captured stdout/stderr so far — partial
+                         #   output is readable WHILE the op runs
+/ops cancel bg_3         # SIGTERM → SIGKILL the command BY PID
+                         #   (never a broad pkill), mark cancelled
+```
+
+Op states: `running → done | failed | cancelled`. Cancelling kills mid-run, so the cancelled op's result gets the *uncertain-effect* marker (below) — inspect before retrying.
+
+## Mission Persistence
+
+Missions survive crashes and restarts. Every mission mutation (step dispatched, step done/failed, pause, note, approval, requeue) **auto-saves** the full mission tree — steps, statuses, results, assigned shard ids, pending approvals — to `~/.prism32/missions/<session-stem>.json` with an atomic tmp+rename write. `/mission save` forces a save explicitly.
+
+After a crash or restart:
+
+```sh
+prism32 --resume-mission        # newest saved mission state
+prism32 --resume-mission <stem> # a specific state file
+```
+
+or at runtime: `/mission resume`. On resume the mission is reattached to the *current* session and the dispatch monitor restarts. Two crash-specific behaviors:
+
+- **Steps that were running when the process died are marked `uncertain`** (shown with `?` in `/mission status`). Their commands died mid-run — the change may or may not have applied. The mission refuses blind requeue: `/mission requeue <step-id>` prints the step's last output and asks you to inspect first; `/mission requeue <step-id> confirm` requeues it after inspection.
+- **Pending approvals are re-presented.** A mission step waiting for an operator yes/no (asked by a shard with `/missionask <question>`) is persisted in the mission file; on resume the question is shown again. Answer with `/mission answer <step-id> <text>` — the answer is recorded into mission notes and the shared board so the next dispatched shards see it.
+
+The state file is deleted the moment the mission completes (nothing left to resume). Uncertain steps block structural completion until they are requeued or the mission is inspected — a mission never silently completes over unresolved steps.
+
 ## Subagents
 
 Subagents are independent task runners with their own mini history. They use the same model as the main agent by default, or the subagent slot (`Config.SUBAGENT_MODEL` + `Config.SUBAGENT_PROVIDER`) if set — so subagents can deliberately run on a different, cheaper provider than the main agent. Change at runtime with `/set subagent_model <model>` and `/set subagent_provider <name>`, or pick both slots from `/model`. Each subagent run gets a TCP pre-flight check on its provider base and fails fast with an actionable fix command if the endpoint is down. Subagents are capped at `SUBAGENT_MAX_STEPS` steps (default 200; change with `/maxsteps sub <n>`).
@@ -1419,6 +1537,92 @@ Drives your REAL Firefox session — logged-in sites, cookies, no re-login — s
 
 Every command prints its result (the agent sees it in the conversation); errors are reported inline and never crash the session. Marionette listens on localhost only, with no auth — while it is enabled, any local process can drive the browser; run `/fox stop` and close Firefox to end that. Undo the launcher patch by deleting the patched file it names (~/.local/share/applications/firefox.desktop).
 
+## Desktop Control (/desktop)
+
+Observe then act on the operator's real desktop — screenshots, mouse, keyboard, the accessibility tree, and vision grounding. Works from execute blocks, subagents, and mission shards. Pure stdlib (Python 3.7+), detect-and-degrade on every platform: tools are probed at first use, missing tools are reported inline by `/desktop status`, and no backend failure ever crashes the session.
+
+**Observation grounding.** Every observation (`shot`, `tree`) returns a `state_id` valid for 30 seconds. All mutating actions must reference one via `--state <id>`; a stale, expired, or unknown id is refused with `observation expired — re-observe with /desktop shot before acting`, so the agent can never act against a stale picture of the screen. Every dispatched action automatically captures a successor screenshot and returns the new state_id, so the agent sees the effect of what it just did. All actions accept `--idem <uuid>` — a retried request with the same key replays the original result instead of double-dispatching (cache capped at 100 entries).
+
+```text
+/desktop status                    probe capture/input/a11y backends + permissions (table)
+/desktop shot [--path P]           screenshot to ~/.prism32/desktop/ (+ JSON sidecar with
+                                   timestamp, size, source backend) — returns path, geometry,
+                                   state_id
+/desktop tree [--depth N]          AT-SPI accessibility tree (default depth 4); nodes are
+                                   numbered [n] with role, name, [actions]; also state_id'd
+/desktop find <text>               case-insensitive search of the live tree; prints node indices
+/desktop parse [--state ID]        send the screenshot to the configured vision model; returns
+                                   JSON elements with bounding boxes:
+                                   [{"element": ..., "text": ..., "bbox": [x1,y1,x2,y2]}, ...]
+
+/desktop click X Y [--button left|right|middle] [--double] --state ID
+/desktop move X Y --state ID
+/desktop drag X1 Y1 X2 Y2 [--duration S] --state ID
+/desktop scroll AMOUNT [--up|--down] --state ID          (default: down)
+/desktop type TEXT --state ID
+/desktop key COMBO --state ID                            (e.g. ctrl+c, enter, alt+F4)
+/desktop hotkey CTRL SHIFT T --state ID                  (space-separated combo)
+/desktop hold KEY --seconds S --state ID                 (hard cap 30s; release guaranteed in
+                                                         a finally — even on error/interrupt)
+/desktop press <n> --state ID                            (AT-SPI action on tree node n)
+/desktop set_text <n> <text> --state ID                  (AT-SPI EditableText)
+/desktop set_value <n> <value> --state ID                (AT-SPI Value)
+/desktop txn --state ID --steps "click 10 20; type hello; key enter" [--idem UUID]
+                                   ordered batch of 1-20 actions against ONE observation;
+                                   stops on first failure (later steps not_run); per-action
+                                   idempotency keys derived automatically
+```
+
+All mutating commands also take `--idem <uuid>`. Preflight refuses actions with an honest reason when no display is present or coordinates fall outside the screen bounds (screen size via xrandr parse, an xwd header-only probe, or GetSystemMetrics). Screenshots land in `~/.prism32/desktop/`.
+
+**Optional tools detected per platform** (all probed lazily; `/desktop status` prints the full table):
+
+| Platform | Capture | Input | Accessibility |
+|---|---|---|---|
+| Linux | grim (Wayland), gnome-screenshot, scrot, xwd | xdotool (X11), or `/dev/uinput` (X11 **and** Wayland; needs uaccess/udev write perms) | gdbus or busctl → AT-SPI2 (`org.a11y.atspi`) |
+| macOS | screencapture | osascript (System Events: click/scroll/keys) | n/a (degrades to vision) |
+| Windows | PowerShell System.Drawing CopyFromScreen | ctypes SendInput (MOUSEINPUT/KEYBDINPUT) | n/a (degrades to vision) |
+
+**Pure-stdlib fallback.** With only `xwd` present (part of base X11), screenshots still work with zero image tooling: the XWD header is decoded with `struct` and re-encoded as PNG by a minimal in-module encoder (IHDR/IDAT/IEND chunks, zlib compression — no PIL, no ImageMagick). Input injection falls back to raw `/dev/uinput` writes (`fcntl.ioctl` device setup + struct-packed `input_event`s), which works on both X11 and Wayland.
+
+**Degradation behavior matrix** (what happens when a backend is missing):
+
+| Missing piece | Behavior |
+|---|---|
+| All capture tools | `shot` and successor screenshots are skipped with an honest note; observation states can still come from `tree` |
+| xdotool, `/dev/uinput` unwritable | mutating input actions refuse with "no input backend available (install xdotool or enable /dev/uinput)" |
+| grim under X11 / scrot on Wayland | capture chain just tries the next backend; probe order respects the session type |
+| AT-SPI bus not answering | `tree` reports the exact D-Bus error + the enable command (e.g. `gsettings set org.gnome.desktop.interface toolkit-accessibility true`) and suggests the vision fallback (`shot` + `parse` + coordinate clicks) |
+| Vision model not configured / not JSON | `parse` reports the provider error, or returns the raw model text with a note |
+| No DISPLAY / no X socket | preflight refuses all actions with "no display detected" |
+| Screen size unknowable (macOS) | bounds check is skipped (documented); the backend itself errors honestly on bad coordinates |
+| macOS pointer move / drag | refused honestly (AppleScript exposes no pointer-move API — click/scroll/keys only) |
+
+State ids live in the plugin (TTL dict + lock); a short summary is mirrored into quantum context as `desktop_state_<id>` when the core store is reachable, so swarming subagents can discover the freshest observation.
+
+## MCP Client (/mcp)
+
+Model Context Protocol client (plugins/mcp_client.py): register MCP servers and call their tools from the REPL, execute blocks, or subagents. JSON-RPC 2.0 over Content-Length-framed stdio (LSP-style) or plain HTTP POST, with the full 2024-11-05 handshake (`initialize` → `notifications/initialized`) before tool calls.
+
+```text
+/mcp add <name> <command...>   Register a STDIO server, e.g.
+                               /mcp add fs python3 /path/to/server.py --flag
+/mcp add <name> <url>          Register an HTTP server, e.g.
+                               /mcp add remote http://127.0.0.1:8931/mcp
+/mcp list                      Registered servers + connection state
+/mcp tools <name>              Tool name, description, compact input schema
+/mcp call <name> <tool> <json-args>
+                               e.g. /mcp call fs read_file {"path": "/tmp/x"}
+/mcp remove <name>             Unregister a server (stops its subprocess)
+```
+
+- Servers persist in `mcp_servers.json` next to config.json; their tool lists are cached for 5 minutes (and across restarts) so the agent context can advertise them.
+- **Context advertising**: `/mcp` injects its usage into the AI system context on boot, and rebuilds it on every `/mcp add`/`/mcp remove` to list each registered server's tool names — the AI knows the tools exist and how to call them.
+- Timeouts: 20s per JSON-RPC call (handshake included). A timed-out or crashed STDIO server is marked disconnected; the next call respawns it.
+- All subcommands print their result (execute-block / subagent friendly — no prompts).
+- Optional dependencies: none. MCP servers themselves are external; `python3`-based servers need only the stdlib.
+- Degradation: a missing launch command is reported clearly at `add` time and nothing is registered; dead servers, bad JSON arguments, and unparseable responses all produce honest inline errors — never a crash, never a hung session.
+
 ## Plugin Cheat Sheet For Any AI Chatbot
 
 Paste this into another AI chatbot when you want it to create a Prism32 extension on the fly:
@@ -1565,6 +1769,11 @@ Important settings:
 - `agent_name`: display name shown before assistant responses.
 
 Use `/config`, `/savecfg`, and `/loadcfg` rather than editing JSON while Prism32 is running.
+
+Plugin state files (same directory):
+
+- `mcp_servers.json`: registered MCP servers for the `/mcp` client (command or URL per server, plus the cached tool list).
+- `providers.<name>.api_key` entries may hold the marker `secret-tool:<name>` when a key was stored with `/provider key <name> <key> --secure` — the real key lives in the OS keyring (see [Credential hardening](#credential-hardening-secure-keys)).
 
 Set or reset a custom API base URL without it being clobbered by provider switches:
 

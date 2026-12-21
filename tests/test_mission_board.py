@@ -28,6 +28,13 @@ from prism32 import (
     mission_board_read,
     mission_goals_path,
     _try_plugin_cmd,
+    _mission_autosave,
+    _mission_state_path,
+    _mission_state_remove,
+    _mission_ws_cleanup_orphans,
+    mission_from_dict,
+    mission_to_dict,
+    MISSIONS_DIR,
 )
 
 
@@ -159,3 +166,69 @@ def test_orphan_cleanup_wipes_stale_dirs():
     prism32._ACTIVE_MISSION = None       # process "died"
     prism32._mission_ws_cleanup_orphans()
     assert not os.path.isdir(d)
+
+
+# ── Mission persistence extensions (terminal-parity spec) ────────
+
+def test_report_autosaves_state():
+    """_mission_report is a mission mutation — the durable state file
+    must track it (crash recovery depends on fresh state)."""
+    import json
+    m = _fresh_mission("autosaving mission")
+    t1 = m.add_todo("wobbly step")
+    m.todos[t1].state = "running"
+    assert _mission_autosave(m)
+    path = _mission_state_path(mission=m)
+    assert os.path.isfile(path)
+    assert json.load(open(path))["todos"][t1]["state"] == "running"
+    prism32._ACTIVE_MISSION = m
+    prism32._mission_report(m, m.todos[t1], ok=True, output="step done")
+    assert m.todos[t1].state == "done"
+    assert json.load(open(path))["todos"][t1]["state"] == "done"
+    prism32._ACTIVE_MISSION = None
+    _mission_ws_expire(m)
+    _mission_state_remove(m)
+
+
+def test_goals_file_marks_uncertain_steps():
+    m = _fresh_mission("uncertain goals")
+    t1 = m.add_todo("died mid-run")
+    m.todos[t1].state = "uncertain"
+    _mission_ws_sync(m)
+    with open(mission_goals_path(m.id)) as f:
+        txt = f.read()
+    assert "[?] died mid-run" in txt
+    prism32._ACTIVE_MISSION = None
+    _mission_ws_expire(m)
+
+
+def test_resume_rebuilds_missing_workspace():
+    """The board/goals workspace is scratch — after a crash+wipe the
+    resumed mission recreates it (board findings were in the state file
+    only if appended after resume; the workspace itself must exist)."""
+    import shutil
+    m = _fresh_mission("workspace rebuild")
+    _mission_autosave(m)
+    data = mission_to_dict(m)
+    prism32._ACTIVE_MISSION = None
+    # crash: workspace wiped, only the state json survives
+    shutil.rmtree(os.path.join(MISSIONS_DIR, m.id), ignore_errors=True)
+    m2 = mission_from_dict(data)
+    assert m2.id == m.id
+    assert os.path.isdir(os.path.join(MISSIONS_DIR, m.id))
+    assert os.path.isfile(mission_board_path(m.id))
+    prism32._ACTIVE_MISSION = None
+    _mission_ws_expire(m2)
+    _mission_state_remove(m2)
+
+
+def test_state_survives_orphan_cleanup():
+    """A saved mission's dir survives the startup cleanup (resumable)."""
+    m = _fresh_mission("survivor")
+    assert _mission_autosave(m)
+    prism32._ACTIVE_MISSION = None
+    _mission_ws_cleanup_orphans()
+    assert os.path.isdir(os.path.dirname(mission_board_path(m.id)))
+    assert os.path.isfile(_mission_state_path(mission=m))
+    _mission_ws_expire(m)
+    _mission_state_remove(m)
