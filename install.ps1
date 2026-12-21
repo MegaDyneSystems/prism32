@@ -17,7 +17,7 @@ $Target = Join-Path $InstallDir "prism32.py"
 $CmdShim = Join-Path $InstallDir "prism32.cmd"
 
 Write-Host ""
-Write-Host "  Prism32 Windows Installer v7.9.7"
+Write-Host "  Prism32 Windows Installer v7.9.11"
 Write-Host ""
 
 if (!(Test-Path $Source)) {

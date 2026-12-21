@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Prism32 v7.9.7 - MegaDyne Systems Terminal Agent
+Prism32 v7.9.11 - MegaDyne Systems Terminal Agent
 Orange phosphor vibes. Pure terminal energy.
 """
 import urllib.request
@@ -723,6 +723,7 @@ def _print_pending_turn_metrics(expect_agent="main"):
     t = T()
     dim = t.get("dim", "")
     with stdout_lock:
+        _close_open_stream_line()
         print(f" {dim}{pending['line']}{RST}")
 
 def _last_metrics_line_for(agent="main"):
@@ -7112,10 +7113,16 @@ def checklist_pick(title, rows, checked=None, multi=True, input_fn=input,
         if n > vis:
             buf.append(f"  {t['dim']}… rows {top + 1}-{min(n, top + vis)} of {n}{RST}")
         cnt = f"{len(sel)} checked  ·  " if multi else ""
-        footer = f"      {t['dim']}↑↓ move · Space toggle · Enter confirm · a all · n none{RST}"
+        # Radio mode: 'a'/'n' are multi-select-only keys — advertising
+        # them on the MAIN (radio) checklist misled operators (Phase-2
+        # live report 2026-12-21). Radio gets its own hint line.
+        if multi:
+            footer = f"      {t['dim']}↑↓ move · Space toggle · Enter confirm · a all · {cnt}n none{RST}"
+        else:
+            footer = f"      {t['dim']}↑↓ move · Space pick · Enter confirm{RST}"
         if footer_extra:
             footer += f" {t['dim']}· {footer_extra}{RST}"
-        buf.append(footer.replace("n none", cnt + "n none") if cnt else footer)
+        buf.append(footer)
         if hint:
             buf.append(f"      {t['warn']}{hint}{RST}")
         # redraw in place when the terminal can do it, else append
@@ -7685,6 +7692,27 @@ def move_to_scroll_bottom():
     else:
         sys.stdout.write("\x1b[1;1H")
     sys.stdout.flush()
+
+# ── Stream line protection (live report 2026-12-21) ──────────────────
+# Streaming responses flush PARTIAL lines as they arrive (live-typing
+# feel). With several agents streaming at once, another writer's output
+# landed ON the open partial line — character-level mixing like
+# 'Interesting.p — usbreset is saying..., buty` usi lsusb...'. Track the
+# open line globally; every other locked writer closes it first so each
+# rendered LINE belongs to exactly one writer. Callers must hold
+# stdout_lock.
+_STREAM_LINE_OPEN = {"open": False, "color": ""}
+
+def _close_open_stream_line():
+    """Terminate a dangling partial stream line (call while holding
+    stdout_lock, before writing your own line)."""
+    if _STREAM_LINE_OPEN["open"]:
+        _STREAM_LINE_OPEN["open"] = False
+        try:
+            sys.stdout.write(RST + "\n")
+        except Exception:
+            pass
+
 
 def clear_footer():
     """Clear the footer line."""
@@ -8864,6 +8892,10 @@ def draw_session_panel(sid=None):
         sid = sid or viewed_session()
         lines = _session_panel_lines(sid, _terminal_height(), _terminal_width())
         with stdout_lock:
+            # A panel redraw wipes the terminal — no dangling stream line
+            # survives it (stream-line protection state reset).
+            _STREAM_LINE_OPEN["open"] = False
+            _STREAM_LINE_OPEN["color"] = ""
             if ansi_enabled():
                 sys.stdout.write("\x1b[2J\x1b[H")   # clear screen + home
             for ln in lines:
@@ -9074,31 +9106,36 @@ def box(title, content, color_key="primary", width=None):
     raw_lines = content.split('\n')
     iw = width - 2       # inner fill width for top/bottom/separator
     cw = width - 4       # content width
-    # Top border: rounded block corners
-    top_fill = '▀' * iw
-    print(f"{c}▛{top_fill}▜{RST}")
-    # Title line with decorative prefix
-    title_clean = strip_ansi(str(title))
-    title_disp = f"▸ {title_clean}"
-    if len(title_disp) > cw:
-        title_disp = title_disp[:max(0, cw - 1)] + "…"
-    pad = cw - len(title_disp)
-    print(f"{c}▌{RST} {c}{BOLD}{title_disp}{RST}{' '*pad} {c}▐{RST}")
-    # Inner separator in accent color
-    print(f"{c}▌{RST}{sep_c}{'─'*iw}{RST}{c}▐{RST}")
-    # Content lines
-    for raw_line in raw_lines:
-        wrapped = _wrap_line(raw_line, cw)
-        for chunk in wrapped:
-            vis = len(strip_ansi(chunk))
-            pad = cw - vis
-            if pad < 0:
-                chunk = chunk[:cw]
-                pad = 0
-            print(f"{c}▌{RST} {chunk}{' '*pad} {c}▐{RST}")
-    # Bottom border
-    bot_fill = '▄' * iw
-    print(f"{c}▙{bot_fill}▟{RST}")
+    # Whole box under stdout_lock (stream-line protection, live report
+    # 2026-12-21): boxes are multi-line blocks — an unlocked box let
+    # concurrent subagent output slice THROUGH the box borders mid-render.
+    with stdout_lock:
+        _close_open_stream_line()
+        # Top border: rounded block corners
+        top_fill = '▀' * iw
+        print(f"{c}▛{top_fill}▜{RST}")
+        # Title line with decorative prefix
+        title_clean = strip_ansi(str(title))
+        title_disp = f"▸ {title_clean}"
+        if len(title_disp) > cw:
+            title_disp = title_disp[:max(0, cw - 1)] + "…"
+        pad = cw - len(title_disp)
+        print(f"{c}▌{RST} {c}{BOLD}{title_disp}{RST}{' '*pad} {c}▐{RST}")
+        # Inner separator in accent color
+        print(f"{c}▌{RST}{sep_c}{'─'*iw}{RST}{c}▐{RST}")
+        # Content lines
+        for raw_line in raw_lines:
+            wrapped = _wrap_line(raw_line, cw)
+            for chunk in wrapped:
+                vis = len(strip_ansi(chunk))
+                pad = cw - vis
+                if pad < 0:
+                    chunk = chunk[:cw]
+                    pad = 0
+                print(f"{c}▌{RST} {chunk}{' '*pad} {c}▐{RST}")
+        # Bottom border
+        bot_fill = '▄' * iw
+        print(f"{c}▙{bot_fill}▟{RST}")
 
 def progress_bar(current, total, label="", width=40, color_key="primary"):
     if not sys.stdout.isatty():
@@ -9392,6 +9429,7 @@ class ToolVisualizer:
         args_preview = _vis_cap(_sanitize_chat_line(flat), 70)
         icon, subject = _cmd_action_tag(flat)
         with stdout_lock:
+            _close_open_stream_line()
             if icon:
                 subj = _vis_cap(subject, 40)
                 print(f" {t['accent']}▌{RST} {t['accent']}{icon}{RST} "
@@ -9409,6 +9447,7 @@ class ToolVisualizer:
         prev = _sanitize_chat_line((preview or "").split("\n", 1)[0]).strip()
         prev_line = _vis_cap(prev, 72)
         with stdout_lock:
+            _close_open_stream_line()
             if success:
                 print(f"   {t.get('ok', t['bright'])}\u2713{RST} {t['dim']}{prev_line}{RST}")
             else:
@@ -9445,6 +9484,7 @@ class ToolVisualizer:
         # stdout_lock (an RLock): concurrent subagent/monitor threads call
         # status() — without it their lines interleave mid-print.
         with stdout_lock:
+            _close_open_stream_line()
             print(f" {icon} {message}")
 
 # ── Animated Spinner Thread ─────────────────────────────────
@@ -9843,7 +9883,7 @@ def banner():
     c = t['bright']
     d = t['dim']
     if _LOW_RAM:
-        print(f"\n{c}Prism32 v7.9.7 — MegaDyne Systems{RST}")
+        print(f"\n{c}Prism32 v7.9.11 — MegaDyne Systems{RST}")
         return
     art = [
         " ____  ____  ___ ____  __  __ _________  ",
@@ -9854,12 +9894,12 @@ def banner():
         "                                         ",
     ]
     print(c + "\n".join(f"  {line}" for line in art) + RST)
-    print(f"{d}  v7.9.7 - MegaDyne Systems MDS{RST}")
+    print(f"{d}  v7.9.11 - MegaDyne Systems MDS{RST}")
     print(f"{d}  {'='*80}{RST}")
 def boot_sequence():
     t = T()
     if _LOW_RAM:
-        print(f"\n {t['dim']}Prism32 v7.9.7 — MegaDyne Systems (low-RAM mode){RST}")
+        print(f"\n {t['dim']}Prism32 v7.9.11 — MegaDyne Systems (low-RAM mode){RST}")
         return
     model_str = str(Config.MODEL or "")
     subagent_str = str(Config.SUBAGENT_MODEL or "")
@@ -10969,17 +11009,23 @@ def _try_plugin_cmd(c, history=None, who=None):
         _quantum.put(f"subagent_{sid}_result", sa.result[:4000] if sa.result else "")
         return f"[Subagent {sid} result]\n{result[:800 if _LOW_RAM else 2000]}"
     if cmd_name in ('/subagents', 'subagents'):
+        # Deadlock fix (live report 2026-12-21): subagent_color() ->
+        # viewable_sessions() acquires _subagent_lock — formatting the
+        # lines INSIDE the with-block self-deadlocked the calling
+        # thread (non-reentrant lock) and froze the whole swarm. Snapshot
+        # the registry under the lock, format OUTSIDE it.
         with _subagent_lock:
             if not _SUBAGENTS:
                 return "No subagents."
-            lines = []
-            for sid, sa in list(_SUBAGENTS.items()):
-                # Each subagent gets a distinct color (subagent_color) so
-                # they're visually distinguishable in the listing and match
-                # their session-browser tab color.
-                sc = subagent_color(sid)
-                lines.append(f"  {sc}{sa.status_str()}{RST}")
-            return "\n".join(lines)
+            items = list(_SUBAGENTS.items())
+        lines = []
+        for sid, sa in items:
+            # Each subagent gets a distinct color (subagent_color) so
+            # they're visually distinguishable in the listing and match
+            # their session-browser tab color.
+            sc = subagent_color(sid)
+            lines.append(f"  {sc}{sa.status_str()}{RST}")
+        return "\n".join(lines)
     reg_name = cmd_name[1:] if cmd_name.startswith('/') else cmd_name
     if registry.get(reg_name):
         # Pass the real history through: plugins called from execute
@@ -11322,15 +11368,22 @@ def cmd_result(cmd, output, success=True, color=None):
     tw = _terminal_width()
     # Truncate long commands to terminal width
     cmd_display = cmd[:tw-6] + (RST + t['dim'] + '…' if len(cmd) > tw-6 else '')
-    print(f"{c} {icon} {cmd_display}{RST}")
-    for line in output.split('\n')[:25]:
-        # Truncate long output lines to terminal width
-        if len(line) > tw - 2:
-            print(f"  {DIM}{line[:tw-4]}…{RST}")
-        else:
-            print(f"  {DIM}{line}{RST}")
-    if output.count('\n') > 25:
-        print(f"  {DIM}... ({output.count(chr(10)) + 1} lines){RST}")
+    # Whole block under stdout_lock (live report 2026-12-21): subagent
+    # threads print viz.status warnings while the main agent renders a
+    # multi-line result — unlocked prints interleaved MID-BLOCK (a
+    # 'Provider rejected tools' warning spliced into the /spawn notice's
+    # sentence). One lock, one coherent block.
+    with stdout_lock:
+        _close_open_stream_line()
+        print(f"{c} {icon} {cmd_display}{RST}")
+        for line in output.split('\n')[:25]:
+            # Truncate long output lines to terminal width
+            if len(line) > tw - 2:
+                print(f"  {DIM}{line[:tw-4]}…{RST}")
+            else:
+                print(f"  {DIM}{line}{RST}")
+        if output.count('\n') > 25:
+            print(f"  {DIM}... ({output.count(chr(10)) + 1} lines){RST}")
 
 # ── Quantum Entanglement Shared Context ─────────────────────
 # Purely in-memory, thread-safe shared KV cache for cross-agent state.
@@ -11431,7 +11484,15 @@ def _update_latest_turn(text):
     turn/step so subagents can read it via /quantum latest_turn:"""
     return _quantum.set_latest_turn(text)
 _SUBAGENTS = {}  # id -> SubAgent instance
-_subagent_lock = threading.Lock()
+# RLock (deadlock fix, live report 2026-12-21): subagent_color() ->
+# viewable_sessions() re-acquires this lock; with a plain Lock the
+# /subagents agent command held it across subagent_color() and the
+# calling thread deadlocked ON ITSELF — every other thread (subagent
+# streams, run_cmd sleep-caps, the reaper) piled onto the dead lock and
+# the whole app froze with 2+ agents running. Reentrant so a same-thread
+# nested acquire can never hang again (callers still snapshot-then-
+# format outside the lock — see /subagents handlers).
+_subagent_lock = threading.RLock()
 _next_sa_id = 0
 
 def _get_subagent_system_prompt():
@@ -11705,6 +11766,63 @@ class SubAgent:
         return [{"role": "system", "content": sys},
                 {"role": "user", "content": f"Task: {self.task}\nWork autonomously. Use execute blocks."}]
 
+    def _resolve_pool_routing(self):
+        """Resolve this run's start provider + runtime BEFORE the thread
+        starts (spawn-time, synchronous).
+
+        Bug fix (live report 2026-12-21, v7.9.11): the pool rotation claim
+        ran inside _run_loop (thread body), so (a) the spawn banner raced
+        the routing and printed the MAIN provider's inherited model name
+        (plus no Provider line) for a subagent that actually started on a
+        rotated worker, and (b) two rapid spawns could race their thread
+        starts and scramble the round-robin slot order. Claiming at spawn
+        time makes the banner truthful AND the rotation deterministic
+        (spawn order = slot order). Idempotent — re-resolution (resume,
+        direct _run_loop callers) keeps the first answer."""
+        if getattr(self, "_routing_resolved", False):
+            return
+        self._routing_resolved = True
+        # Pool routing (Bug 2, live report 2026-12-21): with a swarm pool
+        # registered and NO explicit pin (spawn arg / subagent slot), the
+        # run claims a rotation slot across [main] + fallbacks —
+        # consecutive subagents land on DIFFERENT endpoints instead of
+        # all piling onto the main provider.
+        _nat = self.provider or (Config.SUBAGENT_PROVIDER or "").strip()
+        _rr = None
+        if not _nat and self._fallback_auto:
+            _rr = _claim_subagent_pool_slot()
+        if _nat:
+            _prov = _nat
+        elif _rr:
+            _prov, _rr_rest = _rr
+            if _rr_rest:
+                # this run's failover order = the pool behind the slot
+                self.fallback_providers = list(_rr_rest)
+                self._fallback_auto = False
+        else:
+            _prov = Config.PROVIDER
+        if _prov and _prov not in PROVIDER_REGISTRY:
+            viz.status(f"Unknown provider f'{_prov}' for {self.id} — using main provider ({Config.PROVIDER})",
+                       "warning")
+            _prov = Config.PROVIDER
+        self.resolved_provider = _prov
+        # Feature 3: track every provider this run touches (shown in /subagents)
+        self.used_providers = [_prov]
+        # Model: an explicitly requested model (spawn arg / subagent
+        # slot) travels with the run; a pool-rotated start on another
+        # provider uses THAT provider's registered model — sending the
+        # main box's model id to a foreign endpoint 404s there.
+        _m_arg = self.model
+        if (_rr and not self._model_explicit
+                and _prov != (Config.PROVIDER or "").strip()):
+            _m_arg = None
+        # Effective model arg for LATER mid-run failovers too (the old
+        # code re-sent self.model — the main box's model id — to the
+        # next fallback endpoint, 404ing exactly as the initial routing
+        # comment warns).
+        self._eff_model = _m_arg
+        self._rt = resolve_runtime(_prov, _m_arg)
+
     def _run_loop(self):
         # Everything below must be inside the guarded region (bugsweep F3):
         # the async prelude (_build_history, resolve_runtime, pre-flight)
@@ -11737,42 +11855,14 @@ class SubAgent:
                 self._event_cursor = (_AGENT_EVENT_LOG[-1]["seq"] + 1) if _AGENT_EVENT_LOG else 0
             # Resolve provider credentials once; pass explicitly to ask_ai so
             # parallel subagents never mutate Config globals (race condition fix).
-            # Pool routing (Bug 2, live report 2026-12-21): with a swarm pool
-            # registered and NO explicit pin (spawn arg / subagent slot), the
-            # run claims a rotation slot across [main] + fallbacks —
-            # consecutive subagents land on DIFFERENT endpoints instead of
-            # all piling onto the main provider.
-            _nat = self.provider or (Config.SUBAGENT_PROVIDER or "").strip()
-            _rr = None
-            if not _nat and self._fallback_auto:
-                _rr = _claim_subagent_pool_slot()
-            if _nat:
-                _prov = _nat
-            elif _rr:
-                _prov, _rr_rest = _rr
-                if _rr_rest:
-                    # this run's failover order = the pool behind the slot
-                    self.fallback_providers = list(_rr_rest)
-                    self._fallback_auto = False
-            else:
-                _prov = Config.PROVIDER
-            self.resolved_provider = _prov
-            if _prov and _prov not in PROVIDER_REGISTRY:
-                viz.status(f"Unknown provider f'{_prov}' for {self.id} — using main provider ({Config.PROVIDER})",
-                           "warning")
-                _prov = Config.PROVIDER
-                self.resolved_provider = _prov
-            # Feature 3: track every provider this run touches (shown in /subagents)
-            self.used_providers = [_prov]
-            # Model: an explicitly requested model (spawn arg / subagent
-            # slot) travels with the run; a pool-rotated start on another
-            # provider uses THAT provider's registered model — sending the
-            # main box's model id to a foreign endpoint 404s there.
-            _m_arg = self.model
-            if (_rr and not self._model_explicit
-                    and _prov != (Config.PROVIDER or "").strip()):
-                _m_arg = None
-            _api_base, _api_key, _model = resolve_runtime(_prov, _m_arg)
+            # Pool routing is claimed at SPAWN time (run_async/run) — see
+            # _resolve_pool_routing: the banner shows the real start
+            # provider+model and rapid spawns keep deterministic
+            # round-robin order. Direct _run_loop callers (no spawn) get
+            # a just-in-time resolution here.
+            self._resolve_pool_routing()
+            _prov = self.resolved_provider
+            _api_base, _api_key, _model = self._rt
             # TCP pre-flight: a dead local server (e.g. llama.cpp not running)
             # used to surface as a cryptic '<Errno 111> Connection refused'
             # after burning every retry. Fail fast with an actionable message.
@@ -11788,7 +11878,14 @@ class SubAgent:
                     if (cand and cand != _prov
                             and cand not in self.used_providers
                             and cand in PROVIDER_REGISTRY):
-                        _b2, _k2, _m2 = resolve_runtime(cand, self.model)
+                        # Same model rule as the initial routing: no
+                        # EXPLICIT model → the fallback's own registered
+                        # model (never the main box's model id).
+                        _m = getattr(self, "_eff_model", None)
+                        if (cand != (Config.PROVIDER or "").strip()
+                                and not getattr(self, "_model_explicit", False)):
+                            _m = None
+                        _b2, _k2, _m2 = resolve_runtime(cand, _m)
                         _ok2, _why2 = check_endpoint_reachable(_b2)
                         if _ok2:
                             viz.status(f"[{self.id}] provider {_prov} unreachable ({_why}) — "
@@ -11844,6 +11941,7 @@ class SubAgent:
                 # step line is this agent's divider, in its color.
                 _sa_color = subagent_color(self.id)
                 with stdout_lock:
+                    _close_open_stream_line()
                     print(f"  {_sa_color}[{self.id}] Step {self._step}/{self.max_steps}{RST}")
                 # Flex/priority-tier models legally queue >5 min before their
                 # first byte — a flat 300s cut them mid-task (timers audit
@@ -11922,7 +12020,16 @@ class SubAgent:
                                 _prov = _nxt
                                 self.resolved_provider = _prov
                                 self.used_providers.append(_prov)
-                                _api_base, _api_key, _model = resolve_runtime(_prov, self.model)
+                                # Effective model arg — NOT plain self.model:
+                                # a run without an EXPLICIT model must not
+                                # drag the main box's model id to a foreign
+                                # endpoint (404s there). Explicit spawn-arg
+                                # models travel with the run.
+                                _m = getattr(self, "_eff_model", None)
+                                if (_prov != (Config.PROVIDER or "").strip()
+                                        and not getattr(self, "_model_explicit", False)):
+                                    _m = None
+                                _api_base, _api_key, _model = resolve_runtime(_prov, _m)
                                 ai_retries = 0
                                 _sa_fail_t0 = None
                                 continue
@@ -12176,6 +12283,9 @@ class SubAgent:
         # the 1h reaper collects it afterwards.
         with _subagent_lock:
             _SUBAGENTS[self.id] = self
+        # Pool rotation + provider runtime resolved BEFORE the banner
+        # (same fix as run_async — truthful Model/Provider lines).
+        self._resolve_pool_routing()
         with stdout_lock:
             t = T()
             _sc = subagent_color(self.id)
@@ -12183,7 +12293,8 @@ class SubAgent:
             print(f"  {_sc}│{RST}  {t['bright']}Task:{RST} {self.task[:80]}")
             _rp = getattr(self, 'resolved_provider', None) or self.provider
             prov_info = f"  {t['dim']}Provider:{RST} {_rp}" if (_rp and _rp != Config.PROVIDER) else ""
-            print(f"  {_sc}│{RST}  {t['dim']}Model:{RST} {self.model[:40]}{prov_info}")
+            _bm = (getattr(self, '_rt', None) or (None, None, self.model))[2] or self.model
+            print(f"  {_sc}│{RST}  {t['dim']}Model:{RST} {str(_bm)[:40]}{prov_info}")
             print(f"  {_sc}╰{'─' * 50}{RST}")
         spin = SpinnerThread(f"subagent {self.id}")
         spin.start()
@@ -12236,6 +12347,10 @@ class SubAgent:
             finally:
                 _release_subagent_slot()
         self._slot_pending = True
+        # Resolve the pool rotation + provider runtime BEFORE the thread
+        # starts (banner truthfulness + deterministic round-robin order —
+        # see _resolve_pool_routing).
+        self._resolve_pool_routing()
         self._thread = threading.Thread(target=_gated, daemon=True)
         with _subagent_lock:
             _SUBAGENTS[self.id] = self
@@ -12248,7 +12363,12 @@ class SubAgent:
                 print(f"  {_sc}│{RST}  {t['bright']}Task:{RST} {self.task[:80]}")
                 _rp = getattr(self, 'resolved_provider', None) or self.provider
                 prov_info = f"  {t['dim']}Provider:{RST} {_rp}" if (_rp and _rp != Config.PROVIDER) else ""
-                print(f"  {_sc}│{RST}  {t['dim']}Model:{RST} {self.model[:40]}{prov_info}")
+                # The model the run will actually use (pool-rotated runs
+                # use the target provider's registered model — the old
+                # banner raced the routing and printed the main box's
+                # inherited model name for rotated workers).
+                _bm = (getattr(self, '_rt', None) or (None, None, self.model))[2] or self.model
+                print(f"  {_sc}│{RST}  {t['dim']}Model:{RST} {str(_bm)[:40]}{prov_info}")
                 print(f"  {_sc}╰{'─' * 50}{RST}")
         return self.id
 
@@ -13486,11 +13606,36 @@ def stream_response(resp, cancel_event=None, agent_id=None, messages=None, model
         if "\n" in display_buf or len(display_buf) >= 64 or now - last_flush >= 0.06:
             _flush_display(force=True)
 
-    def _flush_display(force=False):
+    def _flush_display(force=False, final=False):
         nonlocal display_buf, stream_color, agent_prefix_printed, last_flush, footer_released
         if not display_buf:
             return
-        if not force and "\n" not in display_buf and len(display_buf) < 64:
+        if not force and not final and "\n" not in display_buf and len(display_buf) < 64:
+            return
+        # Adaptive line buffering (live report 2026-12-21): with SEVERAL
+        # agents streaming at once, partial-line flushes let every other
+        # writer's line-close chop the stream into one-word fragments.
+        # In multi-agent mode write only COMPLETE lines — the partial
+        # tail stays in display_buf until its newline arrives (final=True
+        # — message end/cancel — always writes the tail). Single-stream
+        # keeps the live typing feel (char-granular flushes).
+        _multi = False
+        try:
+            with _subagent_lock:
+                _multi = any(not sa.done for sa in _SUBAGENTS.values())
+        except Exception:
+            _multi = False
+        if not _multi:
+            _multi = threading.current_thread().name != "MainThread"
+        if _multi and not final:
+            _cut = display_buf.rfind("\n")
+            if _cut == -1:
+                last_flush = time.monotonic()
+                return                  # no complete line yet — hold
+            _write, display_buf = display_buf[:_cut + 1], display_buf[_cut + 1:]
+        else:
+            _write = display_buf
+        if not _write:
             return
         if not footer_released:
             footer_released = True
@@ -13509,6 +13654,10 @@ def stream_response(resp, cancel_event=None, agent_id=None, messages=None, model
         color = t['dim'] if display_color == "reasoning" else (_agent_color or t['primary'])
         with stdout_lock:
             move_to_scroll_bottom()
+            # Another stream left a partial line open — close it so this
+            # message starts on its own line (line-granular interleave,
+            # never character mixing).
+            _close_open_stream_line()
             if not agent_prefix_printed:
                 if _agent_color:
                     # Subagent live view: same rich prefix shape, the
@@ -13522,9 +13671,15 @@ def stream_response(resp, cancel_event=None, agent_id=None, messages=None, model
             if stream_color != display_color:
                 sys.stdout.write(color)
                 stream_color = display_color
-            sys.stdout.write(display_buf)
+            sys.stdout.write(_write)
             sys.stdout.flush()
-        display_buf = ""
+            # Track the dangling partial line for the NEXT writer (stream
+            # line protection — see _close_open_stream_line). Inside the
+            # lock: no reader can see the write before the flag.
+            _STREAM_LINE_OPEN["open"] = not _write.endswith("\n")
+            _STREAM_LINE_OPEN["color"] = color if not _write.endswith("\n") else ""
+        if not _multi or final:
+            display_buf = ""
         last_flush = time.monotonic()
     
     with stdout_lock:
@@ -13546,7 +13701,7 @@ def stream_response(resp, cancel_event=None, agent_id=None, messages=None, model
                 chunk = json.loads(data)
                 _err = _api_error_text(chunk)
                 if _err:
-                    _flush_display(force=True)
+                    _flush_display(final=True)
                     with stdout_lock:
                         sys.stdout.write(RST + SHOW)
                     return _err
@@ -13631,14 +13786,14 @@ def stream_response(resp, cancel_event=None, agent_id=None, messages=None, model
                 if inj is _INTERJECTION_CANCEL or agent_cancel_requested(cancel_event):
                     request_agent_cancel(cancel_event=cancel_event)
                     _queue_display(_filter_visible_content("", final=True), "content")
-                    _flush_display(force=True)
+                    _flush_display(final=True)
                     with stdout_lock:
                         sys.stdout.write(RST + SHOW)
                     return AGENT_CANCELLED_RESPONSE
             elif agent_cancel_requested(cancel_event):
                 request_agent_cancel(cancel_event=cancel_event)
                 _queue_display(_filter_visible_content("", final=True), "content")
-                _flush_display(force=True)
+                _flush_display(final=True)
                 with stdout_lock:
                     sys.stdout.write(RST + SHOW)
                 return AGENT_CANCELLED_RESPONSE
@@ -13648,7 +13803,7 @@ def stream_response(resp, cancel_event=None, agent_id=None, messages=None, model
         
         if agent_cancel_requested(cancel_event):
             _queue_display(_filter_visible_content("", final=True), "content")
-            _flush_display(force=True)
+            _flush_display(final=True)
             with stdout_lock:
                 sys.stdout.write(RST + SHOW)
             return AGENT_CANCELLED_RESPONSE
@@ -13670,13 +13825,13 @@ def stream_response(resp, cancel_event=None, agent_id=None, messages=None, model
         # single character of actual content. Signal the caller so it can
         # retry with a scaled-up budget instead of reporting 'no response'.
         if not full.strip() and reasoning_seen and finish_reason == 'length':
-            _flush_display(force=True)
+            _flush_display(final=True)
             with stdout_lock:
                 sys.stdout.write(RST + SHOW)
             return RESPONSE_BUDGET_EXHAUSTED
 
         _queue_display(_filter_visible_content("", final=True), "content")
-        _flush_display(force=True)
+        _flush_display(final=True)
         with stdout_lock:
             sys.stdout.write(RST + SHOW)
         # Per-turn metrics (Bug 5): speed = first token → end of stream;
@@ -13700,7 +13855,7 @@ def stream_response(resp, cancel_event=None, agent_id=None, messages=None, model
     except Exception:
         try:
             _queue_display(_filter_visible_content("", final=True), "content")
-            _flush_display(force=True)
+            _flush_display(final=True)
             with stdout_lock:
                 sys.stdout.write(RST + SHOW)
         except Exception:
@@ -15158,7 +15313,7 @@ def main():
     _check_stale_pyc()
 
     if args.version:
-        print("Prism32 v7.9.7 — MegaDyne Systems")
+        print("Prism32 v7.9.11 — MegaDyne Systems")
         sys.exit(0)
 
     # Auto-load saved config, then CLI args override
@@ -15424,6 +15579,8 @@ def main():
 
         # Echo user message in the scroll region when the footer is active.
         move_to_scroll_bottom()
+        with stdout_lock:
+            _close_open_stream_line()
         print(f" {t['primary']}You:{RST} {user_input}")
 
         if cmd in ("quit", "exit", "q"):
@@ -15469,7 +15626,7 @@ def main():
 
         if cmd == 'version':
             box("VERSION", "\n".join([
-                f"{t['bright']}Prism32 v7.9.7 — MegaDyne Systems{RST}",
+                f"{t['bright']}Prism32 v7.9.11 — MegaDyne Systems{RST}",
                 f"Python {sys.version.split()[0]} on {platform.system()} {platform.release()} ({platform.machine()})",
                 f"{t['dim']}Runtime dir: {_PRISM32_HOME}{RST}",
                 f"{t['dim']}Config: {os.path.join(_PRISM32_HOME, 'config.json')}{RST}",
@@ -16870,17 +17027,24 @@ def main():
             continue
 
         if cmd == 'subagents':
+            # Snapshot under the lock, format/print OUTSIDE (deadlock
+            # fix, live report 2026-12-21 — see the agent-command
+            # /subagents handler for the full story).
             with _subagent_lock:
                 if not _SUBAGENTS:
-                    print("  No subagents.")
+                    empty = True
                 else:
-                    lines = []
-                    for sid, sa in list(_SUBAGENTS.items()):
-                        lines.append(f"  {sa.status_str()}")
-                    box("SUBAGENTS", "\n".join(lines), "primary" if any(not s.done for s in list(_SUBAGENTS.values())) else "bright")
-                    # NOTE: records persist for re-reads; the 1h GC in
-                    # _cleanup_subagents reaps the registry (results live
-                    # on in quantum as subagent_<id>_result).
+                    empty = False
+                    items = list(_SUBAGENTS.items())
+                    any_running = any(not s.done for _, s in items)
+            if empty:
+                print("  No subagents.")
+            else:
+                lines = [f"  {sa.status_str()}" for _sid, sa in items]
+                box("SUBAGENTS", "\n".join(lines), "primary" if any_running else "bright")
+                # NOTE: records persist for re-reads; the 1h GC in
+                # _cleanup_subagents reaps the registry (results live
+                # on in quantum as subagent_<id>_result).
             print()
             continue
 
@@ -17210,456 +17374,482 @@ def main():
         pending_notice_given = False  # one bg-work hold-open nudge per turn
         nudge_marks = []  # marked announce/nudge exchanges added this turn
 
-        for iteration in range(max_iter):
-            # Swarm pause (Ctrl+P): hold between steps, keep the interjection
-            # reader live so the operator can message the captain while frozen.
-            _pause_gate(is_main=True)
-            # Bugsweep A3: Escape during the pause used to be swallowed —
-            # run_cancelable_blocking clears the sticky flag on its next
-            # entry, and the loop proceeded straight into another model
-            # call with the cancel lost (docstring promises cancel beats
-            # pause). Honor it here.
-            if agent_cancel_requested():
-                clear_agent_cancel()
-                box("STOPPED", "Agent stopped by Escape (while paused)", "warn")
-                break
-            # A message typed while paused (or during the pause gate) goes to
-            # the captain now, before the next model call.
-            if _INTERJECTION_RESULT is not None:
-                inj = _INTERJECTION_RESULT
-                _INTERJECTION_RESULT = None
-                history.append({"role": "user", "content": inj})
-                move_to_scroll_bottom()
-                print(f" {T()['primary']}You:{RST} {inj}")
-            _ctx = context_pct(history)
-            if _ctx >= 75:
-                viz.status(f"Context at {_ctx}% — compressing with intelligent summary", "warning")
-                history[:] = trim_history(history, Config.resolve_context_window())
-            # Prefill economy: large-window models idle far below 75% while
-            # still re-billing 100K+ tokens every call — compact on the
-            # absolute threshold (objective + user requests preserved).
-            _auto_compact_if_expensive(history)
-            # Deliver subagent completion notices: while commands ran (or
-            # a /wait blocked) spawned subagents may have finished. Without
-            # this the main agent had to poll /subagents (forensics 2026-11:
-            # 84 failed `sleep 480; /subagents` polls, ~11h dead time).
-            _evs, _MAIN_EVENT_CURSOR[0] = _drain_agent_events(_MAIN_EVENT_CURSOR[0])
-            if _evs:
-                _ev_txt = _format_agent_events(_evs)
-                history.append({"role": "user", "content": _ev_txt})
-                viz.status("; ".join(f"{e['id']} {'done' if e['ok'] else 'failed'}" for e in _evs),
-                           "info" if all(e['ok'] for e in _evs) else "warning")
-            spin = None
-            try:
-                if Config.STREAM:
-                    if not _footer_reserved:
-                        set_scroll_region()
-                    _footer_animate_start(state="streaming", history=history)
+        # Bug fix (live report 2026-12-21, v7.9.11): keystrokes echoed
+        # as literal ^[[C/^[[D junk while the agent's synchronous command
+        # batch ran (/spawn banners, /subagents, /collect...) — the
+        # interjection reader was only owned during streaming
+        # (stream_response) and inside run_cmd's subprocess poll, leaving
+        # cooked-mode ECHO windows between them. An arrow pressed there
+        # was echoed by the kernel (ECHOCTL caret junk on screen) and
+        # never reached a handler. Own the reader for the WHOLE agent
+        # turn so every phase — streaming, plugin commands, subprocess
+        # polls, backoff parks — runs under one raw-mode reader.
+        _turn_reader_owned = False
+        if _can_cancel_foreground_input() and not _INTERJECTION_ACTIVE:
+            _interjection_start()
+            _turn_reader_owned = True
+        try:
+            for iteration in range(max_iter):
+                # Swarm pause (Ctrl+P): hold between steps, keep the interjection
+                # reader live so the operator can message the captain while frozen.
+                _pause_gate(is_main=True)
+                # Bugsweep A3: Escape during the pause used to be swallowed —
+                # run_cancelable_blocking clears the sticky flag on its next
+                # entry, and the loop proceeded straight into another model
+                # call with the cancel lost (docstring promises cancel beats
+                # pause). Honor it here.
+                if agent_cancel_requested():
+                    clear_agent_cancel()
+                    box("STOPPED", "Agent stopped by Escape (while paused)", "warn")
+                    break
+                # A message typed while paused (or during the pause gate) goes to
+                # the captain now, before the next model call.
+                if _INTERJECTION_RESULT is not None:
+                    inj = _INTERJECTION_RESULT
+                    _INTERJECTION_RESULT = None
+                    history.append({"role": "user", "content": inj})
                     move_to_scroll_bottom()
-                    _interjection_start()
-                    resp = ask_ai(history)
-                    print()
-                    # Token-speed / context metrics at the bottom of the
-                    # streamed message (distinct dim line, Bug 5).
-                    _print_pending_turn_metrics(expect_agent="main")
-                else:
-                    if not _footer_reserved:
-                        set_scroll_region()
-                    resp = ask_ai_cancelable(history, history=history)
-                    release_footer_for_output()
-            except KeyboardInterrupt:
-                resp = None
-            finally:
-                if spin is not None:
-                    spin.stop()
-                    release_footer_for_output()
-                _footer_animate_stop()
-                _interjection_stop()
+                    with stdout_lock:
+                        _close_open_stream_line()
+                    print(f" {T()['primary']}You:{RST} {inj}")
+                _ctx = context_pct(history)
+                if _ctx >= 75:
+                    viz.status(f"Context at {_ctx}% — compressing with intelligent summary", "warning")
+                    history[:] = trim_history(history, Config.resolve_context_window())
+                # Prefill economy: large-window models idle far below 75% while
+                # still re-billing 100K+ tokens every call — compact on the
+                # absolute threshold (objective + user requests preserved).
+                _auto_compact_if_expensive(history)
+                # Deliver subagent completion notices: while commands ran (or
+                # a /wait blocked) spawned subagents may have finished. Without
+                # this the main agent had to poll /subagents (forensics 2026-11:
+                # 84 failed `sleep 480; /subagents` polls, ~11h dead time).
+                _evs, _MAIN_EVENT_CURSOR[0] = _drain_agent_events(_MAIN_EVENT_CURSOR[0])
+                if _evs:
+                    _ev_txt = _format_agent_events(_evs)
+                    history.append({"role": "user", "content": _ev_txt})
+                    viz.status("; ".join(f"{e['id']} {'done' if e['ok'] else 'failed'}" for e in _evs),
+                               "info" if all(e['ok'] for e in _evs) else "warning")
+                spin = None
+                try:
+                    if Config.STREAM:
+                        if not _footer_reserved:
+                            set_scroll_region()
+                        _footer_animate_start(state="streaming", history=history)
+                        move_to_scroll_bottom()
+                        _interjection_start()
+                        resp = ask_ai(history)
+                        print()
+                        # Token-speed / context metrics at the bottom of the
+                        # streamed message (distinct dim line, Bug 5).
+                        _print_pending_turn_metrics(expect_agent="main")
+                    else:
+                        if not _footer_reserved:
+                            set_scroll_region()
+                        resp = ask_ai_cancelable(history, history=history)
+                        release_footer_for_output()
+                except KeyboardInterrupt:
+                    resp = None
+                finally:
+                    if spin is not None:
+                        spin.stop()
+                        release_footer_for_output()
+                    _footer_animate_stop()
+                    _interjection_stop()
 
-            # Handle interjection (user typed while AI was streaming)
-            if _INTERJECTION_RESULT is not None:
-                inj = _INTERJECTION_RESULT
-                _INTERJECTION_RESULT = None
-                clear_agent_cancel()
-                if resp:
-                    history.append({"role": "assistant", "content": resp + "\n\n[assistant response interrupted by user interjection]"})
-                    _update_latest_turn(resp)
-                history.append({"role": "user", "content": inj})
-                move_to_scroll_bottom()
-                print(f" {T()['primary']}You:{RST} {inj}")
-                save_current_session(history, cmd_log)
-                continue
-            if resp == AGENT_CANCELLED_RESPONSE or agent_cancel_requested():
-                msg = agent_cancel_message()
-                clear_agent_cancel()
-                box("STOPPED", msg, "warn")
-                break
-            if resp is None:
-                break
-            # Transient failures auto-retry: the harness keeps the session
-            # alive and resends it with backoff instead of dropping back to
-            # the operator prompt mid-task (the old behavior needed a
-            # manual nudge after every API hiccup). Escape still cancels
-            # during the wait; auth/budget failures still break (operator
-            # action required, resending cannot fix them).
-            _fail = _ai_failure_kind(resp)
-            if _fail is not None:
-                if _fail in ('retry', 'empty'):
-                    ai_retries += 1
-                    if _prov_fail_t0 is None:
-                        _prov_fail_t0 = time.time()
-                    # Issue 5: with fallback providers configured, cap the
-                    # retry time on ONE dead endpoint (~_FAILOVER_PROVIDER_BUDGET)
-                    # and rotate to the next fallback — never retry/park for
-                    # 30 minutes on a corpse while alternates sit idle.
-                    _fb = _fallback_chain(Config.PROVIDER)
-                    _next_delay = (min(60, 5 * (2 ** (ai_retries - 1)))
-                                   if ai_retries <= _AI_AUTO_RETRIES else 60)
-                    if _fb and (ai_retries > _AI_AUTO_RETRIES
-                                or (time.time() - _prov_fail_t0 + _next_delay
-                                    > _FAILOVER_PROVIDER_BUDGET)):
-                        _dead = Config.PROVIDER
-                        _nxt = _fb[0]
-                        _failover_tried.append(_dead)
-                        viz.status(f"{_dead} still failing after "
-                                   f"{int(time.time() - _prov_fail_t0)}s — failing over "
-                                   f"to fallback {_nxt}", "warning")
-                        _switch_main_provider(_nxt)
-                        ai_retries = 0
-                        _prov_fail_t0 = None
-                        continue
-                    if ai_retries <= _AI_AUTO_RETRIES:
-                        _delay = _next_delay
-                        _summary = ("No response from AI" if _fail == 'empty'
-                                    else (resp or '').splitlines()[0][:90])
-                        viz.status(f"{_summary} — resending in {_delay}s "
-                                   f"(auto-retry {ai_retries}/{_AI_AUTO_RETRIES})", "warning")
-                        # Key reader stays live through the backoff
-                        # (Left/Right flips session panels, Escape cancels).
-                        _interruptible_sleep(_delay)
-                        if not agent_cancel_requested():
-                            continue  # resend — history/session intact
-                        # Cancelled during the backoff: end the turn cleanly.
-                        clear_agent_cancel()
-                        box("STOPPED", "Agent stopped by Escape (during retry backoff)", "warn")
-                        break
-                    if _fail == 'retry':
-                        if _failover_tried:
-                            # Every configured fallback is burned too — end the
-                            # turn now (no 30-minute park when fallbacks exist).
-                            box("AI ERROR", (resp or "No response from AI") +
-                                "\nAll fallback providers failed — turn ended. "
-                                "Your session is intact; send any message to resume.", "err")
-                            break
-                        # Transient provider failure (5xx/429/network) that
-                        # outlasted the ~4-minute ladder: ENDING THE TURN here
-                        # abandoned real work mid-task (timers audit 2026-11).
-                        # Extended park: keep retrying every 60s for up to 30
-                        # minutes, cancel-aware, visible — work continues when
-                        # the provider recovers. ONLY when no fallbacks are
-                        # configured (with fallbacks set the rotation above
-                        # fails over instead of parking).
-                        _park_end = time.time() + 1800
-                        _park_n = 0
-                        _recovered = False
-                        while time.time() < _park_end:
-                            if agent_cancel_requested():
-                                break
-                            _park_n += 1
-                            viz.status(f"Provider still failing — extended retry every 60s "
-                                       f"({_park_n}, ~{int((_park_end - time.time())/60)}min left; "
-                                       "Escape to stop)", "warning")
-                            # Key reader live through the park wait too —
-                            # the status line promises 'Escape to stop'.
-                            _interruptible_sleep(60)
-                            if agent_cancel_requested():
-                                break
-                            resp = ask_ai_cancelable(history, history=history)
-                            if resp == AGENT_CANCELLED_RESPONSE or agent_cancel_requested():
-                                break
-                            _fail2 = _ai_failure_kind(resp)
-                            if _fail2 is None:
-                                _recovered = True
-                                break
-                            if _fail2 in ('auth', 'budget'):
-                                break
-                        if _recovered:
-                            # Process the recovered response (no extra call)
-                            _fail = None
-                            ai_retries = 0
-                        else:
-                            if resp == AGENT_CANCELLED_RESPONSE or agent_cancel_requested():
-                                clear_agent_cancel()
-                                box("STOPPED", "Agent stopped by Escape (during provider retry)", "warn")
-                                break
-                            box("AI ERROR", (resp or "No response from AI") +
-                                "\nProvider failed for 30+ minutes — turn ended. "
-                                "Your session is intact; send any message to resume.", "err")
-                            break
+                # Handle interjection (user typed while AI was streaming)
+                if _INTERJECTION_RESULT is not None:
+                    inj = _INTERJECTION_RESULT
+                    _INTERJECTION_RESULT = None
+                    clear_agent_cancel()
+                    if resp:
+                        history.append({"role": "assistant", "content": resp + "\n\n[assistant response interrupted by user interjection]"})
+                        _update_latest_turn(resp)
+                    history.append({"role": "user", "content": inj})
+                    move_to_scroll_bottom()
+                    with stdout_lock:
+                        _close_open_stream_line()
+                    print(f" {T()['primary']}You:{RST} {inj}")
+                    save_current_session(history, cmd_log)
+                    continue
+                if resp == AGENT_CANCELLED_RESPONSE or agent_cancel_requested():
+                    msg = agent_cancel_message()
+                    clear_agent_cancel()
+                    box("STOPPED", msg, "warn")
+                    break
+                if resp is None:
+                    break
+                # Transient failures auto-retry: the harness keeps the session
+                # alive and resends it with backoff instead of dropping back to
+                # the operator prompt mid-task (the old behavior needed a
+                # manual nudge after every API hiccup). Escape still cancels
+                # during the wait; auth/budget failures still break (operator
+                # action required, resending cannot fix them).
+                _fail = _ai_failure_kind(resp)
                 if _fail is not None:
-                    box("AI ERROR", resp or "No response from AI", "err")
-                    if _fail == 'auth':
-                        print(f"  {T()['dim']}Tip: /provider key <name> <key> sets it — or pick models/providers with /model{RST}")
-                    elif _fail == 'empty':
-                        print(f"\n  {T()['warn']}No response from AI — press Enter to retry or type /quit to exit{RST}\n")
-                    break
-
-            # Success ends the per-provider failure episode (Issue 5): the
-            # next failure gets a fresh retry budget instead of inheriting
-            # the counter (and failing over instantly) from earlier hiccups.
-            ai_retries = 0
-            _prov_fail_t0 = None
-
-            resp, asked = handle_ask_blocks(resp, history, return_asked=True)
-            commands = extract_blocks(resp, 'execute')
-            clean = clean_response(resp)
-            was_healed = False
-
-            # Heal non-standard tool-call formats if no execute blocks found
-            if not commands and not asked:
-                resp, was_healed = heal_response(resp)
-                if was_healed:
-                    commands = extract_blocks(resp, 'execute')
-                    clean = clean_response(resp)
-                    viz.status("Tool call format healed to execute blocks", "info")
-
-            if asked:
-                if clean and not Config.STREAM:
-                    t3 = T()
-                    print(f" {t3['primary']}<{Config.AGENT_NAME}>:{RST} {clean}")
-                if resp.strip():
-                    history.append({"role": "assistant", "content": resp})
-                    _update_latest_turn(resp)   # Feature 4: latest turn → quantum
-                save_current_session(history, cmd_log)
-                # Cap consecutive UNANSWERED asks: with stdin at EOF every
-                # answer comes back empty and the model re-asks forever
-                # (unbounded API loop). A human actually answering 5+ legit
-                # questions must NOT hit this (timers audit 2026-11) — only
-                # rounds where every answer came back empty count.
-                if _LAST_ASK_ALL_EMPTY:
-                    asks += 1
-                    if asks > 4:
-                        box("AI KEEPS ASKING",
-                            "The AI asked 4 questions in a row without receiving an answer "
-                            "(stdin may be closed). Ending this turn. Re-send your request "
-                            "or answer the questions in a normal interactive session.", "warn")
-                        break
-                continue
-
-            if commands:
-                asks = 0
-                nudges = 0
-                # Compliance achieved: purge the failed announce/nudge exchanges
-                # so future turns aren't contaminated by the model's own
-                # announcements (in-context style matching).
-                if nudge_marks:
-                    _purge_nudge_marks(history, nudge_marks)
-                    nudge_marks = []
-                if clean and iteration == 0 and not Config.STREAM:
-                    box("AI ANALYSIS", clean, "accent")
-                    _print_pending_turn_metrics(expect_agent="main")
-                if resp.strip():
-                    history.append({"role": "assistant", "content": resp})
-                    _update_latest_turn(resp)   # Feature 4: latest turn → quantum
-
-                command_cancelled = False
-                loop_guard_tripped = False
-                _expanded = []
-                for c in commands:
-                    _expanded.extend(_split_plugin_block(c))
-                if not _expanded:
-                    # Whitespace-only blocks must not leave the history
-                    # ending on an assistant turn (audit 2026-11: some
-                    # OpenAI-compatible servers reject that sequence).
-                    history.append({"role": "user", "content": "Your execute block was empty. Emit a non-empty ```execute block or give your final answer."})
-                    continue
-                for c in _expanded:
-                    c = c.strip()
-                    # Loop guard (degenerate repeats) + shell-wrap hint.
-                    # Fast trip = SECOND occurrence of an EXACT cmd+result
-                    # loop (first occurrence only warned); the raised
-                    # STOP_AT backstop covers digit-variant repeats.
-                    _rc = _MAIN_REPEAT_GUARD.note(c)
-                    if _MAIN_REPEAT_GUARD.second_occurrence(c) or _rc >= _RepeatGuard.STOP_AT:
-                        _c0 = c.split()[0].lstrip('/').lower() if c.split() else ''
-                        if _c0 == 'wait' and _pending_work_running():
-                            # The model is waiting on REAL work — ending the
-                            # turn here would orphan running subagents (live
-                            # incident 2026-11-15: loop guard killed the turn,
-                            # 5 subagents finished into a dead conversation,
-                            # operator stared at an idle prompt for a day).
-                            # Convert to ONE indefinite blocking wait instead.
-                            viz.status("Loop guard on /wait — converting to indefinite wait", "warning")
-                            history.append({"role": "user", "content":
-                                "LOOP GUARD: you have re-issued /wait "
-                                f"{_rc} times. It has been converted to a single INDEFINITE wait — "
-                                "blocking until all subagents and background jobs finish (Escape "
-                                "cancels). Do not issue /wait again; every result is delivered to "
-                                "you automatically on completion."})
-                            _wr = _wait_for_work("--timeout 0")
-                            history.append({"role": "user", "content":
-                                           f"Executed: /wait (indefinite)\nResult:\n{_cap_result_for_model(_wr)}"})
+                    if _fail in ('retry', 'empty'):
+                        ai_retries += 1
+                        if _prov_fail_t0 is None:
+                            _prov_fail_t0 = time.time()
+                        # Issue 5: with fallback providers configured, cap the
+                        # retry time on ONE dead endpoint (~_FAILOVER_PROVIDER_BUDGET)
+                        # and rotate to the next fallback — never retry/park for
+                        # 30 minutes on a corpse while alternates sit idle.
+                        _fb = _fallback_chain(Config.PROVIDER)
+                        _next_delay = (min(60, 5 * (2 ** (ai_retries - 1)))
+                                       if ai_retries <= _AI_AUTO_RETRIES else 60)
+                        if _fb and (ai_retries > _AI_AUTO_RETRIES
+                                    or (time.time() - _prov_fail_t0 + _next_delay
+                                        > _FAILOVER_PROVIDER_BUDGET)):
+                            _dead = Config.PROVIDER
+                            _nxt = _fb[0]
+                            _failover_tried.append(_dead)
+                            viz.status(f"{_dead} still failing after "
+                                       f"{int(time.time() - _prov_fail_t0)}s — failing over "
+                                       f"to fallback {_nxt}", "warning")
+                            _switch_main_provider(_nxt)
+                            ai_retries = 0
+                            _prov_fail_t0 = None
                             continue
-                        history.append({"role": "user", "content":
-                            "LOOP GUARD: this exact command will not run again "
-                            f"(second occurrence — {_rc} identical runs, same output). "
-                            "Continue the task with a DIFFERENT command, or summarize your "
-                            "current status and results."})
-                        loop_guard_tripped = True
-                        break
-                    viz.tool_call("execute", c)
-                    # Guarded: a plugin handler exception used to propagate
-                    # out of main() via _try_plugin_cmd → dispatch_capture;
-                    # report it as a failed command instead and keep the
-                    # agent loop alive.
-                    _pc_name = c.split()[0].lstrip('/').lower() if c.split() else c
-                    try:
-                        plugin_result = _try_plugin_cmd(c, history=history, who='main')
-                    except (KeyboardInterrupt, SystemExit):
-                        raise
-                    except Exception as e:
-                        viz.status(f"Plugin {_pc_name} error: {e}", "error")
-                        plugin_result = f"Plugin {_pc_name} error: {e}"
-                    if plugin_result is not None:
-                        result = plugin_result.strip()
-                    else:
-                        result = run_cmd(c)
-                        result = _shell_wrap_hint(result, c)
-                    # Changing output on an identical command = progress,
-                    # not a loop — resets the repeat counter.
-                    _MAIN_REPEAT_GUARD.observe(c, _result_digest(result))
-                    command_cancelled = agent_cancel_requested() or (result or "").startswith("[CANCELLED]")
-                    success = _cmd_succeeded(result)
-                    viz.tool_result(success, result[:100])
-                    cmd_result(c, result, success)
-                    cmd_log.append(("ai", c))
-
-                    exec_msg = f"Executed: {c}\nResult:\n{_cap_result_for_model(result)}"
-                    continuation = "Command output above. Continue with your task or give final answer."
-                    if _MAIN_REPEAT_GUARD.first_occurrence():
-                        # First occurrence of an exact cmd+result loop:
-                        # WARN (the second occurrence is refused above).
-                        continuation = ("LOOP GUARD WARNING (first occurrence): this exact command "
-                                        "just produced the exact same result again. Do NOT repeat it — "
-                                        "continue with a DIFFERENT command or give your final answer.")
-                    elif _rc >= _RepeatGuard.NUDGE_AT:
-                        # Soft pressure for normalized (digit-variant)
-                        # repeats, well below the STOP_AT backstop.
-                        continuation = (f"Command succeeded={success}. You have run this IDENTICAL "
-                                        f"command {_rc} times with the same output — do NOT repeat it "
-                                        "again. Continue with a different command or give your final answer.")
-                    if was_healed:
-                        continuation += "\n\nNOTE: Use ```execute blocks for commands. Do not use native tool-call format."
-                    if exec_msg.strip():
-                        history.append({"role": "user", "content": f"{exec_msg}\n\n{continuation}"})
-                    else:
-                        history.append({"role": "user", "content": continuation})
-                    if command_cancelled:
-                        if _INTERJECTION_RESULT is not None:
-                            inj = _INTERJECTION_RESULT
-                            _INTERJECTION_RESULT = None
+                        if ai_retries <= _AI_AUTO_RETRIES:
+                            _delay = _next_delay
+                            _summary = ("No response from AI" if _fail == 'empty'
+                                        else (resp or '').splitlines()[0][:90])
+                            viz.status(f"{_summary} — resending in {_delay}s "
+                                       f"(auto-retry {ai_retries}/{_AI_AUTO_RETRIES})", "warning")
+                            # Key reader stays live through the backoff
+                            # (Left/Right flips session panels, Escape cancels).
+                            _interruptible_sleep(_delay)
+                            if not agent_cancel_requested():
+                                continue  # resend — history/session intact
+                            # Cancelled during the backoff: end the turn cleanly.
                             clear_agent_cancel()
-                            # Issue 2: the typed message RESUMES the
-                            # Escape-stopped subagents (riding along as the
-                            # steering note) instead of only queueing into
-                            # history while the swarm stays dead.
-                            _resumed = resume_stopped_subagents(inj)
-                            if _resumed:
-                                viz.status("SWARM RESUMED — stopped subagent(s) "
-                                           + ", ".join(_resumed)
-                                           + " continue where they left off", "success")
-                            history.append({"role": "user", "content": inj})
-                            move_to_scroll_bottom()
-                            print(f" {T()['primary']}You:{RST} {inj}")
-                            save_current_session(history, cmd_log)
+                            box("STOPPED", "Agent stopped by Escape (during retry backoff)", "warn")
                             break
-                        msg = agent_cancel_message()
-                        clear_agent_cancel()
-                        box("STOPPED", msg, "warn")
+                        if _fail == 'retry':
+                            if _failover_tried:
+                                # Every configured fallback is burned too — end the
+                                # turn now (no 30-minute park when fallbacks exist).
+                                box("AI ERROR", (resp or "No response from AI") +
+                                    "\nAll fallback providers failed — turn ended. "
+                                    "Your session is intact; send any message to resume.", "err")
+                                break
+                            # Transient provider failure (5xx/429/network) that
+                            # outlasted the ~4-minute ladder: ENDING THE TURN here
+                            # abandoned real work mid-task (timers audit 2026-11).
+                            # Extended park: keep retrying every 60s for up to 30
+                            # minutes, cancel-aware, visible — work continues when
+                            # the provider recovers. ONLY when no fallbacks are
+                            # configured (with fallbacks set the rotation above
+                            # fails over instead of parking).
+                            _park_end = time.time() + 1800
+                            _park_n = 0
+                            _recovered = False
+                            while time.time() < _park_end:
+                                if agent_cancel_requested():
+                                    break
+                                _park_n += 1
+                                viz.status(f"Provider still failing — extended retry every 60s "
+                                           f"({_park_n}, ~{int((_park_end - time.time())/60)}min left; "
+                                           "Escape to stop)", "warning")
+                                # Key reader live through the park wait too —
+                                # the status line promises 'Escape to stop'.
+                                _interruptible_sleep(60)
+                                if agent_cancel_requested():
+                                    break
+                                resp = ask_ai_cancelable(history, history=history)
+                                if resp == AGENT_CANCELLED_RESPONSE or agent_cancel_requested():
+                                    break
+                                _fail2 = _ai_failure_kind(resp)
+                                if _fail2 is None:
+                                    _recovered = True
+                                    break
+                                if _fail2 in ('auth', 'budget'):
+                                    break
+                            if _recovered:
+                                # Process the recovered response (no extra call)
+                                _fail = None
+                                ai_retries = 0
+                            else:
+                                if resp == AGENT_CANCELLED_RESPONSE or agent_cancel_requested():
+                                    clear_agent_cancel()
+                                    box("STOPPED", "Agent stopped by Escape (during provider retry)", "warn")
+                                    break
+                                box("AI ERROR", (resp or "No response from AI") +
+                                    "\nProvider failed for 30+ minutes — turn ended. "
+                                    "Your session is intact; send any message to resume.", "err")
+                                break
+                    if _fail is not None:
+                        box("AI ERROR", resp or "No response from AI", "err")
+                        if _fail == 'auth':
+                            print(f"  {T()['dim']}Tip: /provider key <name> <key> sets it — or pick models/providers with /model{RST}")
+                        elif _fail == 'empty':
+                            print(f"\n  {T()['warn']}No response from AI — press Enter to retry or type /quit to exit{RST}\n")
                         break
-                if command_cancelled:
-                    break
-                if loop_guard_tripped:
-                    # End the TURN, not just the command batch — the old
-                    # break only exited the inner loop, so the model kept
-                    # re-emitting the guarded command and burning API
-                    # calls for up to 9999 more iterations (audit finding).
-                    viz.status("Loop guard tripped — ending turn", "error")
-                    break
-            else:
-                if not clean:
-                    box("AI ERROR", "Empty response", "err")
-                    break
-                # Announced-action-without-execution: some models say
-                # "Let me verify the files..." / "...and commit the fix:" then
-                # stop with no execute block. Nudge the agent to actually emit
-                # the block instead of silently ending the turn (max 3 per
-                # user turn).
-                truncated_block = _unclosed_command_fence(resp)
-                if truncated_block or looks_like_announcement(clean):
-                    if nudges < 4:
-                        nudges += 1
-                        if truncated_block:
-                            viz.status("Response truncated mid-block — asking the agent to re-emit it", "info")
-                            nudge_text = ("Your last response ended with an UNCLOSED ```execute block — it was cut off "
-                                          "(likely at the max response length). Re-emit the complete ```execute block now, "
-                                          "continuing exactly where you left off. Keep commands short enough to finish.")
-                        elif nudges == 1:
-                            viz.status("Agent announced actions without an execute block — nudging it to act", "info")
-                            nudge_text = "You said you would take action, but you did not emit any ```execute block. If a command is needed, emit the actual ```execute block NOW in your response — act, don't announce. Otherwise give your final answer directly."
-                        else:
-                            viz.status(f"Agent announced again without a block (nudge {nudges}/4) — escalating", "warning")
-                            nudge_text = ("STOP ANNOUNCING. You have described what you will do "
-                                          f"{nudges} times without emitting a single ```execute block. "
-                                          "Your ENTIRE next response must be exactly one ```execute block — "
-                                          "no preamble, no explanation, no plan, no announcement. Copy this shape:\n\n"
-                                          "```execute\n<the first command you keep describing>\n```\n\n"
-                                          "Begin with the very first action you announced. The block ONLY.")
-                        if resp.strip():
-                            _m = {"role": "assistant", "content": resp}
-                            history.append(_m)
-                            nudge_marks.append(_m)
-                        _n = {"role": "user", "content": nudge_text}
-                        history.append(_n)
-                        nudge_marks.append(_n)
+
+                # Success ends the per-provider failure episode (Issue 5): the
+                # next failure gets a fresh retry budget instead of inheriting
+                # the counter (and failing over instantly) from earlier hiccups.
+                ai_retries = 0
+                _prov_fail_t0 = None
+
+                resp, asked = handle_ask_blocks(resp, history, return_asked=True)
+                commands = extract_blocks(resp, 'execute')
+                clean = clean_response(resp)
+                was_healed = False
+
+                # Heal non-standard tool-call formats if no execute blocks found
+                if not commands and not asked:
+                    resp, was_healed = heal_response(resp)
+                    if was_healed:
+                        commands = extract_blocks(resp, 'execute')
+                        clean = clean_response(resp)
+                        viz.status("Tool call format healed to execute blocks", "info")
+
+                if asked:
+                    if clean and not Config.STREAM:
+                        t3 = T()
+                        print(f" {t3['primary']}<{Config.AGENT_NAME}>:{RST} {clean}")
+                    if resp.strip():
+                        history.append({"role": "assistant", "content": resp})
+                        _update_latest_turn(resp)   # Feature 4: latest turn → quantum
+                    save_current_session(history, cmd_log)
+                    # Cap consecutive UNANSWERED asks: with stdin at EOF every
+                    # answer comes back empty and the model re-asks forever
+                    # (unbounded API loop). A human actually answering 5+ legit
+                    # questions must NOT hit this (timers audit 2026-11) — only
+                    # rounds where every answer came back empty count.
+                    if _LAST_ASK_ALL_EMPTY:
+                        asks += 1
+                        if asks > 4:
+                            box("AI KEEPS ASKING",
+                                "The AI asked 4 questions in a row without receiving an answer "
+                                "(stdin may be closed). Ending this turn. Re-send your request "
+                                "or answer the questions in a normal interactive session.", "warn")
+                            break
+                    continue
+
+                if commands:
+                    asks = 0
+                    nudges = 0
+                    # Compliance achieved: purge the failed announce/nudge exchanges
+                    # so future turns aren't contaminated by the model's own
+                    # announcements (in-context style matching).
+                    if nudge_marks:
+                        _purge_nudge_marks(history, nudge_marks)
+                        nudge_marks = []
+                    if clean and iteration == 0 and not Config.STREAM:
+                        box("AI ANALYSIS", clean, "accent")
+                        _print_pending_turn_metrics(expect_agent="main")
+                    if resp.strip():
+                        history.append({"role": "assistant", "content": resp})
+                        _update_latest_turn(resp)   # Feature 4: latest turn → quantum
+
+                    command_cancelled = False
+                    loop_guard_tripped = False
+                    _expanded = []
+                    for c in commands:
+                        _expanded.extend(_split_plugin_block(c))
+                    if not _expanded:
+                        # Whitespace-only blocks must not leave the history
+                        # ending on an assistant turn (audit 2026-11: some
+                        # OpenAI-compatible servers reject that sequence).
+                        history.append({"role": "user", "content": "Your execute block was empty. Emit a non-empty ```execute block or give your final answer."})
                         continue
-                    # Ladder exhausted: PROTOCOL RESET, no operator intervention.
-                    # Purge the failed announce/nudge exchanges (the model gets
-                    # re-reinforced by its own announcements in context) and
-                    # replay the task with a surgical instruction.
-                    nudges += 1
-                    _purge_nudge_marks(history, nudge_marks)
-                    nudge_marks = []
-                    if nudges >= 20:
-                        viz.status("Ending turn after 20 automatic recovery attempts", "error")
+                    for c in _expanded:
+                        c = c.strip()
+                        # Loop guard (degenerate repeats) + shell-wrap hint.
+                        # Fast trip = SECOND occurrence of an EXACT cmd+result
+                        # loop (first occurrence only warned); the raised
+                        # STOP_AT backstop covers digit-variant repeats.
+                        _rc = _MAIN_REPEAT_GUARD.note(c)
+                        if _MAIN_REPEAT_GUARD.second_occurrence(c) or _rc >= _RepeatGuard.STOP_AT:
+                            _c0 = c.split()[0].lstrip('/').lower() if c.split() else ''
+                            if _c0 == 'wait' and _pending_work_running():
+                                # The model is waiting on REAL work — ending the
+                                # turn here would orphan running subagents (live
+                                # incident 2026-11-15: loop guard killed the turn,
+                                # 5 subagents finished into a dead conversation,
+                                # operator stared at an idle prompt for a day).
+                                # Convert to ONE indefinite blocking wait instead.
+                                viz.status("Loop guard on /wait — converting to indefinite wait", "warning")
+                                history.append({"role": "user", "content":
+                                    "LOOP GUARD: you have re-issued /wait "
+                                    f"{_rc} times. It has been converted to a single INDEFINITE wait — "
+                                    "blocking until all subagents and background jobs finish (Escape "
+                                    "cancels). Do not issue /wait again; every result is delivered to "
+                                    "you automatically on completion."})
+                                _wr = _wait_for_work("--timeout 0")
+                                history.append({"role": "user", "content":
+                                               f"Executed: /wait (indefinite)\nResult:\n{_cap_result_for_model(_wr)}"})
+                                continue
+                            history.append({"role": "user", "content":
+                                "LOOP GUARD: this exact command will not run again "
+                                f"(second occurrence — {_rc} identical runs, same output). "
+                                "Continue the task with a DIFFERENT command, or summarize your "
+                                "current status and results."})
+                            loop_guard_tripped = True
+                            break
+                        viz.tool_call("execute", c)
+                        # Guarded: a plugin handler exception used to propagate
+                        # out of main() via _try_plugin_cmd → dispatch_capture;
+                        # report it as a failed command instead and keep the
+                        # agent loop alive.
+                        _pc_name = c.split()[0].lstrip('/').lower() if c.split() else c
+                        try:
+                            plugin_result = _try_plugin_cmd(c, history=history, who='main')
+                        except (KeyboardInterrupt, SystemExit):
+                            raise
+                        except Exception as e:
+                            viz.status(f"Plugin {_pc_name} error: {e}", "error")
+                            plugin_result = f"Plugin {_pc_name} error: {e}"
+                        if plugin_result is not None:
+                            result = plugin_result.strip()
+                        else:
+                            result = run_cmd(c)
+                            result = _shell_wrap_hint(result, c)
+                        # Changing output on an identical command = progress,
+                        # not a loop — resets the repeat counter.
+                        _MAIN_REPEAT_GUARD.observe(c, _result_digest(result))
+                        command_cancelled = agent_cancel_requested() or (result or "").startswith("[CANCELLED]")
+                        success = _cmd_succeeded(result)
+                        viz.tool_result(success, result[:100])
+                        cmd_result(c, result, success)
+                        cmd_log.append(("ai", c))
+
+                        exec_msg = f"Executed: {c}\nResult:\n{_cap_result_for_model(result)}"
+                        continuation = "Command output above. Continue with your task or give final answer."
+                        if _MAIN_REPEAT_GUARD.first_occurrence():
+                            # First occurrence of an exact cmd+result loop:
+                            # WARN (the second occurrence is refused above).
+                            continuation = ("LOOP GUARD WARNING (first occurrence): this exact command "
+                                            "just produced the exact same result again. Do NOT repeat it — "
+                                            "continue with a DIFFERENT command or give your final answer.")
+                        elif _rc >= _RepeatGuard.NUDGE_AT:
+                            # Soft pressure for normalized (digit-variant)
+                            # repeats, well below the STOP_AT backstop.
+                            continuation = (f"Command succeeded={success}. You have run this IDENTICAL "
+                                            f"command {_rc} times with the same output — do NOT repeat it "
+                                            "again. Continue with a different command or give your final answer.")
+                        if was_healed:
+                            continuation += "\n\nNOTE: Use ```execute blocks for commands. Do not use native tool-call format."
+                        if exec_msg.strip():
+                            history.append({"role": "user", "content": f"{exec_msg}\n\n{continuation}"})
+                        else:
+                            history.append({"role": "user", "content": continuation})
+                        if command_cancelled:
+                            if _INTERJECTION_RESULT is not None:
+                                inj = _INTERJECTION_RESULT
+                                _INTERJECTION_RESULT = None
+                                clear_agent_cancel()
+                                # Issue 2: the typed message RESUMES the
+                                # Escape-stopped subagents (riding along as the
+                                # steering note) instead of only queueing into
+                                # history while the swarm stays dead.
+                                _resumed = resume_stopped_subagents(inj)
+                                if _resumed:
+                                    viz.status("SWARM RESUMED — stopped subagent(s) "
+                                               + ", ".join(_resumed)
+                                               + " continue where they left off", "success")
+                                history.append({"role": "user", "content": inj})
+                                move_to_scroll_bottom()
+                                with stdout_lock:
+                                    _close_open_stream_line()
+                                print(f" {T()['primary']}You:{RST} {inj}")
+                                save_current_session(history, cmd_log)
+                                break
+                            msg = agent_cancel_message()
+                            clear_agent_cancel()
+                            box("STOPPED", msg, "warn")
+                            break
+                    if command_cancelled:
                         break
-                    viz.status("Protocol reset — replaying task without the failed announcements", "warning")
-                    history.append({"role": "user", "content": "PROTOCOL RESET. Your recent replies contained no ```execute block and have been removed from this conversation. Respond now with ONLY the ```execute block for your next action — no prose, no plan, no announcement."})
-                    continue
-                if not Config.STREAM:
-                    t2 = T()
-                    print(f" {t2['primary']}<{Config.AGENT_NAME}>:{RST} {clean}")
-                    _print_pending_turn_metrics(expect_agent="main")
-                print()
-                history.append({"role": "assistant", "content": resp})
-                _update_latest_turn(resp)   # Feature 4: turn complete → quantum latest_turn
-                # Completion-driven turns (user request 2026-11: "things
-                # happen when they are done, not on a static timer"): if
-                # background work is still running, don't strand the turn —
-                # offer the wait ONCE; the model's next final answer ends it.
-                if not pending_notice_given and _pending_work_running():
-                    pending_notice_given = True
-                    viz.status("Background work still running — holding turn open", "warning")
-                    history.append({"role": "user", "content":
-                        "[HARNESS] Background work is still running:\n" + _list_pending_work() +
-                        "\nDo NOT end your turn yet and do NOT sleep-poll. Either:\n"
-                        "1. Run `/wait` (bare execute block) to block until everything finishes — "
-                        "results are delivered to you, or\n"
-                        "2. Continue other work — you will be NOTIFIED automatically when each "
-                        "job/subagent completes.\n"
-                        "Only give your final answer now if these results are truly not needed."})
-                    continue
-                break
+                    if loop_guard_tripped:
+                        # End the TURN, not just the command batch — the old
+                        # break only exited the inner loop, so the model kept
+                        # re-emitting the guarded command and burning API
+                        # calls for up to 9999 more iterations (audit finding).
+                        viz.status("Loop guard tripped — ending turn", "error")
+                        break
+                else:
+                    if not clean:
+                        box("AI ERROR", "Empty response", "err")
+                        break
+                    # Announced-action-without-execution: some models say
+                    # "Let me verify the files..." / "...and commit the fix:" then
+                    # stop with no execute block. Nudge the agent to actually emit
+                    # the block instead of silently ending the turn (max 3 per
+                    # user turn).
+                    truncated_block = _unclosed_command_fence(resp)
+                    if truncated_block or looks_like_announcement(clean):
+                        if nudges < 4:
+                            nudges += 1
+                            if truncated_block:
+                                viz.status("Response truncated mid-block — asking the agent to re-emit it", "info")
+                                nudge_text = ("Your last response ended with an UNCLOSED ```execute block — it was cut off "
+                                              "(likely at the max response length). Re-emit the complete ```execute block now, "
+                                              "continuing exactly where you left off. Keep commands short enough to finish.")
+                            elif nudges == 1:
+                                viz.status("Agent announced actions without an execute block — nudging it to act", "info")
+                                nudge_text = "You said you would take action, but you did not emit any ```execute block. If a command is needed, emit the actual ```execute block NOW in your response — act, don't announce. Otherwise give your final answer directly."
+                            else:
+                                viz.status(f"Agent announced again without a block (nudge {nudges}/4) — escalating", "warning")
+                                nudge_text = ("STOP ANNOUNCING. You have described what you will do "
+                                              f"{nudges} times without emitting a single ```execute block. "
+                                              "Your ENTIRE next response must be exactly one ```execute block — "
+                                              "no preamble, no explanation, no plan, no announcement. Copy this shape:\n\n"
+                                              "```execute\n<the first command you keep describing>\n```\n\n"
+                                              "Begin with the very first action you announced. The block ONLY.")
+                            if resp.strip():
+                                _m = {"role": "assistant", "content": resp}
+                                history.append(_m)
+                                nudge_marks.append(_m)
+                            _n = {"role": "user", "content": nudge_text}
+                            history.append(_n)
+                            nudge_marks.append(_n)
+                            continue
+                        # Ladder exhausted: PROTOCOL RESET, no operator intervention.
+                        # Purge the failed announce/nudge exchanges (the model gets
+                        # re-reinforced by its own announcements in context) and
+                        # replay the task with a surgical instruction.
+                        nudges += 1
+                        _purge_nudge_marks(history, nudge_marks)
+                        nudge_marks = []
+                        if nudges >= 20:
+                            viz.status("Ending turn after 20 automatic recovery attempts", "error")
+                            break
+                        viz.status("Protocol reset — replaying task without the failed announcements", "warning")
+                        history.append({"role": "user", "content": "PROTOCOL RESET. Your recent replies contained no ```execute block and have been removed from this conversation. Respond now with ONLY the ```execute block for your next action — no prose, no plan, no announcement."})
+                        continue
+                    if not Config.STREAM:
+                        t2 = T()
+                        print(f" {t2['primary']}<{Config.AGENT_NAME}>:{RST} {clean}")
+                        _print_pending_turn_metrics(expect_agent="main")
+                    print()
+                    history.append({"role": "assistant", "content": resp})
+                    _update_latest_turn(resp)   # Feature 4: turn complete → quantum latest_turn
+                    # Completion-driven turns (user request 2026-11: "things
+                    # happen when they are done, not on a static timer"): if
+                    # background work is still running, don't strand the turn —
+                    # offer the wait ONCE; the model's next final answer ends it.
+                    if not pending_notice_given and _pending_work_running():
+                        pending_notice_given = True
+                        viz.status("Background work still running — holding turn open", "warning")
+                        history.append({"role": "user", "content":
+                            "[HARNESS] Background work is still running:\n" + _list_pending_work() +
+                            "\nDo NOT end your turn yet and do NOT sleep-poll. Either:\n"
+                            "1. Run `/wait` (bare execute block) to block until everything finishes — "
+                            "results are delivered to you, or\n"
+                            "2. Continue other work — you will be NOTIFIED automatically when each "
+                            "job/subagent completes.\n"
+                            "Only give your final answer now if these results are truly not needed."})
+                        continue
+                    break
+        finally:
+            # Only tear down a reader this turn started (nested owners
+            # inside — stream_response, run_cmd — already released theirs).
+            if _turn_reader_owned:
+                _interjection_stop()
 
         # Apply both constraints: trim to max_history count, then to token budget
         if len(history) > Config.MAX_HISTORY:
